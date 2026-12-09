@@ -40,6 +40,7 @@ from app.services.po_factory import (
 )
 from app.services.sheet_sync import export_excel_in_background
 from app.services.storage import save_checkpoint_photo, save_tech_pack
+from app.services.tech_pack_parsers import release_pdf_memory
 
 router = APIRouter(prefix="/api/styles", tags=["styles"])
 
@@ -847,7 +848,7 @@ async def upload_style_thumbnail(
 
 
 @router.post("/{style_id}/tech-pack")
-async def upload_style_tech_pack(
+def upload_style_tech_pack(
     style_id: int,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
@@ -862,7 +863,7 @@ async def upload_style_tech_pack(
     style = db.query(Style).filter(Style.id == style_id, Style.deleted_at.is_(None)).first()
     if not style:
         raise HTTPException(status_code=404, detail="Style not found")
-    data = await file.read()
+    data = file.file.read()
     if not data:
         raise HTTPException(status_code=400, detail="Empty Tech Pack file")
 
@@ -962,10 +963,14 @@ async def upload_style_tech_pack(
                     db.add(ColorwayApproval(style_id=style.id, checkpoint_id=cp.id, color_name=cw.get("color_name", ""), pantone_code=cw.get("pantone_code", ""), notes=cw.get("notes", ""), round_number=1, status="pending"))
 
     # Upgrade flat placeholder thumbnail to real garment sketch/photo from the tech pack PDF if available
-    if data[:5] == b"%PDF-":
-        new_thumb = extract_thumbnail_from_pdf(data, style.style_name, style.po.buyer_name, page_index=0)
-        if new_thumb and "po_garment_" in new_thumb:
-            style.thumbnail_url = new_thumb
+    try:
+        if data[:5] == b"%PDF-":
+            new_thumb = extract_thumbnail_from_pdf(data, style.style_name, style.po.buyer_name, page_index=0)
+            if new_thumb and "po_garment_" in new_thumb:
+                style.thumbnail_url = new_thumb
+    finally:
+        del data
+        release_pdf_memory()
 
     style.po.tech_pack_linked = True
     style.po.tech_pack_filename = fname

@@ -2,9 +2,18 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI
+import fitz
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+
+# Cap PyMuPDF's global C pixmap/image cache to 16 MB (down from 256 MB default!)
+# so 512 MB cloud containers (e.g. Render Free) never OOM during multi-page tech pack parsing.
+try:
+    fitz.TOOLS.store_maxsize = 16 * 1024 * 1024
+except Exception:
+    pass
 
 from app.config import PHOTOS_DIR, TECH_PACKS_DIR, UPLOADS_DIR, settings
 from app.database import Base, SessionLocal, engine, ensure_schema_columns
@@ -43,7 +52,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title=settings.app_name,
-    version="3.0.0",
+    version="3.1.0",
     description="Wiintrack Exports — Production Pre-Production & Sample Approval Platform",
     lifespan=lifespan,
 )
@@ -55,6 +64,20 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    origin = request.headers.get("origin") or "*"
+    headers = {
+        "Access-Control-Allow-Origin": origin,
+        "Access-Control-Allow-Credentials": "true",
+    }
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Server error while processing request ({type(exc).__name__}): {exc}"},
+        headers=headers,
+    )
 
 app.mount("/media/photos", StaticFiles(directory=str(PHOTOS_DIR)), name="photos")
 app.mount("/media/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
@@ -76,7 +99,7 @@ app.include_router(exports.router)
 def health():
     return {
         "status": "ok",
-        "version": "3.0.0",
+        "version": "3.1.0",
         "app": settings.app_name,
         "company": settings.company_name,
         "scheduler": scheduler.status(),

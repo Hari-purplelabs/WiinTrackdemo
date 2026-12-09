@@ -18,6 +18,8 @@ Handles the 4 real buyer document families encountered by Tiruppur knitted garme
 from __future__ import annotations
 
 import base64
+import bisect
+import gc
 import hashlib
 import io
 import json
@@ -30,6 +32,142 @@ import fitz  # PyMuPDF
 from PIL import Image, ImageChops
 
 from app.config import settings
+
+
+def release_pdf_memory() -> None:
+    """Flushes PyMuPDF's global C pixmap/object store and runs Python GC (essential for 512 MB cloud containers)."""
+    try:
+        fitz.TOOLS.store_shrink(100)
+    except Exception:
+        pass
+    gc.collect()
+
+
+def _cluster_coords(vals: List[float], tol: float = 3.5) -> List[float]:
+    if not vals:
+        return []
+    vals_sorted = sorted(vals)
+    clusters: List[List[float]] = [[vals_sorted[0]]]
+    for v in vals_sorted[1:]:
+        if v - clusters[-1][-1] <= tol:
+            clusters[-1].append(v)
+        else:
+            clusters.append([v])
+    return [sum(c) / len(c) for c in clusters]
+
+
+def _extract_grid_table_fast(
+    page: fitz.Page,
+    clip: Optional[fitz.Rect] = None,
+    col_tol: float = 4.0,
+    row_tol: float = 3.0,
+    min_h_len: float = 12.0,
+    min_v_len: float = 8.0,
+    min_row_w: Optional[float] = None,
+) -> List[List[str]]:
+    """
+    Ultra-fast O(N log N) rotation-aware grid table extractor (~40x faster than page.find_tables()).
+    Transforms both drawings and words via page.rotation_matrix when page.rotation != 0 so rotated
+    landscape sheets (e.g. LPP/Sinsay rot=90) align cleanly in upright display coordinates without
+    PyMuPDF's heavy O(N^2) vector-edge TableFinder memory overhead.
+    """
+    target_clip = clip if clip is not None else page.rect
+    rot_m = page.rotation_matrix if page.rotation else None
+    row_w_thresh = min_row_w if min_row_w is not None else min_h_len
+
+    if rot_m is not None:
+        raw_words = page.get_text("words")
+        words: List[Tuple[float, float, float, float, str]] = []
+        for wx0, wy0, wx1, wy1, text, *_ in raw_words:
+            wr = fitz.Rect(wx0, wy0, wx1, wy1) * rot_m
+            if wr.intersects(target_clip):
+                words.append((wr.x0, wr.y0, wr.x1, wr.y1, text))
+    else:
+        raw_words = page.get_text("words", clip=target_clip)
+        words = [(w[0], w[1], w[2], w[3], w[4]) for w in raw_words]
+
+    if not words:
+        return []
+
+    xs: List[float] = []
+    ys: List[float] = []
+    for d in page.get_drawings():
+        r = d.get("rect")
+        if not r:
+            continue
+        dr = (r * rot_m) if rot_m is not None else r
+        # Ignore giant frames from outside the clip region (e.g. sketch border boxes bleeding into table clip)
+        if dr.y0 < target_clip.y0 - 2.0 or dr.y1 > target_clip.y1 + 2.0:
+            continue
+        if not dr.intersects(target_clip):
+            continue
+        x0 = max(dr.x0, target_clip.x0)
+        y0 = max(dr.y0, target_clip.y0)
+        x1 = min(dr.x1, target_clip.x1)
+        y1 = min(dr.y1, target_clip.y1)
+        w, h = x1 - x0, y1 - y0
+        if w >= row_w_thresh and h <= 3.0:
+            ys.append((y0 + y1) * 0.5)
+        elif h >= min_v_len and w <= 3.0:
+            xs.append((x0 + x1) * 0.5)
+        elif w >= min_h_len and h >= min_v_len and (d.get("color") is not None or d.get("fill") is not None):
+            xs.append(x0)
+            xs.append(x1)
+            if w >= row_w_thresh:
+                ys.append(y0)
+                ys.append(y1)
+
+    col_xs = _cluster_coords(xs, tol=col_tol)
+    row_ys = _cluster_coords(ys, tol=row_tol)
+    if len(col_xs) < 2 or len(row_ys) < 2:
+        return []
+
+    nrows = len(row_ys) - 1
+    ncols = len(col_xs) - 1
+    grid: List[List[List[Tuple[float, float, str]]]] = [[[] for _ in range(ncols)] for _ in range(nrows)]
+
+    for wx0, wy0, wx1, wy1, text in words:
+        cx = (wx0 + wx1) * 0.5
+        cy = (wy0 + wy1) * 0.5
+        ci = bisect.bisect_right(col_xs, cx) - 1
+        ri = bisect.bisect_right(row_ys, cy) - 1
+        if 0 <= ri < nrows and 0 <= ci < ncols:
+            grid[ri][ci].append((wy0, wx0, text))
+
+    out: List[List[str]] = []
+    for r in grid:
+        row_cells: List[str] = []
+        has_any = False
+        for cell in r:
+            if cell:
+                has_any = True
+                cell.sort(key=lambda t: (round(t[0] / 4.0), t[1]))
+                row_cells.append(" ".join(t[2] for t in cell))
+            else:
+                row_cells.append("")
+        if has_any:
+            out.append(row_cells)
+    return out
+
+
+def _header_col_spans(headers: List[str]) -> List[Tuple[int, int, str]]:
+    """Maps each non-empty header cell to its (start_col, end_col_exclusive, lower_text) span."""
+    non_empty_indices = [i for i, h in enumerate(headers) if h.strip()]
+    spans: List[Tuple[int, int, str]] = []
+    for idx, start in enumerate(non_empty_indices):
+        end = non_empty_indices[idx + 1] if idx + 1 < len(non_empty_indices) else len(headers)
+        spans.append((start, end, headers[start].strip().lower()))
+    return spans
+
+
+def _get_span_cell(row: List[str], spans: List[Tuple[int, int, str]], *keywords: str) -> str:
+    """Reads all sub-columns under the matching header span so stacked sub-tables never split text."""
+    for kw in keywords:
+        for start, end, hval in spans:
+            if kw in hval:
+                parts = [_clean_cell(row[c]) for c in range(start, min(end, len(row))) if _clean_cell(row[c])]
+                return " ".join(parts)
+    return ""
 
 
 def normalize_pdf_text(text: str) -> str:
@@ -100,20 +238,29 @@ def _dedupe_list(items: List[str]) -> List[str]:
 # Visual Page Detection & Multimodal Gemini 4 Hydrogen Vision Enrichment
 # ---------------------------------------------------------------------------
 
-def detect_visual_pages_needing_vision(pdf_bytes: bytes, page_texts: List[str]) -> List[Dict[str, Any]]:
+def detect_visual_pages_needing_vision(
+    pdf_bytes: bytes,
+    page_texts: List[str],
+    doc: Optional[fitz.Document] = None,
+) -> List[Dict[str, Any]]:
     """
     Identifies pages where critical specs are embedded as raster images with sparse
     selectable body text (e.g., Golden Touch 'PRODUCTION NOTES' page 8, Sinsay print/trim
-    artwork sheets pages 2/3/8/9/10). Deduplicates identical repeated template pages by hash.
+    artwork sheets pages 2/3/8/9/10). Deduplicates identical repeated template pages by hashing
+    compressed raw xref streams directly (zero image decompression RAM overhead).
     """
-    if not pdf_bytes or b"%PDF-" not in pdf_bytes[:1024]:
-        return []
+    owns_doc = False
+    if doc is None:
+        if not pdf_bytes or b"%PDF-" not in pdf_bytes[:1024]:
+            return []
+        try:
+            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+            owns_doc = True
+        except Exception:
+            return []
+
     visual_pages: List[Dict[str, Any]] = []
     seen_digests = set()
-    try:
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    except Exception:
-        return []
 
     try:
         for idx, page in enumerate(doc):
@@ -129,7 +276,7 @@ def detect_visual_pages_needing_vision(pdf_bytes: bytes, page_texts: List[str]) 
             if "CONSTRUCTION DETAILS" in upper:
                 continue  # Thumbnail index table only; actual full-size sheets follow on pages 6–8
             if "TECH. CODE" in upper and "POSITION" in upper and "QTY" in upper:
-                continue  # WavePLM DESIGN DETAILS continuation table (already parsed cleanly via find_tables)
+                continue  # WavePLM DESIGN DETAILS continuation table (already parsed cleanly)
             if "PRODUCTION NOTES" in upper and non_ws_len < 300:
                 reason = "Image-only Production Notes (testing labs, lead/pull tests, label placement)"
             elif "CONSTRUCTION IMAGES" in upper and non_ws_len < 300:
@@ -144,17 +291,22 @@ def detect_visual_pages_needing_vision(pdf_bytes: bytes, page_texts: List[str]) 
             if not reason:
                 continue
 
-            # Deduplicate identical image-locked pages (e.g. identical Production Notes across 6 styles)
+            # Deduplicate identical image-locked pages using raw compressed stream (0 MB decompression!)
             img_sig_parts = []
             for info in page.get_image_info(xrefs=True):
                 if info.get("width", 0) >= 200 and info.get("height", 0) >= 200:
                     xref = info.get("xref", 0)
                     if xref:
                         try:
-                            base = doc.extract_image(xref)
-                            img_sig_parts.append(hashlib.md5(base["image"][:4096]).hexdigest())
+                            raw_stream = doc.xref_stream_raw(xref)
+                            sig_bytes = (
+                                raw_stream[:4096]
+                                if raw_stream
+                                else f"{info.get('width')}x{info.get('height')}x{xref}".encode()
+                            )
+                            img_sig_parts.append(hashlib.md5(sig_bytes).hexdigest())
                         except Exception:
-                            pass
+                            img_sig_parts.append(f"{info.get('width')}x{info.get('height')}x{xref}")
             digest = "|".join(sorted(img_sig_parts)) if img_sig_parts else f"p{idx}"
             if img_sig_parts and digest in seen_digests:
                 continue
@@ -171,7 +323,8 @@ def detect_visual_pages_needing_vision(pdf_bytes: bytes, page_texts: List[str]) 
                 }
             )
     finally:
-        doc.close()
+        if owns_doc and doc is not None:
+            doc.close()
 
     return visual_pages
 
@@ -262,30 +415,43 @@ def enrich_visual_pages_with_gemini(
 # Real Garment Thumbnail Extraction (Format-Aware!)
 # ---------------------------------------------------------------------------
 
-def _frame_garment_studio_png(raw_bytes: bytes, canvas_size: int = 512, pad_ratio: float = 0.08) -> bytes:
+def _frame_garment_studio_png(raw_bytes: bytes, canvas_size: int = 384, pad_ratio: float = 0.08) -> bytes:
     """
     Auto-trims excess white borders around a garment illustration and centers it cleanly
     on a pure-white studio square canvas with balanced margins so thumbnails never crop sleeves/hems.
+    Closes every intermediate Pillow image explicitly to stay lean inside 512 MB containers.
     """
+    to_close: List[Image.Image] = []
     try:
-        im = Image.open(io.BytesIO(raw_bytes))
-        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
-            im = im.convert("RGBA")
-            bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
-            im = Image.alpha_composite(bg, im).convert("RGB")
+        src = Image.open(io.BytesIO(raw_bytes))
+        to_close.append(src)
+        if src.mode in ("RGBA", "LA") or (src.mode == "P" and "transparency" in src.info):
+            rgba = src.convert("RGBA")
+            to_close.append(rgba)
+            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            to_close.append(bg)
+            comp = Image.alpha_composite(bg, rgba)
+            to_close.append(comp)
+            im = comp.convert("RGB")
+            to_close.append(im)
         else:
-            im = im.convert("RGB")
+            im = src.convert("RGB")
+            to_close.append(im)
 
         # Trim near-white whitespace margins cleanly
         white_bg = Image.new("RGB", im.size, (255, 255, 255))
+        to_close.append(white_bg)
         diff = ImageChops.difference(im, white_bg).convert("L")
-        # Pixels darker than 245 (diff > 10) count as garment ink/artwork
+        to_close.append(diff)
         mask = diff.point(lambda p: 255 if p > 12 else 0)
+        to_close.append(mask)
         bbox = mask.getbbox()
         if bbox:
             bx0, by0, bx1, by1 = bbox
             if (bx1 - bx0) >= 24 and (by1 - by0) >= 24:
-                im = im.crop((bx0, by0, bx1, by1))
+                cropped = im.crop((bx0, by0, bx1, by1))
+                to_close.append(cropped)
+                im = cropped
 
         # Fit proportionally into studio canvas with generous breathing room
         inner = int(round(canvas_size * (1.0 - 2.0 * pad_ratio)))
@@ -294,8 +460,10 @@ def _frame_garment_studio_png(raw_bytes: bytes, canvas_size: int = 512, pad_rati
         nw = max(1, int(round(w * scale)))
         nh = max(1, int(round(h * scale)))
         resized = im.resize((nw, nh), Image.Resampling.LANCZOS)
+        to_close.append(resized)
 
         canvas = Image.new("RGB", (canvas_size, canvas_size), (255, 255, 255))
+        to_close.append(canvas)
         ox = (canvas_size - nw) // 2
         oy = (canvas_size - nh) // 2
         canvas.paste(resized, (ox, oy))
@@ -305,25 +473,36 @@ def _frame_garment_studio_png(raw_bytes: bytes, canvas_size: int = 512, pad_rati
         return out.getvalue()
     except Exception:
         return raw_bytes
+    finally:
+        for img in to_close:
+            try:
+                img.close()
+            except Exception:
+                pass
 
 
 def extract_style_thumbnail_from_pdf_page(
-    pdf_bytes: bytes,
+    pdf_bytes: Optional[bytes],
     page_index: int = 0,
     buyer_hint: str = "",
+    doc: Optional[fitz.Document] = None,
 ) -> Optional[Tuple[bytes, str]]:
     """
     Extracts and studio-frames the real garment photo or flat sketch from a specific PDF page,
     handling PDF page rotation (e.g. Sinsay 90°), vector artwork sheets (Woolworth),
-    and high-res Style Description renders (KiK PDM), while skipping buyer header logos.
+    and Style Description renders (KiK PDM), while skipping buyer header logos.
+    Accepts an already-open `doc` so multi-style PDFs open once instead of N times.
     Returns (studio_png_bytes, 'png') or None.
     """
-    if not pdf_bytes or b"%PDF-" not in pdf_bytes[:1024]:
-        return None
-    try:
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    except Exception:
-        return None
+    owns_doc = False
+    if doc is None:
+        if not pdf_bytes or b"%PDF-" not in pdf_bytes[:1024]:
+            return None
+        try:
+            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+            owns_doc = True
+        except Exception:
+            return None
 
     try:
         if page_index < 0 or page_index >= len(doc):
@@ -335,15 +514,14 @@ def extract_style_thumbnail_from_pdf_page(
 
         # 1. Woolworth artwork sheets draw the garment + graphic artwork as crisp PDF vectors on Page 1
         if ("WOOLWORTH" in hint_u or "PRINT-INSTRUCTION" in page_text_u or "ARTWORK -INSTRUCTION" in page_text_u) and page_index == 0:
-            # Exclude the red top-left warning box & left legend column; frame the crisp main garment drawing!
             if page_text_u.count("FOR BODYCOLOUR") >= 2:
-                # Multi-bodysuit sheet (e.g. 44392700): isolate the clean full top-right croissant bodysuit flat!
                 clip = fitz.Rect(pw * 0.34, ph * 0.085, pw * 0.96, ph * 0.39)
             else:
-                # Single centered garment flat on right side (e.g. 43127800): skip left legend column cleanly without touching left sleeve
                 clip = fitz.Rect(pw * 0.25, ph * 0.12, pw * 0.96, ph * 0.72)
-            pix = page.get_pixmap(clip=clip, dpi=240)
-            return _frame_garment_studio_png(pix.tobytes("png")), "png"
+            pix = page.get_pixmap(clip=clip, dpi=144)
+            png_raw = pix.tobytes("png")
+            pix = None
+            return _frame_garment_studio_png(png_raw), "png"
 
         # Helper: pick best garment image on a given page (transforms bbox via page.rotation_matrix so rot=90 pages crop accurately!)
         def _best_image_on_page(pg: fitz.Page, skip_top_px: float = 68.0) -> Optional[Tuple[float, fitz.Rect, int]]:
@@ -361,7 +539,6 @@ def extract_style_thumbnail_from_pdf_page(
                 if ratio > 2.4:
                     continue
                 raw_bbox = fitz.Rect(info.get("bbox", [0, 0, 0, 0]))
-                # Transform unrotated PDF coords -> upright display coords (critical for Sinsay rot=90!)
                 disp = raw_bbox * rot_m if pg.rotation else raw_bbox
                 x0, y0, x1, y1 = disp.x0, disp.y0, disp.x1, disp.y1
                 if x1 <= 0 or y1 <= 0 or x0 >= pg_w or y0 >= pg_h:
@@ -373,7 +550,6 @@ def extract_style_thumbnail_from_pdf_page(
                     continue
                 if "GOLDEN TOUCH" in hint_u and x1 < 130 and y1 < 130:
                     continue
-                # Skip narrow header strips (e.g. Sinsay logo strip)
                 if max(bw / max(bh, 1), bh / max(bw, 1)) > 2.5:
                     continue
                 rect = fitz.Rect(max(0, x0), max(0, y0), min(pg_w, x1), min(pg_h, y1))
@@ -382,7 +558,7 @@ def extract_style_thumbnail_from_pdf_page(
                     best_cand = (score, rect, xref)
             return best_cand
 
-        # 2. For KiK PLM/PDM exports, prefer high-res main upper garment photo (Page 7/8 Style Description, skipping bottom-only shorts on Page 12 if Page 7/8 exists!)
+        # 2. For KiK PLM/PDM exports, prefer main upper garment photo (Page 7/8 Style Description)
         if ("KIK" in hint_u or "SAP ARTICLE NO." in page_text_u) and page_index == 0 and len(doc) > 1:
             best_kik: Optional[Tuple[float, int, fitz.Rect, int]] = None
             for pi in range(min(len(doc), 10)):
@@ -393,15 +569,19 @@ def extract_style_thumbnail_from_pdf_page(
                         best_kik = (sc, pi, rect, xref)
             if best_kik is not None:
                 _, best_pi, rect, _ = best_kik
-                pix = doc[best_pi].get_pixmap(clip=rect, dpi=240)
-                return _frame_garment_studio_png(pix.tobytes("png")), "png"
+                pix = doc[best_pi].get_pixmap(clip=rect, dpi=144)
+                png_raw = pix.tobytes("png")
+                pix = None
+                return _frame_garment_studio_png(png_raw), "png"
 
         # 3. General format-aware extraction on requested page (respecting page rotation via pixmap clip!)
         cand = _best_image_on_page(page, skip_top_px=65.0)
         if cand is not None:
             _, rect, _ = cand
-            pix = page.get_pixmap(clip=rect, dpi=220)
-            return _frame_garment_studio_png(pix.tobytes("png")), "png"
+            pix = page.get_pixmap(clip=rect, dpi=144)
+            png_raw = pix.tobytes("png")
+            pix = None
+            return _frame_garment_studio_png(png_raw), "png"
 
         # 4. Fallback: scan next few pages if page 0 was a text-only cover/commercial PO (e.g. LPP PO page 7!)
         if page_index == 0 and len(doc) > 1:
@@ -409,12 +589,15 @@ def extract_style_thumbnail_from_pdf_page(
                 cand2 = _best_image_on_page(doc[pi], skip_top_px=65.0)
                 if cand2 is not None:
                     _, rect, _ = cand2
-                    pix = doc[pi].get_pixmap(clip=rect, dpi=220)
-                    return _frame_garment_studio_png(pix.tobytes("png")), "png"
+                    pix = doc[pi].get_pixmap(clip=rect, dpi=144)
+                    png_raw = pix.tobytes("png")
+                    pix = None
+                    return _frame_garment_studio_png(png_raw), "png"
     except Exception:
         return None
     finally:
-        doc.close()
+        if owns_doc and doc is not None:
+            doc.close()
     return None
 
 
@@ -706,7 +889,9 @@ def parse_kik_pdm(
     packing_notes_parts: List[str] = []
     testing_parts: List[str] = []
 
+    visual_pages: List[Dict[str, Any]] = []
     if pdf_bytes:
+        doc = None
         try:
             doc = fitz.open(stream=pdf_bytes, filetype="pdf")
             for p_idx, page in enumerate(doc):
@@ -717,21 +902,19 @@ def parse_kik_pdm(
                 c_name = phdr["name"] or style_name
 
                 if "BoM Technical" in pt:
-                    tabs = page.find_tables()
+                    body_clip = fitz.Rect(0, 70, page.rect.width, page.rect.height - 25)
+                    ext = _extract_grid_table_fast(page, clip=body_clip)
                     bom_rows: List[List[str]] = []
-                    for t in tabs.tables:
-                        ext = t.extract()
-                        if ext and len(ext) >= 2 and _clean_cell(ext[0][0]) == "#":
-                            bom_rows = ext
+                    for ri, r in enumerate(ext[:3]):
+                        if any(_clean_cell(c) == "#" for c in r[:2]):
+                            bom_rows = ext[ri:]
                             break
-                    if bom_rows:
+                    if bom_rows and len(bom_rows) >= 2:
                         headers = [_clean_cell(h).lower() for h in bom_rows[0]]
+                        spans = _header_col_spans(headers)
+
                         def _col(row: List[Any], *names: str) -> str:
-                            for nm in names:
-                                for hi, hval in enumerate(headers):
-                                    if nm in hval and hi < len(row):
-                                        return _clean_cell(row[hi])
-                            return ""
+                            return _get_span_cell(row, spans, *names)
 
                         is_parent_bom = (c_sap == parent_sap)
                         comp = None
@@ -785,7 +968,6 @@ def parse_kik_pdm(
                                     else:
                                         comp["secondary_fabrics"].append(f"{fab_line} ({comment})" if comment else fab_line)
                                 else:
-                                    # Single-piece style where fabric sits on parent BOM
                                     parent_comp = components_by_sap.setdefault(
                                         parent_sap,
                                         {
@@ -843,45 +1025,62 @@ def parse_kik_pdm(
                                     )
 
                 elif "Measurement chart" in pt:
-                    tabs = page.find_tables()
-                    for t in tabs.tables:
-                        ext = t.extract()
-                        header_row_idx = None
-                        for ri, r in enumerate(ext[:4]):
-                            if any(_clean_cell(c).lower() == "abbr." for c in r):
-                                header_row_idx = ri
-                                break
-                        if header_row_idx is not None:
-                            hrow = [_clean_cell(c) for c in ext[header_row_idx]]
-                            ci_abbr = next((i for i, h in enumerate(hrow) if h.lower() == "abbr."), -1)
-                            ci_meas = next((i for i, h in enumerate(hrow) if h.lower() == "measurement"), -1)
-                            ci_tm = next((i for i, h in enumerate(hrow) if h.lower() == "tol -"), -1)
-                            ci_tp = next((i for i, h in enumerate(hrow) if h.lower() == "tol +"), -1)
-                            if ci_abbr < 0 or ci_meas < 0:
-                                continue
-                            size_start = max(ci_tp, ci_tm, ci_meas) + 1
+                    body_clip = fitz.Rect(0, 70, page.rect.width, page.rect.height - 25)
+                    ext = _extract_grid_table_fast(page, clip=body_clip)
+                    header_row_idx = None
+                    for ri, r in enumerate(ext[:4]):
+                        if any(_clean_cell(c).lower() == "abbr." for c in r):
+                            header_row_idx = ri
+                            break
+                    if header_row_idx is not None:
+                        hrow = [_clean_cell(c) for c in ext[header_row_idx]]
+                        # Recombine split header tokens like ['Tol', '+'] or ['146/', '152']
+                        for hi in range(len(hrow) - 1):
+                            if hrow[hi].lower() == "tol" and hrow[hi + 1] in ("+", "-"):
+                                hrow[hi] = f"Tol {hrow[hi + 1]}"
+                                hrow[hi + 1] = ""
+                            elif hrow[hi].endswith("/") and hrow[hi + 1] and hrow[hi + 1][0].isdigit():
+                                hrow[hi] = f"{hrow[hi]}{hrow[hi + 1]}"
+                                hrow[hi + 1] = ""
+                        spans = _header_col_spans(hrow)
+                        ci_abbr = next((s for s, e, h in spans if h == "abbr."), -1)
+                        ci_meas = next((s for s, e, h in spans if h == "measurement"), -1)
+                        if ci_abbr >= 0 and ci_meas >= 0:
+                            tol_span_end = max(
+                                [e for s, e, h in spans if h in ("tol -", "tol +", "measurement")] or [ci_meas + 1]
+                            )
+                            size_spans = [(s, e, hrow[s]) for s, e, h in spans if s >= tol_span_end and h != "comment"]
                             for r in ext[header_row_idx + 1 :]:
-                                abbr = _clean_cell(r[ci_abbr]) if ci_abbr < len(r) else ""
-                                meas = _clean_cell(r[ci_meas]) if ci_meas < len(r) else ""
-                                if not meas or abbr in ("#", "1", "2") or meas.lower() == "comment":
+                                abbr = _get_span_cell(r, spans, "abbr.")
+                                meas = _get_span_cell(r, spans, "measurement")
+                                if (
+                                    not meas
+                                    or abbr in ("#", "1", "2")
+                                    or not any(ch.isalpha() for ch in abbr)
+                                    or meas.lower() == "comment"
+                                ):
                                     continue
-                                tol_m = _clean_cell(r[ci_tm]) if 0 <= ci_tm < len(r) else ""
-                                tol_p = _clean_cell(r[ci_tp]) if 0 <= ci_tp < len(r) else ""
+                                tol_m = _get_span_cell(r, spans, "tol -")
+                                tol_p = _get_span_cell(r, spans, "tol +")
                                 entry: Dict[str, Any] = {
                                     "component": c_name,
                                     "code": abbr,
                                     "measurement": meas,
                                     "tolerance": f"{tol_m}/{tol_p}".strip("/"),
                                 }
-                                for ci in range(size_start, min(len(hrow), len(r))):
-                                    col_lbl = re.sub(r"/(\d)\s+(\d)", r"/\1\2", hrow[ci])
-                                    val = _clean_cell(r[ci])
+                                for s_i, e_i, raw_lbl in size_spans:
+                                    col_lbl = re.sub(r"/(\d)\s+(\d)", r"/\1\2", raw_lbl)
+                                    val = " ".join(_clean_cell(r[c]) for c in range(s_i, min(e_i, len(r))) if _clean_cell(r[c]))
                                     if col_lbl and col_lbl.lower() != "comment" and val:
                                         entry[col_lbl] = val
                                 size_spec_chart.append(entry)
-            doc.close()
+            visual_pages = detect_visual_pages_needing_vision(pdf_bytes, norm_pages, doc=doc)
         except Exception:
             pass
+        finally:
+            if doc is not None:
+                doc.close()
+            fitz.TOOLS.store_shrink(100)
 
     # If child components exist, drop parent fabric placeholder if it duplicated child
     components = list(components_by_sap.values())
@@ -966,7 +1165,6 @@ def parse_kik_pdm(
         "trims_details": {"status": "recd", "note": f"{len(trims_bom)} BOM trim/label items extracted"},
     }
 
-    visual_pages = detect_visual_pages_needing_vision(pdf_bytes, norm_pages)
     vision_data = enrich_visual_pages_with_gemini(pdf_bytes, visual_pages, "KiK PDM") if (use_gemini and visual_pages) else None
 
     style_entry = {
@@ -1414,11 +1612,10 @@ def parse_waveplm_tech_pack(
         elif current_group is not None:
             current_group["pages"].append(p_idx)
 
-    # Detect visual image-only pages (Production Notes page 8, Construction details) and optionally enrich ONCE via Vision
-    visual_pages = detect_visual_pages_needing_vision(pdf_bytes, norm_pages)
-    vision_data = enrich_visual_pages_with_gemini(pdf_bytes, visual_pages, "Golden Touch WavePLM") if (use_gemini and visual_pages) else None
-
+    # Open PDF once for both visual page scan and fast DESIGN DETAILS table extraction
     doc = fitz.open(stream=pdf_bytes, filetype="pdf") if (pdf_bytes and b"%PDF-" in pdf_bytes[:1024]) else None
+    visual_pages = detect_visual_pages_needing_vision(pdf_bytes, norm_pages, doc=doc) if doc is not None else []
+    vision_data = enrich_visual_pages_with_gemini(pdf_bytes, visual_pages, "Golden Touch WavePLM") if (use_gemini and visual_pages) else None
 
     styles_parsed: List[Dict[str, Any]] = []
     buyer_name = "Golden Touch"
@@ -1479,58 +1676,60 @@ def parse_waveplm_tech_pack(
                 all_triggered.setdefault(k, {"key": k, "label": lbl, "reason": rsn})
 
             if doc is not None and not is_sketch_only:
-                for pi in p_indices[:2]:
-                    tabs = doc[pi].find_tables()
-                    for t in tabs.tables:
-                        ext = t.extract()
-                        if not ext or len(ext) < 2:
-                            continue
-                        # Find header row containing Description & Position
-                        h_idx = None
-                        for ri, row in enumerate(ext[:3]):
-                            joined = " ".join(_clean_cell(c).lower() for c in row)
-                            if "description" in joined and "position" in joined:
-                                h_idx = ri
-                                break
-                        if h_idx is None:
-                            continue
-                        hrow = [_clean_cell(c).lower() for c in ext[h_idx]]
-                        ci_code = next((i for i, h in enumerate(hrow) if "tech" in h or "code" in h), 0)
-                        ci_desc = next((i for i, h in enumerate(hrow) if "desc" in h), 1)
-                        ci_pos = next((i for i, h in enumerate(hrow) if "pos" in h), 2)
+                for pi_pos, pi in enumerate(p_indices[:2]):
+                    pg = doc[pi]
+                    # Page 1 has garment sketch ending around y=420; Page 2 continuation table starts near top
+                    table_clip = (
+                        fitz.Rect(0, pg.rect.height * 0.535, pg.rect.width, pg.rect.height)
+                        if pi_pos == 0 and "DESIGN DETAILS" in norm_pages[pi].upper()
+                        else fitz.Rect(0, 0, pg.rect.width, pg.rect.height * 0.65)
+                    )
+                    ext = _extract_grid_table_fast(pg, clip=table_clip, min_h_len=12.0, min_row_w=120.0)
+                    if not ext or len(ext) < 2:
+                        continue
+                    h_idx = None
+                    for ri, row in enumerate(ext[:4]):
+                        joined = " ".join(_clean_cell(c).lower() for c in row)
+                        if "description" in joined and "position" in joined:
+                            h_idx = ri
+                            break
+                    if h_idx is None:
+                        continue
+                    hrow = [_clean_cell(c).lower() for c in ext[h_idx]]
+                    spans = _header_col_spans(hrow)
 
-                        for row in ext[h_idx + 1 :]:
-                            tcode = _clean_cell(row[ci_code]) if ci_code < len(row) else ""
-                            tdesc = _clean_cell(row[ci_desc]) if ci_desc < len(row) else ""
-                            tpos = _clean_cell(row[ci_pos]) if ci_pos < len(row) else ""
-                            if not tdesc:
-                                continue
-                            dl = tdesc.lower()
-                            if "gsm" in dl or "knit" in dl or "interlock" in dl or "jersey" in dl or "cotton" in dl:
-                                is_aop = "all over print" in dl or "aop" in dl
-                                components.append(
-                                    {
-                                        "component_name": tpos or "Garment Component",
-                                        "tech_code": tcode,
-                                        "fabric": tdesc,
-                                        "is_aop": is_aop,
-                                        "prints_and_art": ["All-Over Print (AOP)"] if is_aop else [],
-                                    }
-                                )
-                            else:
-                                trims_bom.append(
-                                    {
-                                        "code": tcode,
-                                        "category": "Artwork / Appliqué" if any(k in dl for k in ("screenprint", "print", "applique", "chenille", "patch", "crochet", "daisy", "bow")) else "Trim",
-                                        "description": tdesc,
-                                        "position": tpos,
-                                        "notes": "",
-                                    }
-                                )
-                                if any(k in dl for k in ("screenprint", "print", "applique", "chenille", "patch", "crochet", "daisy", "ribbon", "lettuce")):
-                                    art_highlights.append(tdesc)
-                                if any(k in dl for k in ("embroid", "applique", "chenille", "patch", "crochet", "daisy tack")):
-                                    _add_st_opt("embroidery_approval", "Embroidery / Appliqué Approval", f"{tdesc} at {tpos} ({code})")
+                    for row in ext[h_idx + 1 :]:
+                        tcode = _get_span_cell(row, spans, "tech", "code")
+                        tdesc = _get_span_cell(row, spans, "desc")
+                        tpos = _get_span_cell(row, spans, "pos")
+                        if not tdesc:
+                            continue
+                        dl = tdesc.lower()
+                        if "gsm" in dl or "knit" in dl or "interlock" in dl or "jersey" in dl or "cotton" in dl:
+                            is_aop = "all over print" in dl or "aop" in dl
+                            components.append(
+                                {
+                                    "component_name": tpos or "Garment Component",
+                                    "tech_code": tcode,
+                                    "fabric": tdesc,
+                                    "is_aop": is_aop,
+                                    "prints_and_art": ["All-Over Print (AOP)"] if is_aop else [],
+                                }
+                            )
+                        else:
+                            trims_bom.append(
+                                {
+                                    "code": tcode,
+                                    "category": "Artwork / Appliqué" if any(k in dl for k in ("screenprint", "print", "applique", "chenille", "patch", "crochet", "daisy", "bow")) else "Trim",
+                                    "description": tdesc,
+                                    "position": tpos,
+                                    "notes": "",
+                                }
+                            )
+                            if any(k in dl for k in ("screenprint", "print", "applique", "chenille", "patch", "crochet", "daisy", "ribbon", "lettuce")):
+                                art_highlights.append(tdesc)
+                            if any(k in dl for k in ("embroid", "applique", "chenille", "patch", "crochet", "daisy tack")):
+                                _add_st_opt("embroidery_approval", "Embroidery / Appliqué Approval", f"{tdesc} at {tpos} ({code})")
 
             # Revision COMMENTS box (e.g. WQ0Z049Y p.35: "Product Colorways were updated...")
             rev_comments: List[str] = []
@@ -1649,6 +1848,7 @@ def parse_waveplm_tech_pack(
     finally:
         if doc is not None:
             doc.close()
+        fitz.TOOLS.store_shrink(100)
 
     full_count = sum(1 for s in styles_parsed if s["spec_status"] == "complete")
     sketch_count = sum(1 for s in styles_parsed if s["spec_status"] == "sketch_only")
@@ -1789,7 +1989,9 @@ def parse_lpp_sinsay_tech_pack(
     colorways_strike_off: List[Dict[str, str]] = []
     colors_display: List[str] = []
 
+    visual_pages: List[Dict[str, Any]] = []
     if pdf_bytes and b"%PDF-" in pdf_bytes[:1024]:
+        doc = None
         try:
             doc = fitz.open(stream=pdf_bytes, filetype="pdf")
             for p_idx, page in enumerate(doc):
@@ -1797,13 +1999,12 @@ def parse_lpp_sinsay_tech_pack(
 
                 # BOM Page (Fabrics + Trimmings)
                 if "BOM:" in pt and "Fabrics" in pt:
-                    tabs = page.find_tables()
-                    for t in tabs.tables:
-                        ext = t.extract()
-                        if not ext or len(ext) < 3:
-                            continue
+                    body_clip = fitz.Rect(0, 120, page.rect.width, page.rect.height - 15)
+                    ext = _extract_grid_table_fast(page, clip=body_clip)
+                    if ext and len(ext) >= 3:
                         mode = ""
                         headers: List[str] = []
+                        spans: List[Tuple[int, int, str]] = []
                         for row in ext:
                             cells = [_clean_cell(c) for c in row]
                             non_empty = [c for c in cells if c]
@@ -1821,28 +2022,24 @@ def parse_lpp_sinsay_tech_pack(
                                 continue
                             if mode == "fabrics_hdr" and "fabric type" in first:
                                 headers = [c.lower() for c in cells]
+                                spans = _header_col_spans(headers)
                                 mode = "fabrics"
                                 continue
                             if mode == "trims_hdr" and "category" in first:
                                 headers = [c.lower() for c in cells]
+                                spans = _header_col_spans(headers)
                                 mode = "trims"
                                 continue
 
                             if mode == "fabrics" and non_empty:
-                                def _get(k: str) -> str:
-                                    for hi, hv in enumerate(headers):
-                                        if k in hv and hi < len(cells):
-                                            return cells[hi]
-                                    return ""
-                                ftype = _get("fabric type")
-                                fcode = _get("code")
-                                fdesc = _get("description")
-                                fcomp = _get("composition")
-                                fnotes = _get("notes")
-                                fconst = _get("construction")
-                                ffin = _get("finishing")
-                                # Last meaningful cell is colorway column (02X)
-                                fcol = _get(color_version.lower()) if color_version else ""
+                                ftype = _get_span_cell(cells, spans, "fabric type")
+                                fcode = _get_span_cell(cells, spans, "code")
+                                fdesc = _get_span_cell(cells, spans, "description")
+                                fcomp = _get_span_cell(cells, spans, "composition")
+                                fnotes = _get_span_cell(cells, spans, "notes")
+                                fconst = _get_span_cell(cells, spans, "construction")
+                                ffin = _get_span_cell(cells, spans, "finishing")
+                                fcol = _get_span_cell(cells, spans, color_version.lower()) if color_version else ""
                                 if not fcol:
                                     fcol = next((c for c in reversed(non_empty) if "tcx" in c.lower() or "dtm" in c.lower()), "")
                                 fab_str = " · ".join(x for x in [fcode, fdesc, fcomp, fconst, ffin] if x)
@@ -1863,18 +2060,13 @@ def parse_lpp_sinsay_tech_pack(
                                     colors_display.append(f"{tag} ({pcode})")
 
                             elif mode == "trims" and non_empty:
-                                def _gett(k: str) -> str:
-                                    for hi, hv in enumerate(headers):
-                                        if k in hv and hi < len(cells):
-                                            return cells[hi]
-                                    return ""
-                                cat = _gett("category")
-                                tid = _gett("trimming id")
-                                tdesc = _gett("description")
-                                qty = _gett("quantity")
-                                tnotes = _gett("notes")
-                                ver = _gett("version")
-                                opt_col = _gett(color_version.lower()) if color_version else ""
+                                cat = _get_span_cell(cells, spans, "category")
+                                tid = _get_span_cell(cells, spans, "trimming id")
+                                tdesc = _get_span_cell(cells, spans, "description")
+                                qty = _get_span_cell(cells, spans, "quantity")
+                                tnotes = _get_span_cell(cells, spans, "notes")
+                                ver = _get_span_cell(cells, spans, "version")
+                                opt_col = _get_span_cell(cells, spans, color_version.lower()) if color_version else ""
                                 if cat:
                                     trims_bom.append(
                                         {
@@ -1888,31 +2080,37 @@ def parse_lpp_sinsay_tech_pack(
 
                 # Measurement Specification Page (pick first clean POM table)
                 elif "Measurement Specification" in pt and not size_spec_chart:
-                    tabs = page.find_tables()
-                    for t in tabs.tables:
-                        ext = t.extract()
-                        if not ext or len(ext) < 3:
-                            continue
+                    body_clip = fitz.Rect(0, 120, page.rect.width, page.rect.height - 15)
+                    ext = _extract_grid_table_fast(page, clip=body_clip)
+                    if ext and len(ext) >= 3:
                         hrow = [_clean_cell(c) for c in ext[0]]
-                        if hrow and hrow[0].upper() == "POM":
+                        spans = _header_col_spans(hrow)
+                        if spans and spans[0][2] == "pom":
                             for row in ext[1:]:
-                                pom = _clean_cell(row[0]) if len(row) > 0 else ""
-                                desc = _clean_cell(row[1]) if len(row) > 1 else ""
+                                pom = _get_span_cell(row, spans, "pom")
+                                desc = _get_span_cell(row, spans, "description")
                                 if not pom or not desc:
                                     continue
+                                tp_v = _get_span_cell(row, spans, "+tol")
+                                tm_v = _get_span_cell(row, spans, "-tol")
                                 item: Dict[str, Any] = {
                                     "code": pom,
                                     "measurement": desc,
-                                    "tolerance": f"+{_clean_cell(row[2])}/{_clean_cell(row[3])}" if len(row) > 3 else "",
+                                    "tolerance": f"+{tp_v}/{tm_v}" if (tp_v or tm_v) else "",
                                 }
-                                for ci in range(4, min(len(hrow), len(row))):
-                                    if hrow[ci] and _clean_cell(row[ci]):
-                                        item[hrow[ci]] = _clean_cell(row[ci])
+                                for s_i, e_i, hval in spans[4:]:
+                                    lbl = hrow[s_i]
+                                    val = " ".join(_clean_cell(row[c]) for c in range(s_i, min(e_i, len(row))) if _clean_cell(row[c]))
+                                    if lbl and val:
+                                        item[lbl] = val
                                 size_spec_chart.append(item)
-                            break
-            doc.close()
+            visual_pages = detect_visual_pages_needing_vision(pdf_bytes, norm_pages, doc=doc)
         except Exception:
             pass
+        finally:
+            if doc is not None:
+                doc.close()
+            fitz.TOOLS.store_shrink(100)
 
     # Construction & baby safety notes from Pages 14–16
     compliance_checklist: List[Dict[str, str]] = []
@@ -1945,7 +2143,6 @@ def parse_lpp_sinsay_tech_pack(
             }
         )
 
-    visual_pages = detect_visual_pages_needing_vision(pdf_bytes, norm_pages)
     vision_data = enrich_visual_pages_with_gemini(pdf_bytes, visual_pages, "LPP Sinsay Tech Pack") if (use_gemini and visual_pages) else None
     if vision_data:
         if vision_data.get("licensor") and not licensor:

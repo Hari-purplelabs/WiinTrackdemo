@@ -36,7 +36,7 @@ from app.services.po_extractor import extract_po_document
 from app.services.po_factory import compute_suggested_plan_dates, create_or_revise_po_from_extraction
 from app.services.sheet_sync import export_excel_workbook
 from app.services.storage import save_checkpoint_photo, save_tech_pack, save_uploaded_pdf
-from app.services.tech_pack_parsers import extract_style_thumbnail_from_pdf_page
+from app.services.tech_pack_parsers import extract_style_thumbnail_from_pdf_page, release_pdf_memory
 
 
 def _generate_sample_proof_png(title: str, subtitle: str, bg_hex: tuple[int, int, int]) -> bytes:
@@ -703,6 +703,7 @@ def seed_database(db: Session) -> None:
 
     db.commit()
     export_excel_workbook(db)
+    release_pdf_memory()
 
 
 def _attach_real_tech_pack_thumbnails(db: Session) -> None:
@@ -732,46 +733,56 @@ def _attach_real_tech_pack_thumbnails(db: Session) -> None:
         "TD-402": ("GoldenTouch_LittleLass_61p.pdf", 48, "Golden Touch"),
     }
 
-    pdf_cache: dict[str, bytes] = {}
-    tp_url_cache: dict[str, str] = {}
-    thumb_cache: dict[tuple[str, int], str] = {}
+    # Group styles by PDF filename so each tech pack opens ONCE from disk and is freed immediately
+    # (never caches all 18+ MB of raw PDFs in memory simultaneously — vital on 512 MB cloud containers!)
+    import fitz
 
+    by_file: dict[str, list[tuple[Style, int, str]]] = {}
     styles = db.query(Style).filter(Style.deleted_at.is_(None)).all()
     for st in styles:
         spec = style_tp_map.get(st.style_code)
-        # Also attach Sinsay 176OJ real CAD flat onto LPP pending PO style if style_code matches XH302
         if not spec and st.po and "LPP" in (st.po.buyer_name or "").upper():
             spec = ("Sinsay_176OJ_TechPack.pdf", 0, "LPP SINSAY")
         if not spec and st.po and "WOOLWORTH" in (st.po.buyer_name or "").upper():
             spec = ("Woolworth_44392700_Artwork.pdf", 0, "WOOLWORTH")
         if not spec:
             continue
-
         fname, p_idx, hint = spec
+        by_file.setdefault(fname, []).append((st, p_idx, hint))
+
+    for fname, items in by_file.items():
         pdf_path = tp_dir / fname
         if not pdf_path.exists():
             continue
 
-        if fname not in pdf_cache:
-            pdf_cache[fname] = pdf_path.read_bytes()
-            _, saved_tp_url = save_tech_pack(pdf_cache[fname], fname, "application/pdf")
-            tp_url_cache[fname] = saved_tp_url
+        raw_tp = pdf_path.read_bytes()
+        _, saved_tp_url = save_tech_pack(raw_tp, fname, "application/pdf")
+        del raw_tp
 
-        cache_key = (fname, p_idx)
-        if cache_key not in thumb_cache:
-            res = extract_style_thumbnail_from_pdf_page(pdf_cache[fname], page_index=p_idx, buyer_hint=hint)
-            if res:
-                img_bytes, ext = res
-                _, saved_thumb_url = save_checkpoint_photo(
-                    img_bytes, f"tp_garment_{st.style_code}_{p_idx}.{ext}", f"image/{ext}"
-                )
-                thumb_cache[cache_key] = saved_thumb_url
-
-        if cache_key in thumb_cache:
-            st.thumbnail_url = thumb_cache[cache_key]
-            if not st.tech_pack_filename:
-                st.tech_pack_filename = fname
-                st.tech_pack_url = tp_url_cache[fname]
+        thumb_cache: dict[int, str] = {}
+        doc = None
+        try:
+            doc = fitz.open(str(pdf_path))
+            for st, p_idx, hint in items:
+                if p_idx not in thumb_cache:
+                    res = extract_style_thumbnail_from_pdf_page(None, page_index=p_idx, buyer_hint=hint, doc=doc)
+                    if res:
+                        img_bytes, ext = res
+                        _, saved_thumb_url = save_checkpoint_photo(
+                            img_bytes, f"tp_garment_{st.style_code}_{p_idx}.{ext}", f"image/{ext}"
+                        )
+                        thumb_cache[p_idx] = saved_thumb_url
+                if p_idx in thumb_cache:
+                    st.thumbnail_url = thumb_cache[p_idx]
+                    if not st.tech_pack_filename:
+                        st.tech_pack_filename = fname
+                        st.tech_pack_url = saved_tp_url
+        except Exception:
+            pass
+        finally:
+            if doc is not None:
+                doc.close()
+            release_pdf_memory()
 
 
 def _ensure_seeded_planned_dates(

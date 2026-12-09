@@ -10,6 +10,12 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: "3.12.8"
+      - key: MALLOC_ARENA_MAX
+        value: "2"
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: WEB_CONCURRENCY
+        value: "1"
       - key: COMPANY_NAME
         value: "Wiintrack Exports"
       - key: APP_NAME

@@ -56,15 +56,46 @@ export function setUnauthorizedHandler(fn: (() => void) | null) {
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const token = getAuthToken();
+  const method = (init?.method || "GET").toUpperCase();
   const headers: Record<string, string> = {
     ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...((init?.headers as Record<string, string>) || {}),
   };
 
-  const res = await fetch(`${API_BASE}${path}`, { ...init, headers });
+  const maxAttempts = method === "GET" ? 2 : 1;
+  let res: Response | null = null;
+  let lastNetworkErr: unknown = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      res = await fetch(`${API_BASE}${path}`, { ...init, headers });
+      if (method === "GET" && (res.status === 502 || res.status === 503) && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 2500));
+        continue;
+      }
+      break;
+    } catch (err) {
+      lastNetworkErr = err;
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 2500));
+        continue;
+      }
+    }
+  }
+
+  if (!res) {
+    const rawMsg = lastNetworkErr instanceof Error ? lastNetworkErr.message : String(lastNetworkErr || "Network error");
+    const friendly = rawMsg.toLowerCase().includes("failed to fetch") || rawMsg.toLowerCase().includes("network")
+      ? "Could not reach the Wiintrack API server — if the cloud backend was waking up or restarting, please wait 15 seconds and try again."
+      : rawMsg;
+    throw new ApiError(friendly, 0, "NETWORK_UNREACHABLE");
+  }
+
   if (!res.ok) {
-    let message = `HTTP ${res.status}`;
+    let message = res.status === 502 || res.status === 503
+      ? "The Wiintrack API server is warming up or busy — please retry in 15 seconds."
+      : `HTTP ${res.status}`;
     let code: string | undefined;
     try {
       const err = await res.json();
@@ -75,7 +106,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
         message = String(err.detail);
       }
     } catch {
-      // ignore
+      // ignore non-JSON proxy error bodies
     }
     if (res.status === 401 && !path.startsWith("/api/auth/login")) {
       setAuthToken(null);

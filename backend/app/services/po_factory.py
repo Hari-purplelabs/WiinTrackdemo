@@ -37,7 +37,7 @@ from app.models import (
 from app.services.escalation_engine import get_owner, notify_buyer_input_received, record_notification, resolve_effective_assignee
 from app.services.po_extractor import compute_revision_diff
 from app.services.storage import save_checkpoint_photo
-from app.services.tech_pack_parsers import extract_style_thumbnail_from_pdf_page
+from app.services.tech_pack_parsers import extract_style_thumbnail_from_pdf_page, release_pdf_memory
 
 
 DEFAULT_INPUTS_READINESS: Dict[str, Dict[str, str]] = {
@@ -246,33 +246,43 @@ def generate_style_thumbnail_png(style_name: str, buyer_name: str, garment_hint:
 
 
 def extract_thumbnail_from_pdf(
-    pdf_bytes: bytes,
+    pdf_bytes: Optional[bytes],
     style_name: str,
     buyer_name: str,
     page_index: int = 0,
+    doc: Optional[fitz.Document] = None,
 ) -> str:
     """Extracts the real garment photo or sketch from the style's PDF page; falls back to flat sketch."""
-    if pdf_bytes and pdf_bytes[:5] == b"%PDF-":
-        extracted_img = extract_style_thumbnail_from_pdf_page(pdf_bytes, page_index=page_index, buyer_hint=buyer_name)
+    has_pdf = doc is not None or bool(pdf_bytes and pdf_bytes[:5] == b"%PDF-")
+    if has_pdf:
+        extracted_img = extract_style_thumbnail_from_pdf_page(
+            pdf_bytes, page_index=page_index, buyer_hint=buyer_name, doc=doc
+        )
         if extracted_img:
             img_bytes, ext = extracted_img
             _, url = save_checkpoint_photo(img_bytes, f"po_garment_{uuid.uuid4().hex[:8]}.{ext}", f"image/{ext}")
             return url
+        owns_doc = False
+        fallback_doc = doc
         try:
-            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-            for page in doc[:4]:
-                for img_info in page.get_images(full=True):
-                    xref = img_info[0]
-                    base = doc.extract_image(xref)
-                    w, h = base.get("width", 0), base.get("height", 0)
-                    if w >= 140 and h >= 140 and max(w / max(h, 1), h / max(w, 1)) <= 2.2:
-                        ext = base.get("ext", "png")
-                        _, url = save_checkpoint_photo(base["image"], f"po_garment_{uuid.uuid4().hex[:8]}.{ext}", f"image/{ext}")
-                        doc.close()
-                        return url
-            doc.close()
+            if fallback_doc is None and pdf_bytes:
+                fallback_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+                owns_doc = True
+            if fallback_doc is not None:
+                for page in fallback_doc[:4]:
+                    for img_info in page.get_images(full=True):
+                        xref = img_info[0]
+                        base = fallback_doc.extract_image(xref)
+                        w, h = base.get("width", 0), base.get("height", 0)
+                        if w >= 140 and h >= 140 and max(w / max(h, 1), h / max(w, 1)) <= 2.2:
+                            ext = base.get("ext", "png")
+                            _, url = save_checkpoint_photo(base["image"], f"po_garment_{uuid.uuid4().hex[:8]}.{ext}", f"image/{ext}")
+                            return url
         except Exception:
             pass
+        finally:
+            if owns_doc and fallback_doc is not None:
+                fallback_doc.close()
     return generate_style_thumbnail_png(style_name, buyer_name)
 
 
@@ -752,72 +762,91 @@ def create_or_revise_po_from_extraction(
         ]
     )
 
-    for sdef in style_defs:
-        page_idx = int(sdef.get("start_page") or 0)
-        thumb = (
-            extract_thumbnail_from_pdf(clean_pdf_bytes, sdef["style_name"], po.buyer_name, page_index=page_idx)
-            if clean_pdf_bytes
-            else generate_style_thumbnail_png(sdef["style_name"], po.buyer_name, sdef.get("garment_category", ""))
-        )
-        unit_fob = float(sdef.get("fob_price") or 0.0)
-        if not unit_fob and int(sdef.get("total_pieces") or 0) > 0:
-            unit_fob = round(float(sdef.get("total_value") or 0.0) / max(int(sdef.get("total_pieces") or 1), 1), 2)
-        st_spec_status = sdef.get("spec_status") or ("rfq" if bool(sdef.get("is_rfq", po.is_rfq)) else "complete")
-        style = Style(
-            po_id=po.id,
-            style_code=sdef.get("style_code", po.style_code),
-            style_name=sdef.get("style_name", po.style_name),
-            garment_category=sdef.get("garment_category", ""),
-            season=sdef.get("season") or po.season or "",
-            pdm_number=sdef.get("pdm_number") or sdef.get("style_code", po.style_code),
-            department=sdef.get("department") or "",
-            wgr=sdef.get("wgr") or "",
-            licensor=sdef.get("licensor") or "",
-            license_name=sdef.get("license_name") or "",
-            fob_price=unit_fob,
-            document_type=sdef.get("document_type") or po.document_type,
-            is_rfq=bool(sdef.get("is_rfq", po.is_rfq)),
-            spec_status=st_spec_status,
-            sample_size=sdef.get("sample_size") or "",
-            photo_size=sdef.get("photo_size") or "",
-            components_json=json.dumps(sdef.get("components") or []),
-            trims_bom_json=json.dumps(sdef.get("trims_bom") or []),
-            compliance_checklist_json=json.dumps(sdef.get("compliance_checklist") or []),
-            artwork_specs_json=json.dumps(sdef.get("artwork_specs") or []),
-            revision_comments_json=json.dumps(sdef.get("revision_comments") or []),
-            inputs_readiness_json=json.dumps(default_inputs_readiness(sdef.get("inputs_readiness"))),
-            fabric_description=sdef.get("fabric_description") or po.fabric_description,
-            colors_json=json.dumps(sdef.get("colors") or extracted.get("colors") or []),
-            sizes_json=json.dumps(sdef.get("sizes") or extracted.get("sizes") or []),
-            total_pieces=int(sdef.get("total_pieces") or 0),
-            total_value=float(sdef.get("total_value") or 0.0),
-            shipment_date=sdef.get("shipment_date") or po.earliest_shipment_date,
-            status=status,
-            pinned=bool(sdef.get("pinned", False)),
-            thumbnail_url=thumb,
-            assigned_manager_id=sdef.get("assigned_manager_id", assigned_manager_id),
-            assigned_merchandiser_id=sdef.get("assigned_merchandiser_id", assigned_merchandiser_id),
-            complexity_weight=po.complexity_weight,
-        )
-        db.add(style)
-        db.flush()
-        # Per-style triggered checkpoints take precedence over PO-wide triggers when present!
-        st_triggered = (
-            {t["key"]: t.get("reason", "") for t in sdef["triggered_optional_checkpoints"]}
-            if "triggered_optional_checkpoints" in sdef
-            else triggered_map
-        )
-        create_checkpoints_for_style(
-            db,
-            po,
-            style,
-            sample_deadlines,
-            st_triggered,
-            auto_na_keys=sdef.get("auto_na_checkpoints") or extracted.get("auto_na_checkpoints") or [],
-            spec_status=st_spec_status,
-            colorways_lab_dip=sdef.get("colorways_lab_dip"),
-            colorways_strike_off=sdef.get("colorways_strike_off"),
-        )
+    # Open multi-style PDF ONCE instead of reopening N times (crucial for 19-style WavePLM bundles on 512MB RAM!)
+    shared_pdf_doc: Optional[fitz.Document] = None
+    if clean_pdf_bytes and clean_pdf_bytes[:5] == b"%PDF-":
+        try:
+            shared_pdf_doc = fitz.open(stream=clean_pdf_bytes, filetype="pdf")
+        except Exception:
+            shared_pdf_doc = None
+
+    try:
+        for sdef in style_defs:
+            page_idx = int(sdef.get("start_page") or 0)
+            thumb = (
+                extract_thumbnail_from_pdf(
+                    clean_pdf_bytes,
+                    sdef["style_name"],
+                    po.buyer_name,
+                    page_index=page_idx,
+                    doc=shared_pdf_doc,
+                )
+                if (shared_pdf_doc is not None or clean_pdf_bytes)
+                else generate_style_thumbnail_png(sdef["style_name"], po.buyer_name, sdef.get("garment_category", ""))
+            )
+            unit_fob = float(sdef.get("fob_price") or 0.0)
+            if not unit_fob and int(sdef.get("total_pieces") or 0) > 0:
+                unit_fob = round(float(sdef.get("total_value") or 0.0) / max(int(sdef.get("total_pieces") or 1), 1), 2)
+            st_spec_status = sdef.get("spec_status") or ("rfq" if bool(sdef.get("is_rfq", po.is_rfq)) else "complete")
+            style = Style(
+                po_id=po.id,
+                style_code=sdef.get("style_code", po.style_code),
+                style_name=sdef.get("style_name", po.style_name),
+                garment_category=sdef.get("garment_category", ""),
+                season=sdef.get("season") or po.season or "",
+                pdm_number=sdef.get("pdm_number") or sdef.get("style_code", po.style_code),
+                department=sdef.get("department") or "",
+                wgr=sdef.get("wgr") or "",
+                licensor=sdef.get("licensor") or "",
+                license_name=sdef.get("license_name") or "",
+                fob_price=unit_fob,
+                document_type=sdef.get("document_type") or po.document_type,
+                is_rfq=bool(sdef.get("is_rfq", po.is_rfq)),
+                spec_status=st_spec_status,
+                sample_size=sdef.get("sample_size") or "",
+                photo_size=sdef.get("photo_size") or "",
+                components_json=json.dumps(sdef.get("components") or []),
+                trims_bom_json=json.dumps(sdef.get("trims_bom") or []),
+                compliance_checklist_json=json.dumps(sdef.get("compliance_checklist") or []),
+                artwork_specs_json=json.dumps(sdef.get("artwork_specs") or []),
+                revision_comments_json=json.dumps(sdef.get("revision_comments") or []),
+                inputs_readiness_json=json.dumps(default_inputs_readiness(sdef.get("inputs_readiness"))),
+                fabric_description=sdef.get("fabric_description") or po.fabric_description,
+                colors_json=json.dumps(sdef.get("colors") or extracted.get("colors") or []),
+                sizes_json=json.dumps(sdef.get("sizes") or extracted.get("sizes") or []),
+                total_pieces=int(sdef.get("total_pieces") or 0),
+                total_value=float(sdef.get("total_value") or 0.0),
+                shipment_date=sdef.get("shipment_date") or po.earliest_shipment_date,
+                status=status,
+                pinned=bool(sdef.get("pinned", False)),
+                thumbnail_url=thumb,
+                assigned_manager_id=sdef.get("assigned_manager_id", assigned_manager_id),
+                assigned_merchandiser_id=sdef.get("assigned_merchandiser_id", assigned_merchandiser_id),
+                complexity_weight=po.complexity_weight,
+            )
+            db.add(style)
+            db.flush()
+            # Per-style triggered checkpoints take precedence over PO-wide triggers when present!
+            st_triggered = (
+                {t["key"]: t.get("reason", "") for t in sdef["triggered_optional_checkpoints"]}
+                if "triggered_optional_checkpoints" in sdef
+                else triggered_map
+            )
+            create_checkpoints_for_style(
+                db,
+                po,
+                style,
+                sample_deadlines,
+                st_triggered,
+                auto_na_keys=sdef.get("auto_na_checkpoints") or extracted.get("auto_na_checkpoints") or [],
+                spec_status=st_spec_status,
+                colorways_lab_dip=sdef.get("colorways_lab_dip"),
+                colorways_strike_off=sdef.get("colorways_strike_off"),
+            )
+    finally:
+        if shared_pdf_doc is not None:
+            shared_pdf_doc.close()
+        release_pdf_memory()
 
     db.commit()
     db.refresh(po)

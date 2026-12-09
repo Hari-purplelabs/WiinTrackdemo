@@ -38,6 +38,7 @@ from app.services.po_extractor import UnsupportedDocumentError, extract_po_docum
 from app.services.po_factory import create_or_revise_po_from_extraction
 from app.services.sheet_sync import export_excel_in_background
 from app.services.storage import save_uploaded_pdf
+from app.services.tech_pack_parsers import release_pdf_memory
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
 
@@ -332,7 +333,7 @@ def get_order(
 
 
 @router.post("/upload")
-async def upload_and_extract_po(
+def upload_and_extract_po(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     email_subject: str = Form(""),
@@ -341,7 +342,11 @@ async def upload_and_extract_po(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    raw_bytes = await file.read()
+    """
+    Runs synchronously inside FastAPI's AnyIO worker threadpool so CPU-bound PDF extraction
+    never blocks uvicorn's asyncio event loop (keeping /api/health responsive on 0.1 vCPU hosts).
+    """
+    raw_bytes = file.file.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
@@ -368,17 +373,23 @@ async def upload_and_extract_po(
             status_code=422,
             detail={"code": "UNSUPPORTED_DOCUMENT", "message": str(exc)},
         )
+    finally:
+        del raw_bytes
 
     stored_path, _ = save_uploaded_pdf(clean_bytes, file.filename or "po.pdf")
     prev_ids = {p.id for p in db.query(PurchaseOrder.id).all()}
-    po, revision = create_or_revise_po_from_extraction(
-        db,
-        extracted,
-        stored_path,
-        email_subject=email_subject,
-        email_body=email_body,
-        clean_pdf_bytes=clean_bytes,
-    )
+    try:
+        po, revision = create_or_revise_po_from_extraction(
+            db,
+            extracted,
+            stored_path,
+            email_subject=email_subject,
+            email_body=email_body,
+            clean_pdf_bytes=clean_bytes,
+        )
+    finally:
+        del clean_bytes
+        release_pdf_memory()
     linked_existing = (po.id in prev_ids) and (revision is None)
     background_tasks.add_task(export_excel_in_background)
     return {

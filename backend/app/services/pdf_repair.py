@@ -147,6 +147,7 @@ def validate_and_repair_pdf(
 
     working_bytes = raw_bytes
 
+    is_clean_large_pdf = False
     if probe is not None:
         if probe.needs_pass:
             report.was_encrypted = True
@@ -162,10 +163,32 @@ def validate_and_repair_pdf(
             out_buf = io.BytesIO()
             probe.save(out_buf, garbage=4, deflate=True, clean=True)
             working_bytes = out_buf.getvalue()
+            del out_buf
             report.was_repaired = True
             report.repaired_size_bytes = len(working_bytes)
             report.actions_taken.append("Unlocked encrypted PDF using provided password and saved clean copy")
+        else:
+            # Skip heavy pure-Python pypdf tree allocation on clean >2MB modern PLM PDFs (saves ~50MB RAM on 512MB hosts)
+            has_oracle_marker = (b"/CreatorDate (" in working_bytes[:4096]) or (b"Oracle" in working_bytes[:4096])
+            is_clean_large_pdf = (
+                len(working_bytes) > 2 * 1024 * 1024
+                and not getattr(probe, "is_repaired", False)
+                and not has_oracle_marker
+            )
+            if is_clean_large_pdf:
+                page_texts = [page.get_text("text") for page in probe]
+                report.page_count = len(probe)
         probe.close()
+
+    if is_clean_large_pdf:
+        report.original_valid = True
+        report.repaired_valid = True
+        alpha_chars = sum(len(re.sub(r"\s+", "", t)) for t in page_texts)
+        report.is_scanned_pdf = report.page_count > 0 and alpha_chars < 40
+        if report.is_scanned_pdf:
+            report.actions_taken.append("Detected scanned / image-only PDF (0 selectable text)")
+        fitz.TOOLS.store_shrink(100)
+        return working_bytes, report, page_texts
 
     is_valid, err, pages, is_enc = _check_strict_pypdf(working_bytes)
     if is_enc and not password:
@@ -203,6 +226,7 @@ def validate_and_repair_pdf(
     page_texts = [page.get_text("text") for page in doc]
     report.page_count = len(doc)
     doc.close()
+    fitz.TOOLS.store_shrink(100)
 
     alpha_chars = sum(len(re.sub(r"\s+", "", t)) for t in page_texts)
     report.is_scanned_pdf = report.page_count > 0 and alpha_chars < 40
