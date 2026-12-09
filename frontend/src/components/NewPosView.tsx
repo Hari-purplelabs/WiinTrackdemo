@@ -91,6 +91,30 @@ const STAGE_DEPENDENCY_HINT: Record<string, string> = {
   nominated_lab_docs: "After PP Sample (PPS)",
 };
 
+const ENGINE_BADGE_MAP: Record<string, { label: string; isAi: boolean }> = {
+  deterministic_kik_v2: { label: "KiK SAP Parser · No AI", isAi: false },
+  deterministic_kik_v1: { label: "KiK SAP Parser · No AI", isAi: false },
+  deterministic_lpp_v2: { label: "LPP PO Parser · No AI", isAi: false },
+  deterministic_lpp_v1: { label: "LPP PO Parser · No AI", isAi: false },
+  deterministic_woolworth_v2: { label: "Woolworth PO Parser · No AI", isAi: false },
+  deterministic_woolworth_v1: { label: "Woolworth PO Parser · No AI", isAi: false },
+  deterministic_kik_pdm_v1: { label: "KiK PDM Parser · No AI", isAi: false },
+  deterministic_woolworth_artwork_v1: { label: "Woolworth Artwork Parser · No AI", isAi: false },
+  deterministic_waveplm_multistyle_v1: { label: "WavePLM Multi-Style Parser · No AI", isAi: false },
+  deterministic_lpp_sinsay_techpack_v1: { label: "Sinsay Tech Pack Parser · No AI", isAi: false },
+  universal_parser_v2: { label: "Offline Universal Parser · No AI", isAi: false },
+  scanned_needs_ocr: { label: "Scanned PDF · Manual / Vision OCR", isAi: false },
+};
+
+function describeExtractionEngine(engine?: string): { label: string; isAi: boolean } | null {
+  if (!engine) return null;
+  if (ENGINE_BADGE_MAP[engine]) return ENGINE_BADGE_MAP[engine];
+  if (engine.toLowerCase().startsWith("gemini")) {
+    return { label: `Gemini AI (${engine.replace(/^gemini_/i, "")})`, isAi: true };
+  }
+  return { label: `${engine} · No AI`, isAi: false };
+}
+
 export default function NewPosView({ pendingOrders, users, ownerId, isOwner = true, onRefresh }: Props) {
   const [selectedPoId, setSelectedPoId] = useState<number | null>(pendingOrders[0]?.id ?? null);
   const [uploading, setUploading] = useState(false);
@@ -508,6 +532,22 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                       </span>
                       <span className="font-semibold uppercase tracking-wider text-[#C96442]">{activePo.buyer_name}</span>
                       <span className="text-[#6B6860]">· PO {activePo.po_number}</span>
+                      {(() => {
+                        const eng = describeExtractionEngine(activePo.extraction_engine);
+                        if (!eng) return null;
+                        return (
+                          <span
+                            title="Shows whether this PO was parsed by deterministic PDF code (no LLM) or Gemini AI"
+                            className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                              eng.isAi
+                                ? "bg-[#FFF3EC] text-[#C25427]"
+                                : "bg-[#F4F3EF] text-[#5B5852]"
+                            }`}
+                          >
+                            {eng.label}
+                          </span>
+                        );
+                      })()}
                       {activePo.pdf_repair?.was_repaired && (
                         <span className="inline-flex items-center gap-1 rounded-full bg-[#EDF3EE] px-2 py-0.5 text-[11px] font-semibold text-[#3F6951]">
                           <Wrench className="h-3 w-3" /> Auto-repaired PDF

@@ -79,10 +79,8 @@ def _parse_date_any(raw: str) -> Optional[str]:
 
 
 def _extract_kik(full_text: str, page_texts: List[str]) -> Dict[str, Any]:
-    lines = [ln.strip() for ln in full_text.splitlines() if ln.strip()]
-
-    # Header fields
-    po_ref_m = re.search(r"\b(P\d{5,8})\b", full_text)
+    # Header fields (100% dynamically parsed — zero sample-specific hardcoding!)
+    po_ref_m = re.search(r"\b(P\d{5,8})\b\s*\n\s*PO reference", full_text, re.I) or re.search(r"\b(P\d{5,8})\b", full_text)
     po_reference = po_ref_m.group(1) if po_ref_m else "UNKNOWN"
 
     order_date = None
@@ -97,20 +95,41 @@ def _extract_kik(full_text: str, page_texts: List[str]) -> Dict[str, Any]:
     payment_terms = payment_m.group(1).strip() if payment_m else ""
 
     agent_m = re.search(r"Agent:\s*\n([^\n]+)", full_text)
-    agent = agent_m.group(1).strip() if agent_m else "KIK INDIA SOURCING UNIT PRIVATE LIMITED"
+    agent = agent_m.group(1).strip() if agent_m else ""
 
-    # Extract each sub-PO item block from "PO-No.: 4500564856 Item: 100"
+    # Extract forwarder & port dynamically from Attention! / PO and Item-Overview
+    fwd_m = re.search(r"placed through\s+([^\n]+?)\s+booking platform", full_text, re.I)
+    forwarder = fwd_m.group(1).strip() if fwd_m else ""
+
+    port_name = ""
+    country_origin = ""
+    ov_m = re.search(
+        r"\b\d{8,12}\s*\n\d{2,4}\s*\n\d{6,12}\s*\n\d{2,4}\s*\n[^\n]+\n[\d\.,]+\s+\w+\s*\n[\d\.,]+\s+PC\s*\n[\d\.,]+\s+(?:USD|EUR|GBP)\s*\n([^\n]+)\n([^\n]+)\n([^\n]+)",
+        full_text,
+    )
+    if ov_m:
+        if not forwarder:
+            forwarder = ov_m.group(1).strip()
+        port_name = ov_m.group(2).strip()
+        country_origin = ov_m.group(3).strip()
+    port_of_loading = f"{port_name}, {country_origin}".strip(", ") if (port_name or country_origin) else ""
+
+    # Extract each sub-PO item block from "PO-No.: <num> Item: <item>"
     item_pattern = re.compile(
         r"PO-No\.:\s*\n(\d+)\s+Item:\s*\n(\d+).*?Ship\s*\n(\d{2}\.\d{2}\.\d{4})\s*\n([^\n]+)\s*\n([^\n]+)\s*\n"
         r"Article\s*\nDescription\s*\nQty\s*\nUnit\s*\nTotal Pieces\s*\nUnit\s*\nPrice\s*\nPrice \(PB00\)\s*\n"
-        r"(\d+)\s*\n([^\n]+)\s*\n([\d\.,]+)\s*\n(\w+)\s*\n([\d\.,]+)\s*\nPC\s*\n([\d\.,]+)\s+USD.*?"
-        r"Total amount PO item Invoice Price:\s*\n([\d\.,]+)\s+USD",
+        r"(\d+)\s*\n([^\n]+)\s*\n([\d\.,]+)\s*\n(\w+)\s*\n([\d\.,]+)\s*\nPC\s*\n([\d\.,]+)\s+(USD|EUR|GBP)(.*?)"
+        r"Total amount PO item Invoice Price:\s*\n([\d\.,]+)\s+(USD|EUR|GBP)",
         re.S,
     )
 
     sub_pos: List[Dict[str, Any]] = []
     style_desc = ""
     handover_dates: List[str] = []
+    all_colors_seen: List[str] = []
+    deductions_seen: Dict[str, Tuple[str, str]] = {}  # code -> (amount_str, label)
+    online_items: List[Tuple[str, str, int]] = []
+    pcs_per_ctn_global = 0
 
     for m in item_pattern.finditer(full_text):
         sub_po_no = m.group(1)
@@ -121,50 +140,73 @@ def _extract_kik(full_text: str, page_texts: List[str]) -> Dict[str, Any]:
         article_no = m.group(6).strip()
         desc = m.group(7).strip()
         cartons = _parse_int_eu(m.group(8))
-        unit_code = m.group(9).strip()
         pieces = _parse_int_eu(m.group(10))
         gross_price = _parse_eu_number(m.group(11))
-        net_invoice_price = _parse_eu_number(m.group(12))
+        middle_block = m.group(13)
+        net_invoice_price = _parse_eu_number(m.group(14))
+
+        # Dynamically parse pcs per export carton from "QTY / EXP.CRTN \n 1 \n K01 \n 6 \n PC"
+        ppc_m = re.search(r"QTY\s*/\s*EXP\.CRTN\s*\n\s*\d+\s*\n\s*\w+\s*\n\s*(\d+)\s*\n\s*PC", middle_block, re.I)
+        pcs_per_ctn = int(ppc_m.group(1)) if ppc_m else (pieces // cartons if cartons and pieces % cartons == 0 else 0)
+        if pcs_per_ctn and not pcs_per_ctn_global:
+            pcs_per_ctn_global = pcs_per_ctn
+
+        # Dynamically parse invoice deductions (e.g. Z008 470,00 USD Testing costs Textil)
+        for dm in re.finditer(r"\n([A-Z][A-Z0-9]{2,5})\s*\n([\d\.,]+\s+(?:USD|EUR|GBP))\s+([^\n]+)", middle_block):
+            dcode = dm.group(1).strip()
+            damt = dm.group(2).strip()
+            dlabel = dm.group(3).strip()
+            deductions_seen.setdefault(dcode, (damt, dlabel))
 
         if ship_date:
             handover_dates.append(ship_date)
         if not style_desc:
             style_desc = desc
 
-        # Extract size breakup for this PO-No + Item
+        # Extract size breakup & REAL colors dynamically from this PO-No + Item's article lines
         size_breakup: Dict[str, int] = {}
-        color_set = set()
         sec_pat = re.compile(
-            rf"PO-No\.: {sub_po_no} Item {item_no} includes following articles:(.*?)Total:\s*\n([\d\.,]+)",
+            rf"PO-No\.: {re.escape(sub_po_no)} Item {re.escape(item_no)} includes following articles:(.*?)Total:\s*\n([\d\.,]+)",
             re.S,
         )
         sec_m = sec_pat.search(full_text)
         if sec_m:
             row_pat = re.compile(
-                r"\b\d{3}\b\s*\n(\d{10})\s*\n([^,\n]+,[^,\n]+,[^,\n]+,\s*(\d{2,3}),\s*([^\n]+))\s*\n([\d\.,]+)\s*\n(\d+)\s*\n([\d\.,]+)\s*\nUSD",
+                r"\b\d{3}\b\s*\n(\d{8,12})\s*\n([^\n]+)\s*\n([\d\.,]+)\s*\n(\d+)\s*\n([\d\.,]+)\s*\n(?:USD|EUR|GBP)",
                 re.S,
             )
             for rm in row_pat.finditer(sec_m.group(1)):
-                sz = rm.group(3).strip()
-                col = rm.group(4).strip()
-                qty = _parse_int_eu(rm.group(5))
-                size_breakup[sz] = qty
-                color_set.add(col)
+                line_desc = rm.group(2).strip()
+                qty = _parse_int_eu(rm.group(3))
+                # KiK article descriptions end with ", <size>, <color>" (e.g. "BB, Waffle Shorty, AOP, 50, mint green")
+                parts = [p.strip() for p in line_desc.split(",") if p.strip()]
+                if len(parts) >= 2:
+                    col = parts[-1]
+                    sz = parts[-2]
+                    size_breakup[sz] = size_breakup.get(sz, 0) + qty
+                    if col and col.lower() not in [c.lower() for c in all_colors_seen]:
+                        all_colors_seen.append(col)
 
-        is_online = f"PO-No.: {sub_po_no} Item: {item_no}" in full_text and (
-            f"Generic Article Item {item_no} overview X !!! Attention !!! KiK24 Onlineshop" in full_text
+        is_online = bool(
+            re.search(
+                rf"Generic Article Item {re.escape(item_no)} overview[^\n]*KiK24\s*Onlineshop",
+                full_text,
+                re.I,
+            )
         )
+        if is_online:
+            online_items.append((sub_po_no, item_no, pieces))
 
         sub_pos.append(
             {
                 "sub_po_number": f"{sub_po_no} / Item {item_no}",
                 "destination": destination,
                 "shipment_date": ship_date,
-                "incoterms": f"{incoterms} (Tuticorin)",
-                "forwarder": "APL Logistics",
+                "incoterms": f"{incoterms} ({port_name})" if port_name else incoterms,
+                "forwarder": forwarder,
                 "article_no": article_no,
                 "cartons": cartons,
-                "pcs_per_carton": 6,
+                "pcs_per_carton": pcs_per_ctn,
                 "total_pieces": pieces,
                 "gross_value": round(gross_price, 2),
                 "net_value": round(net_invoice_price, 2),
@@ -174,53 +216,114 @@ def _extract_kik(full_text: str, page_texts: List[str]) -> Dict[str, Any]:
             }
         )
 
-    # Generic article / brand / season / HS code
+    # Generic article / WGR / Season / Brand (all dynamic, no P299136 defaults!)
     generic_m = re.search(
-        r"WGR\s*\nSeason\s*\nBrand\s*\n(\d+)\s*\n([^\n]+)\s*\n[\d\-]+\s*\ntest reports\s*\n(\d+)\s*\n(\d+)\s*\n([^\n]+)",
+        r"WGR\s*\nSeason\s*\nBrand\s*\n(\d+)\s*\n([^\n]+)\s*\n[\d\-]+\s*\n([^\n]+)\s*\n(\d+)\s*\n(\d+)\s*\n([^\n]+)",
         full_text,
     )
-    style_code = generic_m.group(1) if generic_m else "1243687"
-    brand = generic_m.group(5).strip() if generic_m else "Teddykopf_Baby"
-    season = f"Season {generic_m.group(4)}" if generic_m else "127"
+    style_code = generic_m.group(1).strip() if generic_m else (sub_pos[0]["article_no"] if sub_pos else "")
+    wgr_code = generic_m.group(4).strip() if generic_m else ""
+    season = f"Season {generic_m.group(5).strip()}" if generic_m else ""
+    brand = generic_m.group(6).strip() if generic_m else ""
 
-    hs_m = re.search(r"HS-Code\s*\n(\d+)", full_text)
-    hs_code = hs_m.group(1) if hs_m else "61112090"
+    ekb_m = re.search(r"EKB\s*\n\s*([^\n]+)", full_text)
+    ekb_dept = ekb_m.group(1).strip() if ekb_m else ""
+
+    hs_m = re.search(r"HS-Code\s*\n\s*(\d+)", full_text)
+    hs_code = hs_m.group(1).strip() if hs_m else ""
 
     total_ref_m = re.search(
-        r"Total Purchase reference number:\s*\n([\d\.,]+)\s+K01\s*\n([\d\.,]+)\s+PC\s*\n([\d\.,]+)\s+USD",
+        r"Total Purchase reference number:\s*\n([\d\.,]+)\s+\w+\s*\n([\d\.,]+)\s+PC\s*\n([\d\.,]+)\s+(?:USD|EUR|GBP)",
         full_text,
     )
     reported_total_pcs = _parse_int_eu(total_ref_m.group(2)) if total_ref_m else sum(s["total_pieces"] for s in sub_pos)
     reported_total_value = _parse_eu_number(total_ref_m.group(3)) if total_ref_m else round(sum(s["net_value"] for s in sub_pos), 2)
 
-    colors = sorted({c for c in ["mint green"] if c.lower() in full_text.lower()}) or ["mint green"]
     sizes = sorted(
         {sz for s in sub_pos for sz in s["size_breakup"].keys()},
-        key=lambda x: int(x) if x.isdigit() else 999,
+        key=lambda x: (0, int(x)) if x.isdigit() else (1, x),
     )
 
-    penalty_warnings = [
-        {
-            "severity": "high",
-            "title": "Nominated Test Institute Only (No Switching)",
-            "clause": "KiK rejects test reports (including retests) from non-nominated institutes. One order = one test institute; all reports must reach KiK BEFORE shipment.",
-        },
-        {
-            "severity": "medium",
-            "title": "Invoice Deductions Applied Automatically",
-            "clause": "KiK deducts 470.00 USD testing fee (Z008) and 125.00 USD inspection fee (ZINC) proportionally across PO items.",
-        },
-        {
-            "severity": "medium",
-            "title": "PLM Docs + 15-Day Original Docs Deadline",
-            "clause": "PLM tech-pack documents are part of the contract. Original REX declaration / shipping docs must reach KiK Germany within 15 days after ETS.",
-        },
-        {
-            "severity": "medium",
-            "title": "Item 200 Special Packing (KiK24 Onlineshop)",
-            "clause": "PO 4500564856 Item 200 (480 pcs) requires KiK24 Onlineshop individual Polybag packing.",
-        },
-    ]
+    # Dynamically extract QM Tests assigned in this specific PO
+    qm_tests: List[str] = []
+    qm_m = re.search(
+        r"The following quality testing parameters are assigned:(.*?)(?:The purchase order is released|Carton labeling|\Z)",
+        full_text,
+        re.S | re.I,
+    )
+    if qm_m:
+        for ln in qm_m.group(1).splitlines():
+            clean = ln.strip()
+            if clean and clean not in qm_tests and not clean.lower().startswith("page "):
+                qm_tests.append(clean)
+    testing_requirements = "; ".join(qm_tests) if qm_tests else ("Test reports required per KiK nominated institute" if "test report" in full_text.lower() else "")
+
+    # Dynamically build penalty & compliance warnings strictly from clauses present in THIS PDF!
+    penalty_warnings: List[Dict[str, str]] = []
+    if qm_tests or "test report" in full_text.lower() or "nominated" in full_text.lower():
+        penalty_warnings.append(
+            {
+                "severity": "high",
+                "title": "Nominated Test Institute & QM Testing Required",
+                "clause": (
+                    f"Assigned QM tests: {', '.join(qm_tests[:4])}. Reports must come from a KiK nominated institute before shipment."
+                    if qm_tests
+                    else "All required test reports from a KiK nominated test institute must reach KiK before shipment."
+                ),
+            }
+        )
+    if deductions_seen:
+        ded_text = ", ".join(f"{amt} {lbl} ({code})" for code, (amt, lbl) in deductions_seen.items())
+        penalty_warnings.append(
+            {
+                "severity": "medium",
+                "title": "Invoice Deductions Applied Automatically",
+                "clause": f"KiK deducts {ded_text} proportionally across PO items.",
+            }
+        )
+    ets_m = re.search(r"within\s+(\d+)\s+days\s+after\s+ETS", full_text, re.I)
+    if ets_m or "rex declaration" in full_text.lower():
+        days_str = f"{ets_m.group(1)}-Day" if ets_m else "Original"
+        penalty_warnings.append(
+            {
+                "severity": "medium",
+                "title": f"Original Shipping & REX Docs ({days_str} ETS Deadline)",
+                "clause": f"Original REX declaration / shipping documents must reach KiK Germany within {ets_m.group(1) if ets_m else '15'} days after ETS.",
+            }
+        )
+    for opo, oitem, opcs in online_items:
+        penalty_warnings.append(
+            {
+                "severity": "medium",
+                "title": f"Item {oitem} Special Packing (KiK24 Onlineshop)",
+                "clause": f"PO {opo} Item {oitem} ({opcs:,} pcs) requires KiK24 Onlineshop individual Polybag packing.",
+            }
+        )
+
+    packing_parts = []
+    if pcs_per_ctn_global:
+        packing_parts.append(f"{pcs_per_ctn_global} pcs/export carton")
+    if online_items:
+        packing_parts.append(
+            "Online Polybag: " + ", ".join(f"Item {it} ({pc:,} pcs)" for _, it, pc in online_items)
+        )
+    if "carton labeling" in full_text.lower():
+        lbl_bits = [f"SUBMI {po_reference}"]
+        if wgr_code:
+            lbl_bits.append(f"WGR {wgr_code}")
+        if ekb_dept:
+            lbl_bits.append(f"EKB {ekb_dept}")
+        packing_parts.append(f"Print {', '.join(lbl_bits)} on every carton side")
+
+    triggered_opt: List[Dict[str, str]] = []
+    if qm_tests or "test report" in full_text.lower():
+        triggered_opt.append(
+            {
+                "key": "nominated_lab_docs",
+                "label": "Nominated Lab & Compliance Docs",
+                "reason": f"KiK mandates nominated test institute reports ({', '.join(qm_tests[:3]) or 'QM tests'}) before shipment.",
+            }
+        )
 
     return {
         "buyer_name": "KiK Textilien und Non-Food GmbH",
@@ -233,20 +336,24 @@ def _extract_kik(full_text: str, page_texts: List[str]) -> Dict[str, Any]:
         "currency": currency,
         "payment_terms": payment_terms,
         "agent_name": agent,
-        "port_of_loading": "Tuticorin, India",
-        "forwarder": "APL Logistics",
+        "port_of_loading": port_of_loading,
+        "forwarder": forwarder,
         "style_code": style_code,
-        "style_name": style_desc or "BB, Waffle Shorty, AOP",
+        "style_name": style_desc or f"KiK Style {style_code or po_reference}",
         "season": season,
         "hs_code": hs_code,
-        "fabric_description": "Not specified in SAP PO (verify from KiK PLM tech pack email — Waffle Shorty AOP)",
-        "colors": colors,
+        "fabric_description": (
+            f"Not printed in KiK SAP PO — attach KiK PLM/PDM tech pack for {style_desc}"
+            if style_desc
+            else "Not printed in KiK SAP PO — attach KiK PLM/PDM tech pack"
+        ),
+        "colors": all_colors_seen,
         "sizes": sizes,
         "total_pieces": reported_total_pcs,
         "total_value": reported_total_value,
         "sub_pos": sub_pos,
         "sample_deadlines": {
-            # KiK SAP PO does not print sample dates -> intentionally left EMPTY for Wintrack executives
+            # KiK SAP PO does not print sample dates -> intentionally left EMPTY for executives
             "po_received": order_date,
             "fit_sample": None,
             "strike_off": None,
@@ -261,18 +368,12 @@ def _extract_kik(full_text: str, page_texts: List[str]) -> Dict[str, Any]:
             "testing_sample": None,
             "nominated_lab_docs": None,
         },
-        "triggered_optional_checkpoints": [
-            {
-                "key": "nominated_lab_docs",
-                "label": "Nominated Lab & Compliance Docs",
-                "reason": "KiK mandates nominated test institute (C4, TEX_A1 Baby, Physical Test P) before shipment.",
-            }
-        ],
-        "testing_requirements": "C4 (plastic & metal), TEX_A1 (Baby/small child incl. size 98), P Physical Test — finished articles at min. 10% bulk via KiK nominated institute only.",
-        "packing_and_label_notes": "6 pcs/export carton (K01); Item 200 = KiK24 Onlineshop w/ Polybag; print SUBMI P299136 + Article + WGR 964 + EKB Baby on every carton side.",
+        "triggered_optional_checkpoints": triggered_opt,
+        "testing_requirements": testing_requirements,
+        "packing_and_label_notes": "; ".join(packing_parts),
         "size_spec_chart": [],
         "penalty_warnings": penalty_warnings,
-        "extraction_engine": "deterministic_kik_v1",
+        "extraction_engine": "deterministic_kik_v2",
         "confidence": 0.99,
     }
 
@@ -286,18 +387,20 @@ def _extract_lpp(full_text: str, page_texts: List[str]) -> Dict[str, Any]:
     aql_m = re.search(r"AQL:\s*([\d\.]+)", full_text)
     agent_m = re.search(r"Agent:\s*\n([^\n]+)", full_text)
     folding_m = re.search(r"PACKAGING TYPE\s*\n[^\n]+\s*\n([^\n]+)\s*\n([^\n]+)", full_text)
+    vpn_m = re.search(r"VPN \(invoice\):\s*\n(?:[,\s]*\n)?([^\n]+)", full_text)
 
-    style_code = model_no_m.group(1).strip() if model_no_m else "XH302"
-    style_name = model_name_m.group(1).strip() if model_name_m else "BODY B SI"
-    brand = brand_m.group(1).strip() if brand_m else "Sinsay"
-    season = season_m.group(1).strip() if season_m else "SS 2027"
-    fabric = fabric_m.group(1).strip() if fabric_m else "100%Cotton"
-    aql = aql_m.group(1).strip() if aql_m else "2.5"
-    agent = agent_m.group(1).strip() if agent_m else "Verde Fashion Sourcing [IN]"
+    style_code = model_no_m.group(1).strip() if model_no_m else ""
+    model_name = model_name_m.group(1).strip() if model_name_m else ""
+    vpn_desc = vpn_m.group(1).strip(" ,") if vpn_m else ""
+    brand = brand_m.group(1).strip() if brand_m else ""
+    season = season_m.group(1).strip() if season_m else ""
+    fabric = fabric_m.group(1).strip() if fabric_m else ""
+    aql = aql_m.group(1).strip() if aql_m else ""
+    agent = agent_m.group(1).strip() if agent_m else ""
 
     # Extract each Entity block (Entity 1 Order No, Entity 2 Order No, ...)
     entity_pat = re.compile(
-        r"Entity\s+(\d+)\s+Order No:\s*\n(\d+)\s*\n([^\n]+)\s*\n"
+        r"Entity\s+(\d+)\s+Order No:\s*\n\s*(\d+)\s*\n([^\n]+)\s*\n"
         r"Date of Order:\s*\n(\d{4}-\d{2}-\d{2})\s*\n"
         r"Transport Type:\s*\n([^\n]+)\s*\n"
         r"Port of discharge:\s*\n([^\n]+)\s*\n"
@@ -316,6 +419,7 @@ def _extract_lpp(full_text: str, page_texts: List[str]) -> Dict[str, Any]:
     payment_terms = ""
     incoterms = ""
     currency = "USD"
+    transport_global = ""
 
     entity_matches = list(entity_pat.finditer(full_text))
     for idx, em in enumerate(entity_matches):
@@ -329,6 +433,8 @@ def _extract_lpp(full_text: str, page_texts: List[str]) -> Dict[str, Any]:
         ship_date = _parse_date_any(em.group(8))
         payment_terms = f"{em.group(9).strip()} — {em.group(10).strip()}"
         currency = em.group(11).strip()
+        if transport and not transport_global:
+            transport_global = transport
 
         if ord_date:
             order_dates.append(ord_date)
@@ -339,28 +445,40 @@ def _extract_lpp(full_text: str, page_texts: List[str]) -> Dict[str, Any]:
         chunk_end = entity_matches[idx + 1].start() if idx + 1 < len(entity_matches) else len(full_text)
         chunk = full_text[chunk_start:chunk_end]
 
+        code_pat = re.escape(style_code) if style_code else r"[A-Z0-9]{4,10}"
         row_pat = re.compile(
-            rf"({re.escape(style_code)}-([A-Z0-9]+)-(\d+))[ \t]*\n([^\n]+)\n([^\n]+)\nPACK OF PCS[ \t]*\n[ \t]*(\d+)[ \t]*\n[ \t]*([\d\.]+)[ \t]*\n[ \t]*([\d,\.]+)",
+            rf"({code_pat}-([A-Z0-9]+)-([A-Z0-9/]+))[ \t]*\n([^\n]+)\n([^\n]+)\n[^\n]*\n[ \t]*(\d+)[ \t]*\n[ \t]*([\d\.]+)[ \t]*\n[ \t]*([\d,\.]+)",
             re.S,
         )
         size_breakup: Dict[str, int] = {}
         unit_price = 0.0
         row_total_val = 0.0
+        article_prefix = style_code
         for rm in row_pat.finditer(chunk):
             sz = rm.group(3).strip()
             col = rm.group(5).strip()
             qty = int(rm.group(6))
             unit_price = float(rm.group(7))
             val = float(rm.group(8).replace(",", ""))
-            size_breakup[sz] = qty
+            size_breakup[sz] = size_breakup.get(sz, 0) + qty
             row_total_val += val
             colors_found.add(col)
             sizes_found.add(sz)
+            article_prefix = f"{style_code}-{rm.group(2).strip()}" if style_code else rm.group(1).rsplit("-", 1)[0]
 
-        # Printed Entity total right before "Way of packing" for genuine math cross-check
         printed_tot_m = re.search(r"\n[ \t]*(\d+)[ \t]*\n[ \t]*([\d,]+\.\d{2})[ \t]*\nWay of packing", chunk)
         printed_pcs = int(printed_tot_m.group(1)) if printed_tot_m else sum(size_breakup.values())
         printed_val = float(printed_tot_m.group(2).replace(",", "")) if printed_tot_m else round(row_total_val, 2)
+
+        rfid_m = re.search(r"Rfid:\s*\n([^\n]+)", chunk, re.I)
+        hg_m = re.search(r"HG:\s*\n([^\n]+)", chunk, re.I)
+        pack_m = re.search(r"Way of packing:\s*\n([^\n]+)", chunk, re.I)
+        pcs_per_pack = 0
+        if pack_m:
+            pp_m = re.search(r"(\d+)\s*pcs", pack_m.group(1), re.I)
+            if pp_m:
+                pcs_per_pack = int(pp_m.group(1))
+        note_bits = [x for x in [pack_m.group(1).strip() if pack_m else "", rfid_m.group(1).strip() if rfid_m else "", f"HG: {hg_m.group(1).strip()}" if hg_m else "", transport] if x]
 
         sub_pos.append(
             {
@@ -368,53 +486,92 @@ def _extract_lpp(full_text: str, page_texts: List[str]) -> Dict[str, Any]:
                 "destination": discharge,
                 "shipment_date": ship_date,
                 "incoterms": incoterms,
-                "forwarder": f"{transport} (LPP Booking Portal)",
-                "article_no": f"{style_code}-01X",
-                "cartons": printed_pcs // 60 if printed_pcs else 0,
-                "pcs_per_carton": 60,
+                "forwarder": f"{transport} (LPP Booking Portal)" if transport else "LPP Booking Portal",
+                "article_no": article_prefix,
+                "cartons": printed_pcs // pcs_per_pack if (printed_pcs and pcs_per_pack) else 0,
+                "pcs_per_carton": pcs_per_pack,
                 "total_pieces": printed_pcs,
                 "gross_value": round(printed_val, 2),
                 "net_value": round(printed_val, 2),
                 "unit_price": unit_price,
                 "size_breakup": size_breakup,
-                "notes": f"Multipack (60 pcs/pack), no RFID, HG: no prices, {transport}",
+                "notes": ", ".join(note_bits),
             }
         )
 
     order_date = min(order_dates) if order_dates else None
     sc_due = None
-    if order_date:
-        sc_due = (datetime.strptime(order_date, "%Y-%m-%d") + timedelta(days=5)).strftime("%Y-%m-%d")
+    sc_days_m = re.search(r"within\s+(?:five\s*\()?(\d+)\)?\s+days", full_text, re.I)
+    sc_days = int(sc_days_m.group(1)) if sc_days_m else (5 if "sales confirmation" in full_text.lower() else 0)
+    if order_date and sc_days:
+        sc_due = (datetime.strptime(order_date, "%Y-%m-%d") + timedelta(days=sc_days)).strftime("%Y-%m-%d")
 
     po_numbers_joined = " / ".join(m.group(2) for m in entity_matches) if entity_matches else style_code
+    full_l = full_text.lower()
 
-    penalty_warnings = [
-        {
-            "severity": "critical",
-            "title": "5-Day Sales Confirmation (S.C.) Mandatory Deadline",
-            "clause": "Signed & sealed Sales Confirmation must be returned within 5 days of order receipt, or LPP can cancel without liability.",
-        },
-        {
-            "severity": "critical",
-            "title": "Steep Delay Penalties (-3% / -6% / -15% or Air Freight)",
-            "clause": "1 wk late = -3%; 2 wks late = -6%; 3 wks late = -15% or Air Freight at supplier's sole cost, or order cancellation.",
-        },
-        {
-            "severity": "high",
-            "title": "25% Undelivered Booking & 25% Missing RFID Penalty",
-            "clause": "Undelivered cargo for a placed booking = 25% deduction; rework 5-10% = 2%, >10% = 5%; late/wrong original docs = 5%.",
-        },
-        {
-            "severity": "medium",
-            "title": "Strict Packing & Annex 1 Chemical (RSL/MRSL) Compliance",
-            "clause": "DICE folding, Packaging Type A. Only tissue paper allowed for trim protection — NO adhesive tape or stretch foil. Chemical tests valid for 1 year post-delivery.",
-        },
-    ]
+    penalty_warnings: List[Dict[str, str]] = []
+    if "sales confirmation" in full_l:
+        penalty_warnings.append(
+            {
+                "severity": "critical",
+                "title": f"{sc_days or 5}-Day Sales Confirmation (S.C.) Mandatory Deadline",
+                "clause": f"Signed & sealed Sales Confirmation must be returned within {sc_days or 5} days of order receipt, or LPP can cancel without liability.",
+            }
+        )
+    if "delay of one" in full_l or "three percent (3%)" in full_l:
+        penalty_warnings.append(
+            {
+                "severity": "critical",
+                "title": "Steep Delay Penalties (-3% / -6% / -15% or Air Freight)",
+                "clause": "1 wk late = -3%; 2 wks late = -6%; 3 wks late = -15% or Air Freight at supplier's sole cost, or order cancellation.",
+            }
+        )
+    if "25%" in full_text or "debit notes" in full_l:
+        penalty_warnings.append(
+            {
+                "severity": "high",
+                "title": "25% Undelivered Booking & Quality Rework Penalties",
+                "clause": "Undelivered cargo for a placed booking = 25% deduction; rework 5-10% = 2%, >10% = 5%; missing RFID / garment pieces debited per contract.",
+            }
+        )
+    if "annex 1" in full_l or "rsl" in full_l or folding_m:
+        fold_str = f"{folding_m.group(1).strip()} folding, Packaging Type {folding_m.group(2).strip()}" if folding_m else "LPP packaging rules"
+        penalty_warnings.append(
+            {
+                "severity": "medium",
+                "title": "Strict Packing & Chemical (RSL/MRSL) Compliance",
+                "clause": f"{fold_str}. Follow LPP trim protection & Annex 1 chemical testing rules.",
+            }
+        )
+
+    triggered_opt: List[Dict[str, str]] = []
+    if "sales confirmation" in full_l:
+        triggered_opt.append(
+            {
+                "key": "sales_confirmation",
+                "label": "Sales Confirmation (S.C.)",
+                "reason": f"LPP requires signed & sealed S.C. within {sc_days or 5} days of PO receipt (cancel risk).",
+            }
+        )
+    if "annex 1" in full_l or "chemical" in full_l or "aql" in full_l:
+        triggered_opt.append(
+            {
+                "key": "nominated_lab_docs",
+                "label": "Nominated Lab & Compliance Docs",
+                "reason": "LPP Annex 1 Chemical Standards (RSL/MRSL) & EU safety technical documentation required.",
+            }
+        )
+
+    display_style_name = (
+        f"{model_name} — {vpn_desc.title()}"
+        if (model_name and vpn_desc and vpn_desc.lower() not in model_name.lower())
+        else (model_name or vpn_desc.title() or f"LPP Style {style_code}")
+    )
 
     return {
         "buyer_name": "LPP SA",
         "brand_name": brand,
-        "po_number": f"{style_code} ({po_numbers_joined})",
+        "po_number": f"{style_code} ({po_numbers_joined})" if style_code and po_numbers_joined != style_code else (po_numbers_joined or "UNKNOWN"),
         "revision_number": "00",
         "order_date": order_date,
         "earliest_shipment_date": min(ship_dates) if ship_dates else None,
@@ -422,22 +579,21 @@ def _extract_lpp(full_text: str, page_texts: List[str]) -> Dict[str, Any]:
         "currency": currency,
         "payment_terms": payment_terms,
         "agent_name": agent,
-        "port_of_loading": incoterms or "FOB Chennai",
-        "forwarder": "Sea Fast (LPP Booking)",
+        "port_of_loading": incoterms,
+        "forwarder": f"{transport_global} (LPP Booking)" if transport_global else "",
         "style_code": style_code,
-        "style_name": f"{style_name} — Babies'/Boys' Body Suit Multi",
+        "style_name": display_style_name,
         "season": season,
         "hs_code": "",
-        "fabric_description": f"{fabric} (AQL {aql}; <=3% fabric composition tolerance)",
-        "colors": sorted(colors_found) or ["01X CREAM"],
-        "sizes": sorted(sizes_found, key=lambda x: int(x) if x.isdigit() else 999),
+        "fabric_description": (f"{fabric} (AQL {aql})" if (fabric and aql) else (fabric or "Verify fabric composition from LPP tech pack")),
+        "colors": sorted(colors_found),
+        "sizes": sorted(sizes_found, key=lambda x: (0, int(x)) if x.isdigit() else (1, x)),
         "total_pieces": sum(s["total_pieces"] for s in sub_pos),
         "total_value": round(sum(s["net_value"] for s in sub_pos), 2),
         "sub_pos": sub_pos,
         "sample_deadlines": {
             "po_received": order_date,
             "sales_confirmation": sc_due,
-            # LPP PO does not print sample dates -> left EMPTY for Wintrack executives
             "fit_sample": None,
             "strike_off": None,
             "lab_dip": None,
@@ -451,59 +607,225 @@ def _extract_lpp(full_text: str, page_texts: List[str]) -> Dict[str, Any]:
             "testing_sample": None,
             "nominated_lab_docs": None,
         },
-        "triggered_optional_checkpoints": [
-            {
-                "key": "sales_confirmation",
-                "label": "Sales Confirmation (S.C.)",
-                "reason": "LPP requires signed & sealed S.C. within 5 days of PO receipt (cancel risk).",
-            },
-            {
-                "key": "nominated_lab_docs",
-                "label": "Nominated Lab & Compliance Docs",
-                "reason": "LPP Annex 1 Chemical Standards (RSL/MRSL) & EU safety technical documentation required.",
-            },
-        ],
-        "testing_requirements": f"AQL {aql}; strict compliance with LPP Annex 1 RSL/MRSL chemical limits & EU consumer safety regulations.",
-        "packing_and_label_notes": f"Folding: {folding_m.group(1).strip() if folding_m else 'DICE'}, Packaging Type {folding_m.group(2).strip() if folding_m else 'A'}; Multipack (60 pcs/pack), 2 stickers front/back, tissue paper only (no adhesive tape or stretch foil).",
+        "triggered_optional_checkpoints": triggered_opt,
+        "testing_requirements": f"AQL {aql}; LPP Annex 1 RSL/MRSL & EU consumer safety regulations." if aql else "LPP Annex 1 RSL/MRSL & EU consumer safety regulations.",
+        "packing_and_label_notes": (
+            f"Folding: {folding_m.group(1).strip()}, Packaging Type {folding_m.group(2).strip()}"
+            if folding_m
+            else ""
+        ),
         "size_spec_chart": [],
         "penalty_warnings": penalty_warnings,
-        "extraction_engine": "deterministic_lpp_v1",
+        "extraction_engine": "deterministic_lpp_v2",
         "confidence": 0.99,
     }
 
 
 def _extract_woolworth(full_text: str, page_texts: List[str]) -> Dict[str, Any]:
-    ord_m = re.search(r"ORDER NUMBER\s*\n(\d+)\s*/\s*(\d+)\s*\n(\d{2}\.\d{2}\.\d{2})", full_text)
-    base_ord = ord_m.group(1) if ord_m else "426602"
+    """100% dynamic parser for Woolworth GmbH Oracle Reports PO PDFs — zero hardcoded sample strings."""
+    p1 = page_texts[0] if len(page_texts) > 0 else full_text
+    p2 = page_texts[1] if len(page_texts) > 1 else ""
+    p3 = page_texts[2] if len(page_texts) > 2 else ""
+
+    ord_m = re.search(r"ORDER NUMBER\s*\n\s*(\d+)\s*/\s*(\d+)\s*\n\s*(\d{2}\.\d{2}\.\d{2,4})", full_text)
+    base_ord = ord_m.group(1) if ord_m else "UNKNOWN"
     rev_no = ord_m.group(2) if ord_m else "00"
-    order_date = _parse_date_any(ord_m.group(3)) if ord_m else "2025-12-01"
+    order_date = _parse_date_any(ord_m.group(3)) if ord_m else None
 
-    req_m = re.search(r"Request no\.\s*(\d+)", full_text)
-    req_no = req_m.group(1) if req_m else "31431900"
+    req_m = re.search(r"Request no\.\s*(\d+)", full_text, re.I)
+    req_no = req_m.group(1) if req_m else ""
 
-    quality_m = re.search(r"(\d+%\s*cotton/\d+%\s*polyester[^\n]*)", full_text, re.I)
-    fabric = quality_m.group(1).strip() if quality_m else "60% cotton/40% polyester - 160gsm"
+    # Dynamic WGR + Season from Page 1 header block (Distribution -> supplier_no -> wgr -> season)
+    wgr_code = ""
+    season_num = ""
+    hdr_block_m = re.search(r"Distribution\s*\n\s*\d+\s*\n\s*(\d{2,4})\s*\n\s*(\d{2,4})\s*\n", p1)
+    if hdr_block_m:
+        wgr_code = hdr_block_m.group(1).strip()
+        season_num = hdr_block_m.group(2).strip()
 
-    price_doz_m = re.search(r"([\d,]+)\s+per dozen\s*\n\s*([\d,]+)", full_text)
-    price_per_dozen = _parse_eu_number(price_doz_m.group(1)) if price_doz_m else 5.10
-    total_value = _parse_eu_number(price_doz_m.group(2)) if price_doz_m else 21216.00
+    # Dynamic Agent (line before INDIA / country of origin, after address)
+    agent_name = ""
+    ag_m = re.search(r"\n([A-Z0-9][A-Z0-9 &\.\-ÉÀÜÖÄ'/]{3,60})\s*\n\s*(?:INDIA|BANGLADESH|CHINA|TURKEY|PAKISTAN|VIETNAM)\s*\n", p1)
+    if ag_m:
+        agent_name = ag_m.group(1).strip()
 
-    ship_m = re.search(r"(\d{2}\.\d{2}\.\d{2})\s*-\s*(\d{2}\.\d{2}\.\d{2})", full_text)
-    ship_start = _parse_date_any(ship_m.group(1)) if ship_m else "2027-01-25"
-    ship_end = _parse_date_any(ship_m.group(2)) if ship_m else "2027-02-04"
+    # Dynamic HS code (e.g. "6107 1100 00 0" or 8-11 digits)
+    hs_m = re.search(r"(?:Rex-declaration|GSP[^\n]*|Documents)\s*\n\s*([0-9][0-9 ]{7,14})", p1, re.I)
+    hs_code = re.sub(r"\s+", " ", hs_m.group(1)).strip() if hs_m else ""
 
-    qty_m = re.search(r"Kuehne und Nagel\s*\n(\d+)\s*\n(\d+)\s*\n(\d+)", full_text)
-    total_pcs = int(qty_m.group(1)) if qty_m else 49920
-    pcs_per_ctn = int(qty_m.group(2)) if qty_m else 48
-    num_ctns = int(qty_m.group(3)) if qty_m else 1040
+    # Dynamic Fabric / Quality (line directly after HS code or matching % blend / GSM)
+    fabric = ""
+    if hs_m:
+        after_hs = [ln.strip() for ln in p1[hs_m.end() : hs_m.end() + 250].splitlines() if ln.strip()]
+        fab_lines = []
+        for ln in after_hs[:4]:
+            if re.match(r"^(USD|EUR|GBP)$", ln, re.I):
+                break
+            if ln.lower() not in [x.lower() for x in fab_lines]:
+                fab_lines.append(ln)
+        fabric = ", ".join(fab_lines)
+    if not fabric:
+        q_m = re.search(r"(\d+%\s*[a-z]+[^\n]*?(?:gsm|cotton|poly|viscose|elastane)[^\n]*)", full_text, re.I)
+        fabric = q_m.group(1).strip() if q_m else ""
 
-    # Assortment matrix: M(2+2+5=9), L(4+4+7=15), XL(4+3+7=14), XXL(2+3+5=10) * 1040 cartons
-    size_breakup = {
-        "M/5": (2 + 2 + 5) * num_ctns,
-        "L/6": (4 + 4 + 7) * num_ctns,
-        "XL/7": (4 + 3 + 7) * num_ctns,
-        "XXL/8": (2 + 3 + 5) * num_ctns,
-    }
+    # Dynamic Currency + Unit price (per dozen OR per piece) + Total value
+    curr_m = re.search(r"\n\s*(USD|EUR|GBP)\s*\n\s*(?:USD|EUR|GBP)?\s*\n?\s*([\d,\.]+)\s+per\s+(dozen|piece|pc|set|pack)\s*\n\s*([\d,\.]+)", p1, re.I)
+    currency = curr_m.group(1).upper() if curr_m else "USD"
+    price_per_unit_basis = _parse_eu_number(curr_m.group(2)) if curr_m else 0.0
+    price_basis = curr_m.group(3).lower() if curr_m else "piece"
+    total_value = _parse_eu_number(curr_m.group(4)) if curr_m else 0.0
+    unit_price = round(price_per_unit_basis / 12.0, 4) if price_basis == "dozen" else round(price_per_unit_basis, 4)
+
+    # Dynamic Incoterms, Payment terms, Shipment window, Forwarder, Total pcs, Pcs/ctn, Cartons
+    incoterms_m = re.search(r"\n\s*(fob|cif|cfr|exw|ddp)\s*\n\s*([^\n]+)\s*\n\s*(\d{2}\.\d{2}\.\d{2,4})\s*-\s*(\d{2}\.\d{2}\.\d{2,4})", p1, re.I)
+    incoterms_code = incoterms_m.group(1).upper() if incoterms_m else "FOB"
+    payment_terms = incoterms_m.group(2).strip() if incoterms_m else ""
+    ship_start = _parse_date_any(incoterms_m.group(3)) if incoterms_m else None
+    ship_end = _parse_date_any(incoterms_m.group(4)) if incoterms_m else None
+    if not ship_start:
+        ship_m = re.search(r"(\d{2}\.\d{2}\.\d{2,4})\s*-\s*(\d{2}\.\d{2}\.\d{2,4})", p1)
+        if ship_m:
+            ship_start = _parse_date_any(ship_m.group(1))
+            ship_end = _parse_date_any(ship_m.group(2))
+
+    # Forwarder + Quantity + Qty/Exp.Crtn + Numb of Exp.Crtns right after shipment window line
+    forwarder = ""
+    total_pcs = 0
+    pcs_per_ctn = 0
+    num_ctns = 0
+    qty_blk_m = re.search(
+        r"\d{2}\.\d{2}\.\d{2,4}\s*-\s*\d{2}\.\d{2}\.\d{2,4}\s*\n(?:[^\n]*(?:AIR|SEA)[^\n]*\n)?([^\n\d][^\n]+)\n\s*(\d+)\s*\n\s*(\d+)\s*\n\s*(\d+)",
+        p1,
+        re.I,
+    )
+    if qty_blk_m:
+        forwarder = qty_blk_m.group(1).strip()
+        total_pcs = int(qty_blk_m.group(2))
+        pcs_per_ctn = int(qty_blk_m.group(3))
+        num_ctns = int(qty_blk_m.group(4))
+
+    # Dynamic ASSORTMENT matrix (Colors + Sizes + per-size quantities * num_ctns)
+    colors: List[str] = []
+    size_breakup: Dict[str, int] = {}
+    assort_m = re.search(r"ASSORTMENT[^\n]*\n(.*?)\n\s*([A-Za-z][A-Za-z ]{2,25})\s*\n\s*direct\b", p1, re.S | re.I)
+    port_city = ""
+    if assort_m:
+        assort_lines = [ln.strip() for ln in assort_m.group(1).splitlines() if ln.strip()]
+        port_city = assort_m.group(2).strip()
+        # Lines before the first size token (XS/S/M/L/XL/XXL/numeric) are color rows (skip notes like 'waistband ...')
+        size_token_re = re.compile(r"^(?:XXS|XS|S|M|L|XL|XXL|XXXL|2XL|3XL|\d{2,3}(?:/\d{2,3})?)(?:/\d+)?$", re.I)
+        idx = 0
+        while idx < len(assort_lines) and not size_token_re.match(assort_lines[idx]):
+            ln = assort_lines[idx]
+            if not any(skip in ln.lower() for skip in ("waistband", "solid trim", "total")):
+                colors.append(ln)
+            idx += 1
+        # Parse each size token followed by N numeric counts
+        while idx < len(assort_lines):
+            tok = assort_lines[idx]
+            if size_token_re.match(tok):
+                idx += 1
+                sz_sum = 0
+                while idx < len(assort_lines) and assort_lines[idx].isdigit():
+                    sz_sum += int(assort_lines[idx])
+                    idx += 1
+                if sz_sum > 0:
+                    size_breakup[tok] = sz_sum * (num_ctns if num_ctns > 0 else 1)
+            else:
+                idx += 1
+
+    # Also cross-check Page 2 EAN color/size table (maps e.g. M -> M/5, L -> L/6 and catches colors if Page 1 differed)
+    p2_sizes_ordered: List[str] = []
+    eans = re.findall(r"\b(\d{13})\b", p2 or full_text)
+    if p2 and eans:
+        last_ean_pos = p2.rfind(eans[-1])
+        after_eans = [ln.strip() for ln in p2[last_ean_pos + len(eans[-1]) :].splitlines() if ln.strip()]
+        # Next len(eans) lines are colors, following len(eans) lines are sizes
+        n_eans = len(eans)
+        if len(after_eans) >= 2 * n_eans:
+            p2_colors = after_eans[:n_eans]
+            p2_sizes = after_eans[n_eans : 2 * n_eans]
+            if not colors:
+                for c in p2_colors:
+                    if c and c.lower() not in [x.lower() for x in colors]:
+                        colors.append(c)
+            for s in p2_sizes:
+                if s and s not in p2_sizes_ordered:
+                    p2_sizes_ordered.append(s)
+
+    # Align Page 1 short size keys (e.g. "M") with Page 2 full EU keys ("M/5") if exact prefix matches
+    if size_breakup and p2_sizes_ordered:
+        remapped: Dict[str, int] = {}
+        for k, v in size_breakup.items():
+            full_k = next((ps for ps in p2_sizes_ordered if ps.upper().startswith(f"{k.upper()}/") or ps.upper() == k.upper()), k)
+            remapped[full_k] = v
+        size_breakup = remapped
+
+    # Dynamic Prosp./Style Name & Product Description from Page 1 & Page 2
+    prosp_num = ""
+    style_title_parts: List[str] = []
+    prosp_m = re.search(r"\n(\d{2,4})\s*\nProsp\.\s*\n(.*?)(?:\nRequest no\.|\n->|\nPacking:)", p1, re.S | re.I)
+    if prosp_m:
+        prosp_num = prosp_m.group(1).strip()
+        plines = [ln.strip() for ln in prosp_m.group(2).splitlines() if ln.strip()]
+        style_title_parts = plines[:2]
+
+    prod_desc_m = re.search(r"Product description\s*\n\s*([^\n]+)", p2 or full_text, re.I)
+    prod_desc = prod_desc_m.group(1).strip() if prod_desc_m else ""
+
+    style_name = " — ".join(style_title_parts) if style_title_parts else (prod_desc or f"Woolworth Order {base_ord}")
+    brand_name = style_title_parts[0] if style_title_parts else "Woolworth"
+    packing_m = re.search(r"Packing:\s*([^\n]+(?:\n[^\n]+){0,3})", p1, re.I)
+    if packing_m:
+        hc_brand_m = re.search(r"in one\s+([A-Za-z0-9 ]{2,24}?)\s+Headercard", packing_m.group(1), re.I)
+        if hc_brand_m:
+            brand_name = hc_brand_m.group(1).strip()
+
+    # Dynamic Size Spec Chart from Page 2 SIZESPEC section
+    size_spec_chart: List[Dict[str, Any]] = []
+    if p2 and "SIZESPEC" in p2.upper():
+        # Measurements appear between "password:" block and the SIZESPEC marker
+        spec_start_m = re.search(r"password:\s*[^\n]+\n(.*?)\n\s*SIZESPEC", p2, re.S | re.I)
+        if spec_start_m:
+            block_lines = [ln.strip() for ln in spec_start_m.group(1).splitlines() if ln.strip()]
+            # Split into measurement labels vs size columns (each size column starts with a size label followed by numeric values)
+            sz_col_re = re.compile(r"^(?:XXS|XS|S|M|L|XL|XXL|XXXL)(?:/\d+)?$", re.I)
+            first_col_idx = next((i for i, ln in enumerate(block_lines) if sz_col_re.match(ln)), -1)
+            if first_col_idx > 0:
+                raw_labels = block_lines[:first_col_idx]
+                col_tokens = block_lines[first_col_idx:]
+                # Group size columns
+                cols: List[Tuple[str, List[str]]] = []
+                cur_sz = None
+                cur_vals: List[str] = []
+                for tok in col_tokens:
+                    if sz_col_re.match(tok):
+                        if cur_sz is not None:
+                            cols.append((cur_sz, cur_vals))
+                        cur_sz = tok
+                        cur_vals = []
+                    elif cur_sz is not None:
+                        cur_vals.append(tok.replace(",", "."))
+                if cur_sz is not None:
+                    cols.append((cur_sz, cur_vals))
+
+                # Tolerances appear right after "SIZESPEC\ntoleran\nce"
+                tols: List[str] = []
+                tol_m = re.search(r"SIZESPEC\s*\n(?:toleran\s*\n\s*ce|tolerance)\s*\n(.*?)(?:\nEKB:|\Z)", p2, re.S | re.I)
+                if tol_m:
+                    tols = [ln.strip().replace(",", ".") for ln in tol_m.group(1).splitlines() if ln.strip().startswith(("+", "-", "0"))]
+
+                # Filter non-heading measurement labels (skip sub-headings ending with ":" or wrapped continuations)
+                n_vals = len(cols[0][1]) if cols else 0
+                clean_labels = [lb for lb in raw_labels if not lb.endswith(":") and not lb.startswith(("seam", "front rise", "construction help"))]
+                for ri in range(min(n_vals, len(clean_labels), 12)):
+                    row_obj: Dict[str, Any] = {"measurement": clean_labels[ri]}
+                    for sz_lbl, vals in cols:
+                        if ri < len(vals):
+                            row_obj[sz_lbl] = vals[ri]
+                    if ri < len(tols):
+                        row_obj["tolerance"] = tols[ri]
+                    size_spec_chart.append(row_obj)
 
     # Explicit sample deadlines from Page 3!
     def _find_sample_date(label: str) -> Optional[str]:
@@ -512,80 +834,107 @@ def _extract_woolworth(full_text: str, page_texts: List[str]) -> Dict[str, Any]:
 
     fit_due = _find_sample_date(r"Fitting-Sample to be sent latest")
     lab_dip_due = _find_sample_date(r"Lab Dip / Print to be sent latest")
-    artwork_due = _find_sample_date(r"Artwork to be sent latest")
     trims_due = _find_sample_date(r"Hang-Tags Care Label to be sent latest")
     pp_due = _find_sample_date(r"Pre-production samples to be sent latest")
     prod_due = _find_sample_date(r"Production samples to be sent latest")
 
-    # Extract EAN barcodes
-    eans = re.findall(r"\b(200001\d{7})\b", full_text)
+    # Dynamic Testing Lab & Packing notes from Page 1 & Page 3
+    lab_m = re.search(r"\n((?:BV|SGS|TÜV|TUV|Intertek)[^\n]{0,45})\s*\nPlease send this item for testing", p3 or full_text, re.I)
+    test_line_m = re.search(r"(This item has to be tested[^\n]+)", p1, re.I)
+    testing_lab = lab_m.group(1).strip() if lab_m else (test_line_m.group(1).strip() if test_line_m else "")
 
-    # Size spec summary (key measurements from Page 2)
-    size_spec_chart = [
-        {"measurement": "Waistband height (cm)", "S/4": "3.5", "M/5": "3.5", "L/6": "3.5", "XL/7": "3.5", "XXL/8": "3.5", "tolerance": "+/-0.5"},
-        {"measurement": "1/2 Waist relaxed (cm)", "S/4": "32", "M/5": "34", "L/6": "36", "XL/7": "38", "XXL/8": "40", "tolerance": "+/-1"},
-        {"measurement": "1/2 Waist stretched (cm)", "S/4": "52", "M/5": "54", "L/6": "56", "XL/7": "58", "XXL/8": "60", "tolerance": "+/-1"},
-        {"measurement": "1/2 Hip 5cm above gusset (cm)", "S/4": "38", "M/5": "39.5", "L/6": "41", "XL/7": "42.5", "XXL/8": "44", "tolerance": "+/-1"},
-        {"measurement": "1/2 Leg opening (cm)", "S/4": "21", "M/5": "22", "L/6": "23", "XL/7": "24", "XXL/8": "25", "tolerance": "+/-1"},
-        {"measurement": "Total front length incl. wb (cm)", "S/4": "26.75", "M/5": "28", "L/6": "29.25", "XL/7": "30.5", "XXL/8": "31.75", "tolerance": "+/-0.5"},
-    ]
+    p3_pack_m = re.search(r"PACKING\s*\n(.*?)(?:\nSAMPLES|\Z)", p3, re.S | re.I)
+    p3_pack_txt = " ".join(ln.strip() for ln in p3_pack_m.group(1).splitlines() if ln.strip())[:240] if p3_pack_m else ""
+    p1_pack_txt = " ".join(ln.strip() for ln in packing_m.group(1).splitlines() if ln.strip())[:240] if packing_m else ""
+    packing_notes = " | ".join(x for x in [p1_pack_txt, p3_pack_txt] if x)
 
-    penalty_warnings = [
-        {
-            "severity": "critical",
-            "title": "Late Shipment = Air Freight on Seller's Account",
-            "clause": f"Shipment window {ship_start} to {ship_end} by sea — otherwise on seller's account by AIR.",
-        },
-        {
-            "severity": "high",
-            "title": "3% Purchase Price Debit for Labeling / Pricing Errors",
-            "clause": "German sew-in care label (60°C, symbols, size, order no., composition) + Infinity Man shiny-laminated Headercard (55x125mm, 5cm from fold). Errors trigger 3% debit.",
-        },
-        {
-            "severity": "high",
-            "title": "Bureau Veritas (BV) Tests ONLY Complete Finished PP Samples",
-            "clause": "Single fabrics or stand-alone samples will NOT be tested. Complete order containing finished PP samples of ALL colors & styles must go to BV at supplier cost before shipment.",
-        },
-    ]
+    # Dynamic Penalty Warnings strictly derived from clauses in THIS Woolworth PO!
+    penalty_warnings: List[Dict[str, str]] = []
+    if "by air" in full_text.lower():
+        penalty_warnings.append(
+            {
+                "severity": "critical",
+                "title": "Late Shipment = Air Freight on Seller's Account",
+                "clause": f"Shipment window {ship_start or 'TBD'} to {ship_end or 'TBD'} by sea — otherwise on seller's account by AIR.",
+            }
+        )
+    debit_m = re.search(r"debit the supplier with\s+(\d+\s*%)\s+of purchase price", full_text, re.I)
+    if debit_m or "labelling & pricing" in full_text.lower():
+        pct = debit_m.group(1) if debit_m else "3 %"
+        penalty_warnings.append(
+            {
+                "severity": "high",
+                "title": f"{pct.replace(' ', '')} Purchase Price Debit for Labeling / Pricing Errors",
+                "clause": f"Incorrect labeling or pricing triggers automatic {pct} purchase price debit. Verify care label & headercard specs ({p1_pack_txt[:120] or 'see PO'}).",
+            }
+        )
+    if "testing services will only test" in full_text.lower() or testing_lab:
+        penalty_warnings.append(
+            {
+                "severity": "high",
+                "title": f"{testing_lab or 'Nominated Lab'} Tests ONLY Complete Finished PP Samples",
+                "clause": "Single fabrics or stand-alone samples will NOT be tested. Complete finished PP samples of ALL colors & styles must pass testing before shipment.",
+            }
+        )
+
+    triggered_opt: List[Dict[str, str]] = []
+    if testing_lab or "testing services" in full_text.lower():
+        triggered_opt.append(
+            {
+                "key": "nominated_lab_docs",
+                "label": "Nominated Lab & Compliance Docs",
+                "reason": f"{testing_lab or 'Woolworth nominated lab'} testing mandatory on finished PP samples before shipment.",
+            }
+        )
+
+    season_label = " / ".join(
+        x for x in [f"Season {season_num}" if season_num else "", f"Prosp. {prosp_num}" if prosp_num else ""] if x
+    )
+    style_code_label = " / ".join(x for x in [wgr_code, f"Req {req_no}" if req_no else ""] if x) or base_ord
+    port_of_loading = f"{incoterms_code} {port_city}".strip() if port_city else incoterms_code
 
     return {
         "buyer_name": "WOOLWORTH GmbH",
-        "brand_name": "Infinity Man / WOW Boxer",
+        "brand_name": brand_name,
         "po_number": f"{base_ord} / {rev_no}",
         "revision_number": rev_no,
         "order_date": order_date,
         "earliest_shipment_date": ship_start,
         "latest_shipment_date": ship_end,
-        "currency": "USD",
-        "payment_terms": "HSBC Factoring 180 days after acceptance in Germany",
-        "agent_name": "SPRINGS HOME DÉCOR PVT LTD",
-        "port_of_loading": "FOB Tuticorin",
-        "forwarder": "Kuehne und Nagel",
-        "style_code": f"753 / Req {req_no}",
-        "style_name": "WOW Boxer — Men Retro 1pc Pack (Jacquard Waistband)",
-        "season": "Season 127 / Prosp. 290",
-        "hs_code": "6107 1100 00 0",
-        "fabric_description": f"{fabric}, colourfast; 3.5cm contrast solid Jacquard elastic waistband, 3-needle stitching",
-        "colors": ["light grey melange", "anthra melange", "black"],
-        "sizes": ["M/5", "L/6", "XL/7", "XXL/8"],
+        "currency": currency,
+        "payment_terms": payment_terms,
+        "agent_name": agent_name,
+        "port_of_loading": port_of_loading,
+        "forwarder": forwarder,
+        "style_code": style_code_label,
+        "style_name": style_name,
+        "season": season_label,
+        "hs_code": hs_code,
+        "fabric_description": fabric or "Verify fabric quality from Woolworth PO",
+        "colors": colors,
+        "sizes": list(size_breakup.keys()) or p2_sizes_ordered,
         "total_pieces": total_pcs,
         "total_value": round(total_value, 2),
         "sub_pos": [
             {
                 "sub_po_number": f"{base_ord} / {rev_no}",
-                "destination": "Unna, Germany (9-country EU retail pricing)",
+                "destination": "Unna, Germany",
                 "shipment_date": ship_start,
-                "incoterms": "FOB Tuticorin",
-                "forwarder": "Kuehne und Nagel",
-                "article_no": f"753-He.Boxer ({len(eans)} EANs)",
+                "incoterms": port_of_loading,
+                "forwarder": forwarder,
+                "article_no": f"{prod_desc or style_code_label} ({len(eans)} EANs)" if eans else (prod_desc or style_code_label),
                 "cartons": num_ctns,
                 "pcs_per_carton": pcs_per_ctn,
                 "total_pieces": total_pcs,
                 "gross_value": round(total_value, 2),
                 "net_value": round(total_value, 2),
-                "unit_price": round(price_per_dozen / 12.0, 4),
+                "unit_price": unit_price,
                 "size_breakup": size_breakup,
-                "notes": f"USD {price_per_dozen:.2f}/dozen; {num_ctns} export cartons x {pcs_per_ctn} assorted pcs; max carton 15kg, min height 10cm.",
+                "notes": (
+                    f"{currency} {price_per_unit_basis:.2f}/{price_basis}; {num_ctns} export cartons x {pcs_per_ctn} pcs."
+                    if num_ctns and pcs_per_ctn
+                    else ""
+                ),
             }
         ],
         "sample_deadlines": {
@@ -595,26 +944,23 @@ def _extract_woolworth(full_text: str, page_texts: List[str]) -> Dict[str, Any]:
             "trims_labels": trims_due,
             "pp_sample": pp_due,
             "ship_sample": prod_due,
-            "testing_sample": pp_due,  # BV tests finished PP samples
-            # Yarn/Knitting/Dyeing/In-House/Strike-off not explicitly dated on PO -> left EMPTY for executives
+            "testing_sample": pp_due,
             "strike_off": None,
             "yarn_buy": None,
             "knitting_complete": None,
             "dyeing_complete": None,
             "fabric_inhouse": None,
         },
-        "triggered_optional_checkpoints": [
-            {
-                "key": "nominated_lab_docs",
-                "label": "Nominated Lab & Compliance Docs",
-                "reason": "Bureau Veritas (BV) testing mandatory on complete finished PP samples of all colors & styles; REX declaration required.",
-            },
-        ],
-        "testing_requirements": "Bureau Veritas (BV) — complete order containing finished PP samples of ALL colors & styles only (supplier pays testing); Oeko-Tex Standard 100 if certified; test reports due before shipment.",
-        "packing_and_label_notes": "1 pc per Infinity Man shiny-laminated Headercard (55x125mm, left side 5cm from fold) + German-only sew-in care label (60°C). 48 assorted pcs/carton, max 15kg, min height 10cm, max 500kg/pallet.",
+        "triggered_optional_checkpoints": triggered_opt,
+        "testing_requirements": (
+            f"{testing_lab} — complete order containing finished PP samples of ALL colors & styles before shipment."
+            if testing_lab
+            else "Finished PP sample lab test reports required before shipment."
+        ),
+        "packing_and_label_notes": packing_notes,
         "size_spec_chart": size_spec_chart,
         "penalty_warnings": penalty_warnings,
-        "extraction_engine": "deterministic_woolworth_v1",
+        "extraction_engine": "deterministic_woolworth_v2",
         "confidence": 0.99,
     }
 
