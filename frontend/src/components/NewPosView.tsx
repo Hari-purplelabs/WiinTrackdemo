@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   Edit3,
+  ExternalLink,
   FileSpreadsheet,
   FileUp,
   HelpCircle,
@@ -25,6 +26,7 @@ import {
 import type { CheckpointItem, PurchaseOrderItem, UserItem } from "@/lib/types";
 import { ApiError, api, mediaUrl } from "@/lib/api";
 import { formatMoney } from "@/lib/currency";
+import BuyerLogoBadge from "@/components/BuyerLogoBadge";
 
 interface Props {
   pendingOrders: PurchaseOrderItem[];
@@ -688,6 +690,7 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                 <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#EFECE4] pb-5">
                   <div>
                     <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <BuyerLogoBadge buyerName={activePo.buyer_name} size="sm" />
                       <span className="rounded-full bg-[#FBF1EC] px-2.5 py-0.5 font-semibold text-[#C96442]">
                         Waiting for Owner Approval
                       </span>
@@ -728,7 +731,18 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                     <h2 className="mt-1.5 font-serif text-2xl font-semibold text-[#141413]">{activePo.style_name}</h2>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {activePo.has_stored_pdf && (
+                      <a
+                        href={api.poPdfUrl(activePo.id)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 rounded-xl border border-[#E6E2D8] bg-white px-3 py-1.5 text-xs font-semibold text-[#161514] transition hover:border-[#DC5F30] hover:text-[#DC5F30]"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5 text-[#DC5F30]" />
+                        View Original PDF
+                      </a>
+                    )}
                     <button
                       type="button"
                       onClick={() => setEditNumbersOpen(!editNumbersOpen)}

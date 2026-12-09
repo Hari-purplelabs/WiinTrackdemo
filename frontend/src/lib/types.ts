@@ -305,6 +305,10 @@ export interface StyleItem {
   missing_dates_count: number;
   timeline_steps: TimelineStepMini[];
   checkpoints?: CheckpointItem[];
+  has_stored_pdf?: boolean;
+  source_filename?: string;
+  pdf_page_count?: number;
+  style_pdf_pages?: number[];
   payment_terms?: string;
   agent_name?: string;
   port_of_loading?: string;
@@ -428,7 +432,21 @@ export interface OrderBookRow {
   delivery_date: string | null;
   latest_delivery_date: string | null;
   styles_count: number;
-  styles: Array<{ id: number; style_code: string; style_name: string; pieces: number }>;
+  styles: Array<{
+    id: number;
+    style_code: string;
+    style_name: string;
+    pieces: number;
+    thumbnail_url?: string;
+    merchandiser_name?: string;
+    spec_status?: string;
+    sample_size?: string;
+    fabric_description?: string;
+    artwork_count?: number;
+    trims_count?: number;
+    compliance_count?: number;
+    status?: string;
+  }>;
   sub_pos_count: number;
   total_pieces: number;
   total_value: number;
@@ -436,8 +454,11 @@ export interface OrderBookRow {
   value_inr: number;
   port_of_loading: string;
   payment_terms: string;
+  has_stored_pdf?: boolean;
+  source_filename?: string;
   manager_name: string;
   merchandiser_name: string;
+  merchandisers_list?: string[];
 }
 
 export interface SchedulerStatus {

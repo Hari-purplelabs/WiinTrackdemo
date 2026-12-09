@@ -8,7 +8,11 @@ import {
   Camera,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
+  ExternalLink,
+  Eye,
   FileText,
   FileUp,
   Lock,
@@ -23,6 +27,7 @@ import {
   Pin,
   Plus,
   RotateCcw,
+  Ruler,
   Send,
   Sparkles,
   Trash2,
@@ -33,6 +38,7 @@ import { api, mediaUrl } from "@/lib/api";
 import { formatMoney, formatUnitPrice } from "@/lib/currency";
 import { startVoiceDictation } from "@/lib/native";
 import TimelineBar from "@/components/TimelineBar";
+import BuyerLogoBadge from "@/components/BuyerLogoBadge";
 
 interface Props {
   styleId: number;
@@ -157,6 +163,16 @@ export default function StyleDetailView({
   const [postingCommentId, setPostingCommentId] = useState<number | null>(null);
   const [openCommentsIds, setOpenCommentsIds] = useState<Record<number, boolean>>({});
   const [visionScanning, setVisionScanning] = useState(false);
+
+  // Interactive Original Tech Pack / Artwork PDF Page Verification Viewer
+  const [pdfViewerPage, setPdfViewerPage] = useState<number | null>(null);
+
+  const openPdfPage = (pageNum?: number) => {
+    if (!style?.has_stored_pdf) return;
+    const defaultPage = (style.style_pdf_pages && style.style_pdf_pages[0]) || 1;
+    const target = pageNum && pageNum >= 1 ? pageNum : defaultPage;
+    setPdfViewerPage(Math.min(target, style.pdf_page_count || target));
+  };
 
   const handleRunVisionOcr = async () => {
     if (!style) return;
@@ -901,6 +917,7 @@ export default function StyleDetailView({
 
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <BuyerLogoBadge buyerName={style.buyer_name} size="sm" />
               <span className="font-bold uppercase tracking-wider text-[#DC5F30]">{style.buyer_name}</span>
               <span className="text-[#D4D0C8]">·</span>
               <span className="font-medium text-[#64615B]">PO {style.po_number}</span>
@@ -940,6 +957,16 @@ export default function StyleDetailView({
                 <span className="rounded-full bg-[#FFF3EC] px-2.5 py-0.5 text-[11px] font-semibold text-[#DC5F30]">
                   {[style.licensor, style.license_name].filter(Boolean).join(" · ")}
                 </span>
+              )}
+              {style.has_stored_pdf && (
+                <button
+                  type="button"
+                  onClick={() => openPdfPage()}
+                  className="inline-flex items-center gap-1 rounded-full bg-[#161514] px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:bg-[#DC5F30]"
+                >
+                  <Eye className="h-3 w-3" />
+                  Verify Original PDF{style.pdf_page_count ? ` (${style.pdf_page_count}p)` : ""}
+                </button>
               )}
               {style.tech_pack_url && (
                 <a
@@ -1173,23 +1200,45 @@ export default function StyleDetailView({
         </section>
       )}
 
-      {/* Tech Pack Intelligence Card (Multi-Component Fabrics, Trims BOM, Pantone Artwork & Baby Safety Compliance) */}
+      {/* Tech Pack Intelligence & Verification Hub (Fabrics, Measurements, Artwork & Pantone TCX, Trims BOM, Original PDF Pages) */}
       {((style.components || []).length > 0 ||
         (style.trims_bom || []).length > 0 ||
         (style.artwork_specs || []).length > 0 ||
-        (style.compliance_checklist || []).length > 0) && (
+        (style.compliance_checklist || []).length > 0 ||
+        (style.size_spec_chart || []).length > 0 ||
+        style.has_stored_pdf) && (
         <section className="wt-card p-5">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-[13px] font-semibold text-[#161514]">Tech Pack &amp; Compliance Specifications</h2>
-              <p className="text-[11px] text-[#8C8880]">
-                Extracted directly from buyer PDM / Tech Pack / Artwork sheets
+              <h2 className="text-[14px] font-bold text-[#161514]">Tech Pack, Measurements &amp; Artwork Verification</h2>
+              <p className="text-[11px] text-[#64615B]">
+                Cross-check extracted fabrics, print measurements, Pantone TCX &amp; trims directly against the buyer&apos;s original PDF pages
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
+              {style.has_stored_pdf && (
+                <button
+                  type="button"
+                  onClick={() => openPdfPage()}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[#161514] px-3 py-1 text-[11px] font-semibold text-white transition hover:bg-[#DC5F30]"
+                >
+                  <Eye className="h-3 w-3" />
+                  View Original Artwork &amp; Spec Pages
+                  {style.style_pdf_pages && style.style_pdf_pages.length > 0 && style.pdf_page_count && style.style_pdf_pages.length < style.pdf_page_count
+                    ? ` (p.${style.style_pdf_pages[0]}–${style.style_pdf_pages[style.style_pdf_pages.length - 1]})`
+                    : style.pdf_page_count
+                    ? ` (${style.pdf_page_count}p)`
+                    : ""}
+                </button>
+              )}
               {(style.components || []).length > 0 && (
                 <span className="rounded-full bg-[#F6F5F2] px-2.5 py-0.5 text-[#5B5852]">
                   {style.components?.length} components
+                </span>
+              )}
+              {(style.size_spec_chart || []).length > 0 && (
+                <span className="rounded-full bg-[#EDF3EE] px-2.5 py-0.5 text-[#2F5941]">
+                  {style.size_spec_chart?.length} measurement rows
                 </span>
               )}
               {(style.trims_bom || []).length > 0 && (
@@ -1202,7 +1251,7 @@ export default function StyleDetailView({
                   {style.compliance_checklist?.length} compliance rules
                 </span>
               )}
-              {canManage && (
+              {canManage && style.has_stored_pdf && (
                 <button
                   type="button"
                   disabled={visionScanning}
@@ -1289,9 +1338,21 @@ export default function StyleDetailView({
                         </span>
                         <div className="flex flex-wrap items-center gap-1.5">
                           {a.source === "gemini_vision" && (
-                            <span className="rounded-full bg-[#FFF3EC] px-2 py-0.5 text-[10px] font-semibold text-[#C25427]">
-                              Vision OCR{a.page_number ? ` · p.${a.page_number}` : ""}
-                            </span>
+                            style.has_stored_pdf && a.page_number ? (
+                              <button
+                                type="button"
+                                onClick={() => openPdfPage(a.page_number)}
+                                title={`Open original buyer artwork PDF at page ${a.page_number}`}
+                                className="inline-flex items-center gap-1 rounded-full bg-[#FFF3EC] px-2 py-0.5 text-[10px] font-semibold text-[#C25427] transition hover:bg-[#DC5F30] hover:text-white"
+                              >
+                                <Eye className="h-2.5 w-2.5" />
+                                View Page {a.page_number}
+                              </button>
+                            ) : (
+                              <span className="rounded-full bg-[#FFF3EC] px-2 py-0.5 text-[10px] font-semibold text-[#C25427]">
+                                Vision OCR{a.page_number ? ` · p.${a.page_number}` : ""}
+                              </span>
+                            )
                           )}
                           {a.body_color && (
                             <span className="text-[11px] text-[#64615B]">
@@ -1359,6 +1420,69 @@ export default function StyleDetailView({
               </div>
             )}
           </div>
+
+          {/* Extracted Garment Measurement Spec Chart (Size Spec POM Table) */}
+          {(style.size_spec_chart || []).length > 0 && (() => {
+            const rows = style.size_spec_chart || [];
+            const reserved = new Set(["code", "measurement", "point", "tolerance"]);
+            const sizeCols: string[] = [];
+            for (const row of rows) {
+              for (const k of Object.keys(row)) {
+                if (!reserved.has(k) && !sizeCols.includes(k)) sizeCols.push(k);
+              }
+            }
+            const hasCode = rows.some((r) => Boolean(r.code));
+            const hasTol = rows.some((r) => Boolean(r.tolerance));
+            return (
+              <div className="mt-4 rounded-2xl border border-[#E6E2D8] bg-[#FAF9F6] p-4">
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#2F2D2A]">
+                    <Ruler className="h-3.5 w-3.5 text-[#DC5F30]" />
+                    Garment Measurement Spec Chart ({rows.length} points)
+                  </div>
+                  {style.has_stored_pdf && (
+                    <button
+                      type="button"
+                      onClick={() => openPdfPage()}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#DC5F30] hover:underline"
+                    >
+                      <Eye className="h-3 w-3" /> Verify against original PDF
+                    </button>
+                  )}
+                </div>
+                <div className="overflow-x-auto rounded-xl border border-[#ECEAE4] bg-white">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-[#E5E0D7] bg-[#F4F1EA] text-[10px] font-bold uppercase tracking-wider text-[#2F2D2A]">
+                        {hasCode && <th className="px-3 py-2.5">Code</th>}
+                        <th className="px-3 py-2.5">Measurement Point</th>
+                        {hasTol && <th className="px-3 py-2.5">Tol</th>}
+                        {sizeCols.map((sc) => (
+                          <th key={sc} className="px-3 py-2.5 text-right tabular-nums">
+                            {sc}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#F2EFE8]">
+                      {rows.map((r, idx) => (
+                        <tr key={idx} className="hover:bg-[#FAF9F6]">
+                          {hasCode && <td className="px-3 py-2 font-mono text-[11px] font-semibold text-[#DC5F30]">{r.code || "—"}</td>}
+                          <td className="px-3 py-2 font-medium text-[#161514]">{r.measurement || r.point || "—"}</td>
+                          {hasTol && <td className="px-3 py-2 tabular-nums text-[#64615B]">{r.tolerance || "—"}</td>}
+                          {sizeCols.map((sc) => (
+                            <td key={sc} className="px-3 py-2 text-right font-semibold tabular-nums text-[#161514]">
+                              {r[sc] || "—"}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
         </section>
       )}
 
@@ -2175,7 +2299,7 @@ export default function StyleDetailView({
       </section>
 
       {/* FLOATING BOTTOM-RIGHT QUICK CONTACT BAR (Call · WhatsApp · Message Responsible Staff) */}
-      <div className="fixed bottom-5 right-5 z-40 flex flex-col items-end gap-2">
+      <div className="fixed bottom-12 right-5 z-40 flex flex-col items-end gap-2">
         {msgPopoverOpen && (
           <div className="w-80 rounded-2xl border border-[#E6E2D8] bg-white p-4 shadow-2xl">
             <div className="mb-2 flex items-center justify-between">
@@ -2241,6 +2365,188 @@ export default function StyleDetailView({
           )}
         </div>
       </div>
+
+      {/* Side-by-Side Original Buyer Tech Pack / Artwork Page Verification Modal */}
+      {pdfViewerPage !== null && style.has_stored_pdf && (
+        <div
+          onClick={() => setPdfViewerPage(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#161514]/70 p-3 backdrop-blur-sm sm:p-5"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-3xl border border-[#E6E2D8] bg-[#FAF9F6] shadow-2xl"
+          >
+            {/* Modal Top Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E6E2D8] bg-white px-5 py-3.5">
+              <div className="flex items-center gap-2.5">
+                <BuyerLogoBadge buyerName={style.buyer_name} size="sm" />
+                <div>
+                  <div className="text-sm font-bold text-[#161514]">
+                    Verify Original Tech Pack &amp; Artwork — {style.style_code}
+                  </div>
+                  <div className="text-[11px] text-[#64615B]">
+                    {style.source_filename || `PO ${style.po_number}`} · Page {pdfViewerPage} of {style.pdf_page_count || pdfViewerPage}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center rounded-xl border border-[#E2DDD3] bg-[#FAF9F6] p-0.5 text-xs font-semibold">
+                  <button
+                    type="button"
+                    disabled={pdfViewerPage <= 1}
+                    onClick={() => setPdfViewerPage((p) => (p && p > 1 ? p - 1 : 1))}
+                    className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[#161514] transition hover:bg-white disabled:opacity-40"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" /> Prev
+                  </button>
+                  <span className="px-2.5 tabular-nums text-[#5B5852]">
+                    p.{pdfViewerPage} / {style.pdf_page_count || pdfViewerPage}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={Boolean(style.pdf_page_count && pdfViewerPage >= style.pdf_page_count)}
+                    onClick={() =>
+                      setPdfViewerPage((p) => {
+                        const cur = p || 1;
+                        return style.pdf_page_count ? Math.min(cur + 1, style.pdf_page_count) : cur + 1;
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[#161514] transition hover:bg-white disabled:opacity-40"
+                  >
+                    Next <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <a
+                  href={api.poPdfUrl(style.po_id)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#DC5F30] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#C25427]"
+                >
+                  Open Full PDF <ExternalLink className="h-3 w-3" />
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setPdfViewerPage(null)}
+                  className="rounded-xl border border-[#E2DDD3] bg-white p-1.5 text-[#5B5852] transition hover:text-[#161514]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Quick Page Jump Pills (This Style's Pages) */}
+            {(style.style_pdf_pages || []).length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5 border-b border-[#EFECE4] bg-[#F5F2EC] px-5 py-2 text-[11px]">
+                <span className="mr-1 font-bold text-[#3A3733]">This Style&apos;s Pages:</span>
+                {(style.style_pdf_pages || []).map((pn) => (
+                  <button
+                    key={pn}
+                    type="button"
+                    onClick={() => setPdfViewerPage(pn)}
+                    className={`rounded-lg px-2.5 py-0.5 font-semibold tabular-nums transition ${
+                      pdfViewerPage === pn
+                        ? "bg-[#DC5F30] text-white"
+                        : "bg-white text-[#5B5852] ring-1 ring-[#E2DDD3] hover:text-[#DC5F30]"
+                    }`}
+                  >
+                    p.{pn}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Split Body: Left = Original Rendered Buyer Page, Right = Extracted Details Checklist */}
+            <div className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[1fr_340px]">
+              <div className="flex items-start justify-center overflow-auto bg-[#ECE9E2] p-4">
+                <img
+                  key={`${style.po_id}-${pdfViewerPage}`}
+                  src={api.poPdfPageUrl(style.po_id, pdfViewerPage)}
+                  alt={`Original buyer PDF page ${pdfViewerPage}`}
+                  className="max-w-full rounded-xl bg-white shadow-lg ring-1 ring-black/10"
+                />
+              </div>
+
+              <div className="space-y-4 overflow-y-auto border-t border-[#E6E2D8] bg-white p-4 text-xs lg:border-l lg:border-t-0">
+                <div>
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#2F2D2A]">
+                    Extracted Summary ({style.style_code})
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[#64615B]">
+                    Compare directly with the original sheet on the left.
+                  </p>
+                </div>
+
+                <div className="rounded-xl bg-[#FAF9F6] p-3">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-[#64615B]">Fabric &amp; Sizes</div>
+                  <div className="mt-1 font-medium text-[#161514]">{style.fabric_description || "—"}</div>
+                  {style.sample_size && (
+                    <div className="mt-1 text-[11px] text-[#DC5F30] font-semibold">Sample Size: {style.sample_size}</div>
+                  )}
+                </div>
+
+                {(style.artwork_specs || []).length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-[#64615B]">
+                      Artwork, Print Sizes &amp; Pantone ({style.artwork_specs?.length})
+                    </div>
+                    {(style.artwork_specs || []).map((a, i) => (
+                      <div key={i} className="rounded-xl border border-[#ECEAE4] bg-[#FAF9F6] p-2.5">
+                        <div className="flex items-center justify-between gap-1 font-semibold text-[#161514]">
+                          <span>{a.placement || a.combo}</span>
+                          {a.page_number && (
+                            <button
+                              type="button"
+                              onClick={() => setPdfViewerPage(a.page_number!)}
+                              className="rounded bg-[#FFF3EC] px-1.5 py-0.5 text-[10px] text-[#C25427] hover:bg-[#DC5F30] hover:text-white"
+                            >
+                              p.{a.page_number}
+                            </button>
+                          )}
+                        </div>
+                        {a.print_type && <div className="text-[11px] text-[#DC5F30]">{a.print_type}</div>}
+                        {a.dimensions && <div className="mt-0.5 font-semibold text-[#161514]">Size: {a.dimensions}</div>}
+                        {a.placement_measurements && (
+                          <div className="text-[11px] text-[#2F5941]">Placement: {a.placement_measurements}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {(style.trims_bom || []).length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-[#64615B]">
+                      Trims &amp; Labels ({style.trims_bom?.length})
+                    </div>
+                    {(style.trims_bom || []).slice(0, 10).map((t, i) => (
+                      <div key={i} className="flex justify-between gap-2 rounded-lg bg-[#FAF9F6] px-2.5 py-1.5 text-[11px]">
+                        <span className="font-medium text-[#161514]">{t.description}</span>
+                        {t.code && <span className="font-mono text-[10px] text-[#64615B]">{t.code}</span>}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {(style.compliance_checklist || []).length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-[#64615B]">
+                      Safety &amp; Compliance ({style.compliance_checklist?.length})
+                    </div>
+                    {(style.compliance_checklist || []).slice(0, 8).map((c, i) => (
+                      <div key={i} className="rounded-lg bg-[#FFF8F4] px-2.5 py-1.5 text-[11px]">
+                        <div className="font-semibold text-[#161514]">{c.title}</div>
+                        <div className="line-clamp-2 text-[10px] text-[#64615B]">{c.detail}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Garment Flat & Proof Photo Lightbox */}
       {lightboxUrl && (

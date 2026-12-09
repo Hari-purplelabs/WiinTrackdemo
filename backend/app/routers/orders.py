@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import fitz
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Response, UploadFile
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_effective_gemini_api_key, get_effective_gemini_model
@@ -235,12 +236,37 @@ def order_book(
 
     rows = []
     for po in orders:
-        styles_list = [
-            {"id": s.id, "style_code": s.style_code, "style_name": s.style_name, "pieces": s.total_pieces}
-            for s in po.styles
-            if s.deleted_at is None
-        ]
+        active_po_styles = [s for s in po.styles if s.deleted_at is None]
+        styles_list = []
+        unique_merch_names: List[str] = []
+        for s in active_po_styles:
+            m_id = s.assigned_merchandiser_id or po.assigned_merchandiser_id
+            m_name = users_map[m_id].name if (m_id and m_id in users_map) else "Unassigned"
+            if m_name != "Unassigned" and m_name not in unique_merch_names:
+                unique_merch_names.append(m_name)
+            styles_list.append(
+                {
+                    "id": s.id,
+                    "style_code": s.style_code,
+                    "style_name": s.style_name,
+                    "pieces": s.total_pieces,
+                    "thumbnail_url": s.thumbnail_url,
+                    "merchandiser_name": m_name,
+                    "spec_status": getattr(s, "spec_status", "complete") or "complete",
+                    "sample_size": getattr(s, "sample_size", "") or "",
+                    "fabric_description": s.fabric_description or po.fabric_description or "",
+                    "artwork_count": len(json.loads(s.artwork_specs_json or "[]")),
+                    "trims_count": len(json.loads(s.trims_bom_json or "[]")),
+                    "compliance_count": len(json.loads(s.compliance_checklist_json or "[]")),
+                    "status": s.status,
+                }
+            )
         val_inr = to_inr(po.total_value or 0.0, po.currency, rates)
+        po_merch_label = (
+            ", ".join(unique_merch_names)
+            if unique_merch_names
+            else (users_map[po.assigned_merchandiser_id].name if po.assigned_merchandiser_id in users_map else "Unassigned")
+        )
         rows.append(
             {
                 "id": po.id,
@@ -264,8 +290,11 @@ def order_book(
                 "value_inr": val_inr,
                 "port_of_loading": po.port_of_loading,
                 "payment_terms": po.payment_terms,
+                "has_stored_pdf": bool(po.stored_pdf_path and Path(po.stored_pdf_path).is_file()),
+                "source_filename": po.source_filename or "",
                 "manager_name": users_map[po.assigned_manager_id].name if po.assigned_manager_id in users_map else "Unassigned",
-                "merchandiser_name": users_map[po.assigned_merchandiser_id].name if po.assigned_merchandiser_id in users_map else "Unassigned",
+                "merchandiser_name": po_merch_label,
+                "merchandisers_list": unique_merch_names,
             }
         )
 
@@ -442,6 +471,69 @@ def upload_and_extract_po(
         "is_scanned_pdf": extracted.get("is_scanned_pdf", False),
         "needs_ocr": extracted.get("needs_ocr", False),
     }
+
+
+@router.get("/{po_id}/pdf")
+def view_po_pdf(
+    po_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Streams the original uploaded buyer PO / Tech Pack PDF inline for visual verification."""
+    po = db.query(PurchaseOrder).filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None)).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="Purchase Order not found")
+    pdf_path = Path(po.stored_pdf_path or "")
+    if not po.stored_pdf_path or not pdf_path.is_file():
+        raise HTTPException(status_code=404, detail="Original PDF not stored for this order")
+    safe_name = (po.source_filename or f"order_{po_id}.pdf").replace('"', "")
+    return FileResponse(
+        path=str(pdf_path),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
+    )
+
+
+@router.get("/{po_id}/pdf-page/{page_num}")
+def render_po_pdf_page(
+    po_id: int,
+    page_num: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Renders a specific 1-indexed page of the buyer PO / Tech Pack PDF as a crisp PNG
+    so CEO and merchandisers can visually verify artwork, print dimensions, Pantone TCX,
+    and measurement sheets side-by-side inside the app.
+    """
+    po = db.query(PurchaseOrder).filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None)).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="Purchase Order not found")
+    pdf_path = Path(po.stored_pdf_path or "")
+    if not po.stored_pdf_path or not pdf_path.is_file():
+        raise HTTPException(status_code=404, detail="Original PDF not stored for this order")
+
+    doc = None
+    try:
+        doc = fitz.open(str(pdf_path))
+        total_pages = len(doc)
+        if page_num < 1 or page_num > total_pages:
+            raise HTTPException(status_code=404, detail=f"Page {page_num} out of range (1..{total_pages})")
+        pix = doc[page_num - 1].get_pixmap(dpi=144)
+        png_bytes = pix.tobytes("png")
+        del pix
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={
+                "Cache-Control": "private, max-age=3600",
+                "X-Total-Pages": str(total_pages),
+            },
+        )
+    finally:
+        if doc is not None:
+            doc.close()
+        release_pdf_memory()
 
 
 @router.post("/{po_id}/vision-enrich")

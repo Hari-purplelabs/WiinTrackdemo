@@ -1,10 +1,27 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { AlertTriangle, ArrowDownUp, BookOpen, Download, Layers, Package, RefreshCw, Search, Trash2, Wallet } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowDownUp,
+  BookOpen,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  ExternalLink,
+  FileText,
+  Layers,
+  Package,
+  RefreshCw,
+  Search,
+  Trash2,
+  User,
+  Wallet,
+} from "lucide-react";
 import type { OrderBookRow } from "@/lib/types";
-import { api } from "@/lib/api";
+import { api, mediaUrl } from "@/lib/api";
 import { formatCurrencyBuckets, formatInrCompact, formatMoney } from "@/lib/currency";
+import BuyerLogoBadge from "@/components/BuyerLogoBadge";
 
 interface Props {
   isOwner?: boolean;
@@ -43,6 +60,11 @@ export default function OrderBookView({ isOwner = false, onOpenStyle, onRefresh 
   const [syncing, setSyncing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<OrderBookRow | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [expandedPoIds, setExpandedPoIds] = useState<Record<number, boolean>>({});
+
+  const toggleExpandPo = (poId: number) => {
+    setExpandedPoIds((prev) => ({ ...prev, [poId]: !prev[poId] }));
+  };
 
   const load = async () => {
     const res = await api.getOrderBook(sortBy, sortDir, q);
@@ -230,130 +252,294 @@ export default function OrderBookView({ isOwner = false, onOpenStyle, onRefresh 
         </div>
       </div>
 
-      {/* Clean Borderless Table (Ref 1 aesthetic) */}
+      {/* Clean Expandable Order Book Table with Prominent Headers & Buyer Logo Thumbnails */}
       <div className="wt-card overflow-x-auto">
         <table className="w-full text-left text-xs">
           <thead>
-            <tr className="border-b border-[#F2F0EB] text-[10px] font-semibold uppercase tracking-wider text-[#9A968E]">
-              <th className="px-5 py-4">Buyer &amp; PO</th>
-              <th className="px-4 py-4">Styles</th>
-              <th className="px-4 py-4 text-right">Pieces</th>
-              <th className="px-4 py-4 text-right">Order Value</th>
-              <th className="px-4 py-4">Inward</th>
-              <th className="px-4 py-4">Handover</th>
-              <th className="px-4 py-4">Followed By</th>
-              <th className="px-5 py-4 text-right">Status</th>
-              {isOwner && <th className="px-4 py-4 text-right">Action</th>}
+            <tr className="border-b border-[#E2DDD3] bg-[#F4F1EA] text-[11px] font-bold uppercase tracking-[0.06em] text-[#2D2B28]">
+              <th className="px-5 py-3.5">Buyer &amp; PO</th>
+              <th className="px-4 py-3.5">Styles</th>
+              <th className="px-4 py-3.5 text-right">Pieces</th>
+              <th className="px-4 py-3.5 text-right">Order Value</th>
+              <th className="px-4 py-3.5">Inward</th>
+              <th className="px-4 py-3.5">Handover</th>
+              <th className="px-4 py-3.5">Followed By</th>
+              <th className="px-5 py-3.5 text-right">Status</th>
+              {isOwner && <th className="px-4 py-3.5 text-right">Action</th>}
             </tr>
           </thead>
-          <tbody className="divide-y divide-[#F4F2ED]">
-            {rows.map((r) => (
-              <tr key={r.id} className="transition hover:bg-[#FAF9F6]">
-                <td className="px-5 py-4">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[13px] font-semibold text-[#161514]">{r.buyer_name}</span>
-                    {r.is_rfq && (
-                      <span className="rounded-full bg-[#F4F3EF] px-2 py-0.5 text-[10px] font-semibold text-[#5B5852]">
-                        RfQ
-                      </span>
-                    )}
-                    {r.document_type === "tech_pack" && (
-                      <span className="rounded-full bg-[#FFF6EB] px-2 py-0.5 text-[10px] font-semibold text-[#B45309]">
-                        Tech Pack
-                      </span>
-                    )}
-                  </div>
-                  <div className="mt-0.5 text-[11px] text-[#8C8880]">
-                    PO {r.po_number} · {r.port_of_loading || "FOB"}
-                  </div>
-                </td>
-                <td className="px-4 py-4">
-                  <div className="text-[11px] font-semibold text-[#5B5852]">
-                    {r.styles_count} {r.styles_count === 1 ? "style" : "styles"}
-                  </div>
-                  <div className="mt-1 flex flex-wrap gap-1.5">
-                    {r.styles.slice(0, 4).map((s) => (
-                      <button
-                        key={s.id}
-                        type="button"
-                        onClick={() => onOpenStyle(s.id)}
-                        className="rounded-lg bg-[#FFF3EC] px-2 py-0.5 text-[11px] font-medium text-[#D45628] transition hover:bg-[#FFE4D5]"
-                      >
-                        {s.style_name}
-                      </button>
-                    ))}
-                    {r.styles.length > 4 && (
-                      <span className="rounded-lg bg-[#F6F5F2] px-2 py-0.5 text-[10px] font-medium text-[#8C8880]">
-                        +{r.styles.length - 4} more
-                      </span>
-                    )}
-                  </div>
-                </td>
-                <td className="px-4 py-4 text-right font-semibold tabular-nums text-[#161514]">
-                  {r.total_pieces > 0 ? r.total_pieces.toLocaleString() : "—"}
-                </td>
-                <td className="px-4 py-4 text-right tabular-nums">
-                  {r.total_value > 0 ? (
-                    <>
-                      <div className="font-semibold text-[#161514]">
-                        {formatMoney(r.total_value, r.currency)}{" "}
-                        <span className="text-[11px] font-normal text-[#8C8880]">{r.currency}</span>
-                      </div>
-                      <div className="text-[10px] text-[#9A968E]">≈ {formatInrCompact(r.value_inr)}</div>
-                    </>
-                  ) : (
-                    <span className="text-[#9A968E]">{r.is_rfq ? "Quote pending" : "PO pending"}</span>
-                  )}
-                </td>
-                <td className="whitespace-nowrap px-4 py-4 tabular-nums text-[#64615B]">{fmtDate(r.inward_date)}</td>
-                <td className="whitespace-nowrap px-4 py-4 font-semibold tabular-nums text-[#161514]">
-                  {fmtDate(r.delivery_date)}
-                </td>
-                <td className="px-4 py-4">
-                  <div className="font-semibold text-[#161514]">{r.merchandiser_name}</div>
-                  <div className="text-[11px] text-[#8C8880]">{r.manager_name}</div>
-                </td>
-                <td className="whitespace-nowrap px-5 py-4 text-right">
-                  <span
-                    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${
-                      r.status === "pending_verification"
-                        ? "bg-[#FFF3EC] text-[#D45628]"
-                        : r.status === "cleared_for_mass_prod"
-                        ? "bg-[#EDF3EE] text-[#3F6951]"
-                        : "bg-[#F6F5F2] text-[#161514]"
+          <tbody className="divide-y divide-[#EFECE5]">
+            {rows.map((r) => {
+              const isExpanded = Boolean(expandedPoIds[r.id]);
+              const colSpan = isOwner ? 9 : 8;
+              return (
+                <React.Fragment key={r.id}>
+                  <tr
+                    className={`transition ${
+                      isExpanded ? "bg-[#FFF9F5]/80" : "hover:bg-[#FAF9F6]"
                     }`}
                   >
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${
-                        r.status === "pending_verification"
-                          ? "bg-[#DC5F30]"
+                    <td className="px-5 py-4">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (r.styles.length === 1) {
+                            onOpenStyle(r.styles[0].id);
+                          } else {
+                            toggleExpandPo(r.id);
+                          }
+                        }}
+                        className="group flex items-start gap-3 text-left"
+                        title={
+                          r.styles.length === 1
+                            ? `Open ${r.styles[0].style_name}`
+                            : isExpanded
+                            ? "Collapse style list"
+                            : `Click to view all ${r.styles.length} styles in this PO`
+                        }
+                      >
+                        <BuyerLogoBadge buyerName={r.buyer_name} size="md" />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[13px] font-semibold text-[#161514] transition group-hover:text-[#DC5F30]">
+                              {r.buyer_name}
+                            </span>
+                            {r.styles.length > 1 && (
+                              <span className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-[#F4F1EA] text-[#5B5852] transition group-hover:bg-[#FFF3EC] group-hover:text-[#DC5F30]">
+                                {isExpanded ? (
+                                  <ChevronDown className="h-3.5 w-3.5" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5" />
+                                )}
+                              </span>
+                            )}
+                            {r.is_rfq && (
+                              <span className="rounded-full bg-[#F4F3EF] px-2 py-0.5 text-[10px] font-semibold text-[#5B5852]">
+                                RfQ
+                              </span>
+                            )}
+                            {r.document_type === "tech_pack" && (
+                              <span className="rounded-full bg-[#FFF6EB] px-2 py-0.5 text-[10px] font-semibold text-[#B45309]">
+                                Tech Pack
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-[#7A766E]">
+                            PO {r.po_number} · {r.port_of_loading || "FOB"}
+                          </div>
+                        </div>
+                      </button>
+                    </td>
+                    <td className="px-4 py-4">
+                      <button
+                        type="button"
+                        onClick={() => (r.styles.length > 1 ? toggleExpandPo(r.id) : r.styles[0] && onOpenStyle(r.styles[0].id))}
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#3A3733] transition hover:text-[#DC5F30]"
+                      >
+                        {r.styles_count} {r.styles_count === 1 ? "style" : "styles"}
+                        {r.styles.length > 1 && (
+                          <span className="text-[10px] font-medium text-[#DC5F30]">
+                            ({isExpanded ? "Hide all" : "View all"})
+                          </span>
+                        )}
+                      </button>
+                      <div className="mt-1 flex flex-wrap gap-1.5">
+                        {r.styles.slice(0, 4).map((s) => (
+                          <button
+                            key={s.id}
+                            type="button"
+                            onClick={() => onOpenStyle(s.id)}
+                            className="rounded-lg bg-[#FFF3EC] px-2 py-0.5 text-[11px] font-medium text-[#D45628] transition hover:bg-[#FFE4D5]"
+                          >
+                            {s.style_code ? `${s.style_code} · ` : ""}
+                            {s.style_name.length > 28 ? `${s.style_name.slice(0, 28)}…` : s.style_name}
+                          </button>
+                        ))}
+                        {r.styles.length > 4 && (
+                          <button
+                            type="button"
+                            onClick={() => toggleExpandPo(r.id)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[#DC5F30]/30 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-[#DC5F30] transition hover:bg-[#FFF3EC]"
+                          >
+                            {isExpanded ? "Hide list" : `+${r.styles.length - 4} more`}
+                            {isExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                    <td className="px-4 py-4 text-right font-semibold tabular-nums text-[#161514]">
+                      {r.total_pieces > 0 ? r.total_pieces.toLocaleString() : "—"}
+                    </td>
+                    <td className="px-4 py-4 text-right tabular-nums">
+                      {r.total_value > 0 ? (
+                        <>
+                          <div className="font-semibold text-[#161514]">
+                            {formatMoney(r.total_value, r.currency)}{" "}
+                            <span className="text-[11px] font-normal text-[#8C8880]">{r.currency}</span>
+                          </div>
+                          <div className="text-[10px] text-[#7A766E]">≈ {formatInrCompact(r.value_inr)}</div>
+                        </>
+                      ) : (
+                        <span className="text-[#8C8880]">{r.is_rfq ? "Quote pending" : "PO pending"}</span>
+                      )}
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-4 tabular-nums text-[#5B5852]">{fmtDate(r.inward_date)}</td>
+                    <td className="whitespace-nowrap px-4 py-4 font-semibold tabular-nums text-[#161514]">
+                      {fmtDate(r.delivery_date)}
+                    </td>
+                    <td className="px-4 py-4">
+                      <div className="font-semibold text-[#161514]">
+                        {(r.merchandisers_list?.length || 0) > 2
+                          ? `${r.merchandisers_list!.slice(0, 2).join(", ")} +${r.merchandisers_list!.length - 2}`
+                          : r.merchandiser_name}
+                      </div>
+                      <div className="text-[11px] text-[#7A766E]">
+                        {(r.merchandisers_list?.length || 0) > 1
+                          ? `Split across ${r.merchandisers_list!.length} merchandisers`
+                          : r.manager_name}
+                      </div>
+                    </td>
+                    <td className="whitespace-nowrap px-5 py-4 text-right">
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+                          r.status === "pending_verification"
+                            ? "bg-[#FFF3EC] text-[#D45628]"
+                            : r.status === "cleared_for_mass_prod"
+                            ? "bg-[#EDF3EE] text-[#3F6951]"
+                            : "bg-[#F6F5F2] text-[#161514]"
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            r.status === "pending_verification"
+                              ? "bg-[#DC5F30]"
+                              : r.status === "cleared_for_mass_prod"
+                              ? "bg-[#6E997E]"
+                              : "bg-[#5B5852]"
+                          }`}
+                        />
+                        {r.status === "pending_verification"
+                          ? "Needs review"
                           : r.status === "cleared_for_mass_prod"
-                          ? "bg-[#6E997E]"
-                          : "bg-[#5B5852]"
-                      }`}
-                    />
-                    {r.status === "pending_verification"
-                      ? "Needs review"
-                      : r.status === "cleared_for_mass_prod"
-                      ? "Handed off"
-                      : "Active"}
-                  </span>
-                </td>
-                {isOwner && (
-                  <td className="whitespace-nowrap px-4 py-4 text-right">
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDelete(r)}
-                      title={`Permanently delete PO ${r.po_number}`}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[#ECEAE4] bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#7A766E] transition hover:border-[#9E4742]/40 hover:bg-[#FBF1F0] hover:text-[#9E4742]"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      Delete
-                    </button>
-                  </td>
-                )}
-              </tr>
-            ))}
+                          ? "Handed off"
+                          : "Active"}
+                      </span>
+                    </td>
+                    {isOwner && (
+                      <td className="whitespace-nowrap px-4 py-4 text-right">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDelete(r)}
+                          title={`Permanently delete PO ${r.po_number}`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#ECEAE4] bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#7A766E] transition hover:border-[#9E4742]/40 hover:bg-[#FBF1F0] hover:text-[#9E4742]"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Delete
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+
+                  {/* Expanded Multi-Style Drill-Down Panel (Click any of the 19 styles directly!) */}
+                  {isExpanded && (
+                    <tr className="bg-[#FAF8F4]">
+                      <td colSpan={colSpan} className="px-5 py-4">
+                        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-bold text-[#161514]">
+                              All {r.styles.length} Styles in {r.buyer_name} ({r.po_number})
+                            </span>
+                            <span className="text-[11px] text-[#7A766E]">
+                              — Click any style to verify its artwork, measurements, Pantone TCX &amp; merchandising steps
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {r.has_stored_pdf && (
+                              <a
+                                href={api.poPdfUrl(r.id)}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 rounded-lg border border-[#E2DDD3] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#161514] transition hover:border-[#DC5F30] hover:text-[#DC5F30]"
+                              >
+                                <FileText className="h-3 w-3 text-[#DC5F30]" />
+                                Open Original PDF
+                                <ExternalLink className="h-2.5 w-2.5" />
+                              </a>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => toggleExpandPo(r.id)}
+                              className="rounded-lg border border-[#E2DDD3] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#5B5852] hover:text-[#161514]"
+                            >
+                              Collapse
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                          {r.styles.map((s) => (
+                            <button
+                              key={s.id}
+                              type="button"
+                              onClick={() => onOpenStyle(s.id)}
+                              className="group flex items-start gap-3 rounded-xl border border-[#E8E4DC] bg-white p-3 text-left transition hover:border-[#DC5F30]/60 hover:shadow-[0_4px_14px_rgba(220,95,48,0.08)]"
+                            >
+                              <div className="h-12 w-12 shrink-0 overflow-hidden rounded-lg border border-[#EFECE5] bg-[#FAF9F6]">
+                                {s.thumbnail_url ? (
+                                  <img
+                                    src={mediaUrl(s.thumbnail_url)}
+                                    alt={s.style_name}
+                                    className="h-full w-full object-contain p-0.5"
+                                  />
+                                ) : (
+                                  <div className="flex h-full w-full items-center justify-center text-[10px] font-semibold text-[#9A968E]">
+                                    TP
+                                  </div>
+                                )}
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="truncate font-mono text-[10px] font-bold text-[#DC5F30]">
+                                    {s.style_code || `Style #${s.id}`}
+                                  </span>
+                                  <span
+                                    className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-semibold ${
+                                      s.spec_status === "sketch_only"
+                                        ? "bg-[#FBF6EC] text-[#8E642A]"
+                                        : s.spec_status === "artwork_only"
+                                        ? "bg-[#FFF3EC] text-[#C25427]"
+                                        : "bg-[#EDF3EE] text-[#3F6951]"
+                                    }`}
+                                  >
+                                    {s.spec_status === "sketch_only"
+                                      ? "Sketch Only"
+                                      : s.spec_status === "artwork_only"
+                                      ? "Artwork"
+                                      : "Full Spec"}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 truncate text-xs font-semibold text-[#161514] group-hover:text-[#DC5F30]">
+                                  {s.style_name}
+                                </div>
+                                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-[#64615B]">
+                                  <span className="inline-flex items-center gap-1 rounded bg-[#F5F2EC] px-1.5 py-0.5 font-semibold text-[#2F2D2A]">
+                                    <User className="h-2.5 w-2.5 text-[#DC5F30]" />
+                                    {s.merchandiser_name || "Unassigned"}
+                                  </span>
+                                  {(s.artwork_count || 0) > 0 && <span>{s.artwork_count} art</span>}
+                                  {(s.trims_count || 0) > 0 && <span>· {s.trims_count} trims</span>}
+                                  {(s.compliance_count || 0) > 0 && <span>· {s.compliance_count} rules</span>}
+                                </div>
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                </React.Fragment>
+              );
+            })}
           </tbody>
         </table>
       </div>

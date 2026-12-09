@@ -406,6 +406,8 @@ export const api = {
     }),
   excelDownloadUrl: () => downloadWithToken("/api/exports/excel"),
   csvDownloadUrl: () => downloadWithToken("/api/exports/csv"),
+  poPdfUrl: (poId: number) => downloadWithToken(`/api/orders/${poId}/pdf`),
+  poPdfPageUrl: (poId: number, pageNum: number) => downloadWithToken(`/api/orders/${poId}/pdf-page/${pageNum}`),
   alertHistoryCsvUrl: () => downloadWithToken("/api/exports/alert-history.csv"),
   staffScorecardCsvUrl: (userId: number) => downloadWithToken(`/api/exports/staff-report/${userId}.csv`),
 };

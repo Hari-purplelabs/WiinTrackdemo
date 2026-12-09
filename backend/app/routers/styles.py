@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import math
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import fitz
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
 from sqlalchemy.orm import Session, selectinload
 
@@ -547,9 +549,46 @@ def serialize_style(
     }
 
     if include_full_po:
+        pdf_path = Path(po.stored_pdf_path or "")
+        has_pdf = bool(po.stored_pdf_path and pdf_path.is_file())
+        pdf_page_count = 0
+        style_pdf_pages: List[int] = []
+        if has_pdf:
+            doc = None
+            try:
+                doc = fitz.open(str(pdf_path))
+                pdf_page_count = len(doc)
+                # Find pages specifically belonging to this style_code (crucial for 19-style WavePLM bundles!)
+                code_needle = (style.style_code or "").strip().upper()
+                if code_needle and len(code_needle) >= 4 and pdf_page_count > 1:
+                    for idx, pg in enumerate(doc):
+                        if code_needle in (pg.get_text("text") or "").upper():
+                            style_pdf_pages.append(idx + 1)
+                # Fill interior artwork/sketch pages (e.g. WavePLM pages 26 & 29) that omit text headers
+                if len(style_pdf_pages) >= 2 and (max(style_pdf_pages) - min(style_pdf_pages)) <= 12:
+                    style_pdf_pages = list(range(min(style_pdf_pages), max(style_pdf_pages) + 1))
+                if not style_pdf_pages:
+                    style_pdf_pages = list(range(1, min(pdf_page_count, 16) + 1))
+            except Exception:
+                pass
+            finally:
+                if doc is not None:
+                    doc.close()
+                release_pdf_memory()
+        # Also include any Vision-referenced artwork page numbers (e.g. p.29)
+        for art in result.get("artwork_specs") or []:
+            pn = art.get("page_number")
+            if isinstance(pn, int) and 1 <= pn <= pdf_page_count and pn not in style_pdf_pages:
+                style_pdf_pages.append(pn)
+        style_pdf_pages = sorted(set(style_pdf_pages))
+
         result.update(
             {
                 "checkpoints": cps,
+                "has_stored_pdf": has_pdf,
+                "source_filename": po.source_filename or "",
+                "pdf_page_count": pdf_page_count,
+                "style_pdf_pages": style_pdf_pages,
                 "payment_terms": po.payment_terms,
                 "agent_name": po.agent_name,
                 "port_of_loading": po.port_of_loading,
