@@ -15,7 +15,9 @@ import {
   Plus,
   RotateCcw,
   ScanLine,
+  Split,
   Trash2,
+  Users,
   Wrench,
 } from "lucide-react";
 import type { CheckpointItem, PurchaseOrderItem, UserItem } from "@/lib/types";
@@ -184,6 +186,10 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
       {
         managerId: number | "";
         merchId: number | "";
+        splitMode: boolean;
+        splitMerchIds: number[];
+        splitCounts: Record<number, number>;
+        styleMerchMap: Record<number, number>;
         fabric: string;
         pieces: number;
         value: number;
@@ -195,6 +201,40 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
     >
   >({});
 
+  const buildBalancedCounts = (total: number, ids: number[]): Record<number, number> => {
+    const counts: Record<number, number> = {};
+    if (ids.length === 0) return counts;
+    const base = Math.floor(total / ids.length);
+    const rem = total % ids.length;
+    ids.forEach((id, idx) => {
+      // Distribute cleanly so e.g. 19 across 3 -> 6, 6, 7
+      counts[id] = base + (idx >= ids.length - rem ? 1 : 0);
+    });
+    return counts;
+  };
+
+  const buildStyleMerchMapFromCounts = (
+    styleIds: number[],
+    ids: number[],
+    counts: Record<number, number>,
+    fallbackId: number
+  ): Record<number, number> => {
+    const out: Record<number, number> = {};
+    let cursor = 0;
+    for (const mid of ids) {
+      const c = Math.max(0, Number(counts[mid] || 0));
+      for (let i = 0; i < c && cursor < styleIds.length; i += 1) {
+        out[styleIds[cursor]] = mid;
+        cursor += 1;
+      }
+    }
+    while (cursor < styleIds.length) {
+      out[styleIds[cursor]] = ids[ids.length - 1] || fallbackId;
+      cursor += 1;
+    }
+    return out;
+  };
+
   const getDraft = (po: PurchaseOrderItem) => {
     if (drafts[po.id]) return drafts[po.id];
     const dates: Record<string, string> = {};
@@ -205,9 +245,21 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
         optKeys.push(cp.stage_key);
       }
     }
+    const defaultMerchId = po.assigned_merchandiser_id || (merchandisers[0]?.id ?? "");
+    const stIds = (po.styles_preview || []).map((s) => s.id);
+    const initSplitIds = merchandisers.slice(0, Math.min(3, merchandisers.length)).map((m) => m.id);
+    const initCounts = buildBalancedCounts(stIds.length, initSplitIds);
+    const initStyleMap: Record<number, number> = {};
+    if (defaultMerchId) {
+      for (const sid of stIds) initStyleMap[sid] = Number(defaultMerchId);
+    }
     return {
       managerId: po.assigned_manager_id || (managers[0]?.id ?? ""),
-      merchId: po.assigned_merchandiser_id || (merchandisers[0]?.id ?? ""),
+      merchId: defaultMerchId,
+      splitMode: false,
+      splitMerchIds: initSplitIds,
+      splitCounts: initCounts,
+      styleMerchMap: initStyleMap,
       fabric: po.fabric_description,
       pieces: po.total_pieces,
       value: po.total_value,
@@ -260,9 +312,21 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
   const handleApprove = async (po: PurchaseOrderItem) => {
     try {
       const d = getDraft(po);
+      const styleAssignments: Record<number, { assigned_merchandiser_id?: number | null; assigned_manager_id?: number | null }> = {};
+      if (d.splitMode && (po.styles_preview || []).length > 1) {
+        for (const st of po.styles_preview || []) {
+          const mid = d.styleMerchMap[st.id] || (d.merchId ? Number(d.merchId) : null);
+          const mObj = merchandisers.find((m) => m.id === mid);
+          styleAssignments[st.id] = {
+            assigned_merchandiser_id: mid,
+            assigned_manager_id: mObj?.manager_id ?? (d.managerId ? Number(d.managerId) : null),
+          };
+        }
+      }
       await api.verifyPo(po.id, {
         assigned_manager_id: d.managerId ? Number(d.managerId) : null,
         assigned_merchandiser_id: d.merchId ? Number(d.merchId) : null,
+        style_assignments: Object.keys(styleAssignments).length > 0 ? styleAssignments : undefined,
         fabric_description: d.fabric,
         earliest_shipment_date: d.shipDate || null,
         total_pieces: d.pieces,
@@ -272,7 +336,13 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
         checkpoint_target_dates: d.dates,
         verified_by_id: ownerId,
       });
-      setBanner({ kind: "ok", text: `Approved ${po.buyer_name} (${po.po_number}) — now live in Styles & synced to Excel.` });
+      const distinctCount = d.splitMode
+        ? new Set(Object.values(styleAssignments).map((v) => v.assigned_merchandiser_id).filter(Boolean)).size
+        : 1;
+      setBanner({
+        kind: "ok",
+        text: `Approved ${po.buyer_name} (${po.po_number}) — ${po.styles_count} style(s) distributed across ${distinctCount} merchandiser${distinctCount === 1 ? "" : "s"}, now live in Styles & synced to Excel.`,
+      });
       onRefresh();
     } catch (e) {
       setBanner({ kind: "err", text: String(e).replace(/^ApiError:\s*|^Error:\s*/i, "") });
@@ -874,51 +944,290 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                   </div>
                 </div>
 
-                {/* SECTION 2: TEAM ASSIGNMENT */}
-                <div className="space-y-3 border-t border-[#EFECE4] pt-5">
-                  <div className="flex items-center gap-2">
-                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#141413] text-[11px] font-bold text-white">2</span>
-                    <h3 className="text-xs font-semibold uppercase tracking-wider text-[#141413]">
-                      Assign Team & Confirm Fabric
-                    </h3>
+                {/* SECTION 2: TEAM ASSIGNMENT (Single OR Multi-Merchandiser Style Split!) */}
+                <div className="space-y-4 border-t border-[#EFECE4] pt-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#141413] text-[11px] font-bold text-white">2</span>
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-[#141413]">
+                        Assign Team &amp; Confirm Fabric
+                      </h3>
+                    </div>
+
+                    {stylesPreview.length > 1 && (
+                      <div className="inline-flex rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] p-0.5 text-[11px] font-semibold">
+                        <button
+                          type="button"
+                          onClick={() => patchDraft(activePo, { splitMode: false })}
+                          className={`rounded-lg px-3 py-1 transition ${
+                            !d.splitMode ? "bg-[#161514] text-white" : "text-[#64615B] hover:text-[#161514]"
+                          }`}
+                        >
+                          One Merchandiser (All {stylesPreview.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const stIds = stylesPreview.map((s) => s.id);
+                            const ids = d.splitMerchIds.length >= 2
+                              ? d.splitMerchIds
+                              : merchandisers.slice(0, Math.min(3, merchandisers.length)).map((m) => m.id);
+                            const counts = buildBalancedCounts(stIds.length, ids);
+                            const mapped = buildStyleMerchMapFromCounts(
+                              stIds,
+                              ids,
+                              counts,
+                              Number(d.merchId || merchandisers[0]?.id || 0)
+                            );
+                            patchDraft(activePo, {
+                              splitMode: true,
+                              splitMerchIds: ids,
+                              splitCounts: counts,
+                              styleMerchMap: mapped,
+                            });
+                          }}
+                          className={`inline-flex items-center gap-1 rounded-lg px-3 py-1 transition ${
+                            d.splitMode ? "bg-[#DC5F30] text-white" : "text-[#64615B] hover:text-[#DC5F30]"
+                          }`}
+                        >
+                          <Split className="h-3 w-3" />
+                          Split Across Merchandisers
+                        </button>
+                      </div>
+                    )}
                   </div>
 
-                  <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-3">
-                    <div>
-                      <label className="font-semibold text-[#57534E]">Team Manager</label>
-                      <select
-                        value={d.managerId}
-                        onChange={(e) => patchDraft(activePo, { managerId: e.target.value ? Number(e.target.value) : "" })}
-                        className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] px-3 py-2.5 font-semibold text-[#141413]"
-                      >
-                        {managers.map((m) => (
-                          <option key={m.id} value={m.id}>{m.name} ({m.active_styles_count} team styles)</option>
-                        ))}
-                      </select>
+                  {!d.splitMode ? (
+                    <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-3">
+                      <div>
+                        <label className="font-semibold text-[#57534E]">Team Manager</label>
+                        <select
+                          value={d.managerId}
+                          onChange={(e) => patchDraft(activePo, { managerId: e.target.value ? Number(e.target.value) : "" })}
+                          className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] px-3 py-2.5 font-semibold text-[#141413]"
+                        >
+                          {managers.map((m) => (
+                            <option key={m.id} value={m.id}>{m.name} ({m.active_styles_count} team styles)</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="font-semibold text-[#57534E]">Merchandiser</label>
+                        <select
+                          value={d.merchId}
+                          onChange={(e) => patchDraft(activePo, { merchId: e.target.value ? Number(e.target.value) : "" })}
+                          className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] px-3 py-2.5 font-semibold text-[#141413]"
+                        >
+                          {merchandisers.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name} ({m.active_styles_count} active styles · {m.on_time_rate_pct}%)
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="font-semibold text-[#57534E]">Fabric Confirmation</label>
+                        <input
+                          value={d.fabric}
+                          onChange={(e) => patchDraft(activePo, { fabric: e.target.value })}
+                          className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] px-3 py-2.5 text-[#141413]"
+                        />
+                      </div>
                     </div>
-                    <div>
-                      <label className="font-semibold text-[#57534E]">Merchandiser</label>
-                      <select
-                        value={d.merchId}
-                        onChange={(e) => patchDraft(activePo, { merchId: e.target.value ? Number(e.target.value) : "" })}
-                        className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] px-3 py-2.5 font-semibold text-[#141413]"
-                      >
-                        {merchandisers.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.name} ({m.active_styles_count} active styles · {m.on_time_rate_pct}%)
-                          </option>
-                        ))}
-                      </select>
+                  ) : (
+                    <div className="space-y-4 rounded-2xl border border-[#EAD4C8] bg-[#FFF8F4]/70 p-4 text-xs">
+                      {/* Multi-Merchandiser Picker + Auto-Split Quotas (e.g. 19 styles -> 6 · 6 · 7) */}
+                      <div>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-[#161514]">
+                            <Users className="h-3.5 w-3.5 text-[#DC5F30]" />
+                            1. Select Merchandisers to Share These {stylesPreview.length} Styles
+                          </span>
+                          <span className="text-[11px] text-[#8C8880]">
+                            Supervising Manager auto-links to each merchandiser&apos;s team
+                          </span>
+                        </div>
+                        <div className="mt-2.5 flex flex-wrap gap-1.5">
+                          {merchandisers.map((m) => {
+                            const selected = d.splitMerchIds.includes(m.id);
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                onClick={() => {
+                                  const nextIds = selected
+                                    ? d.splitMerchIds.filter((id) => id !== m.id)
+                                    : [...d.splitMerchIds, m.id];
+                                  if (nextIds.length === 0) return;
+                                  const stIds = stylesPreview.map((s) => s.id);
+                                  const nextCounts = buildBalancedCounts(stIds.length, nextIds);
+                                  const nextMap = buildStyleMerchMapFromCounts(stIds, nextIds, nextCounts, nextIds[0]);
+                                  patchDraft(activePo, {
+                                    splitMerchIds: nextIds,
+                                    splitCounts: nextCounts,
+                                    styleMerchMap: nextMap,
+                                  });
+                                }}
+                                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 font-semibold transition ${
+                                  selected
+                                    ? "border-[#DC5F30] bg-[#DC5F30] text-white shadow-xs"
+                                    : "border-[#E6E2D8] bg-white text-[#5B5852] hover:border-[#DC5F30]/50"
+                                }`}
+                              >
+                                {selected && <Check className="h-3 w-3" />}
+                                <span>{m.name}</span>
+                                <span className={`text-[10px] ${selected ? "text-white/80" : "text-[#9A968E]"}`}>
+                                  ({m.active_styles_count} active)
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Adjustable Quota Inputs (e.g. 6, 6, 7) + Auto-Balance */}
+                      {(() => {
+                        const stIds = stylesPreview.map((s) => s.id);
+                        const quotaSum = d.splitMerchIds.reduce((acc, id) => acc + (Number(d.splitCounts[id]) || 0), 0);
+                        const liveCounts: Record<number, number> = {};
+                        for (const st of stylesPreview) {
+                          const assigned = d.styleMerchMap[st.id];
+                          if (assigned) liveCounts[assigned] = (liveCounts[assigned] || 0) + 1;
+                        }
+                        return (
+                          <>
+                            <div className="rounded-xl border border-[#F0DDD2] bg-white p-3.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-semibold text-[#161514]">
+                                  2. Set Style Counts per Merchandiser ({quotaSum} / {stylesPreview.length} styles)
+                                </span>
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const balanced = buildBalancedCounts(stIds.length, d.splitMerchIds);
+                                      const mapped = buildStyleMerchMapFromCounts(stIds, d.splitMerchIds, balanced, d.splitMerchIds[0]);
+                                      patchDraft(activePo, { splitCounts: balanced, styleMerchMap: mapped });
+                                    }}
+                                    className="rounded-lg border border-[#E6E2D8] bg-[#FAF9F5] px-2.5 py-1 text-[11px] font-semibold text-[#5B5852] hover:border-[#DC5F30] hover:text-[#DC5F30]"
+                                  >
+                                    Auto-Split Evenly ({Object.values(buildBalancedCounts(stIds.length, d.splitMerchIds)).join(" · ")})
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="mt-2.5 flex flex-wrap items-center gap-3">
+                                {d.splitMerchIds.map((mid) => {
+                                  const m = merchandisers.find((u) => u.id === mid);
+                                  if (!m) return null;
+                                  return (
+                                    <div
+                                      key={mid}
+                                      className="flex items-center gap-2 rounded-xl border border-[#ECEAE4] bg-[#FAF9F6] px-3 py-2"
+                                    >
+                                      <div>
+                                        <div className="font-semibold text-[#161514]">{m.name}</div>
+                                        <div className="text-[10px] text-[#8C8880]">
+                                          Assigned: {liveCounts[mid] || 0} style{(liveCounts[mid] || 0) === 1 ? "" : "s"}
+                                        </div>
+                                      </div>
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        max={stylesPreview.length}
+                                        value={d.splitCounts[mid] ?? 0}
+                                        onChange={(e) => {
+                                          const val = Math.max(0, parseInt(e.target.value, 10) || 0);
+                                          const nextCounts = { ...d.splitCounts, [mid]: val };
+                                          const nextMap = buildStyleMerchMapFromCounts(stIds, d.splitMerchIds, nextCounts, d.splitMerchIds[0]);
+                                          patchDraft(activePo, { splitCounts: nextCounts, styleMerchMap: nextMap });
+                                        }}
+                                        className="w-14 rounded-lg border border-[#DAD5CA] bg-white px-2 py-1 text-center font-bold tabular-nums text-[#161514] outline-none focus:border-[#DC5F30]"
+                                      />
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                              {quotaSum !== stylesPreview.length && (
+                                <p className="mt-2 text-[11px] font-medium text-[#C84E21]">
+                                  Note: Counts sum to {quotaSum} instead of {stylesPreview.length} — any unassigned styles default to the last selected merchandiser, or click Auto-Split Evenly.
+                                </p>
+                              )}
+                            </div>
+
+                            {/* Individual Style Override List */}
+                            <div className="rounded-xl border border-[#ECEAE4] bg-white p-3.5">
+                              <div className="mb-2 flex items-center justify-between">
+                                <span className="font-semibold text-[#161514]">
+                                  3. Fine-Tune Individual Styles ({stylesPreview.length})
+                                </span>
+                                <span className="text-[11px] text-[#8C8880]">Override any single style below</span>
+                              </div>
+                              <div className="max-h-64 space-y-1.5 overflow-y-auto pr-1">
+                                {stylesPreview.map((st, idx) => (
+                                  <div
+                                    key={st.id}
+                                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#F2F0EB] bg-[#FAF9F6]/70 px-3 py-2"
+                                  >
+                                    <div className="flex min-w-0 items-center gap-2.5">
+                                      <span className="w-5 text-[10px] font-bold tabular-nums text-[#9A968E]">{idx + 1}.</span>
+                                      <div className="wt-garment-frame flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded p-0.5">
+                                        {st.thumbnail_url ? (
+                                          <img src={mediaUrl(st.thumbnail_url)} alt={st.style_code} className="h-full w-full object-contain" />
+                                        ) : (
+                                          <span className="text-[8px] font-bold text-[#9A968E]">{st.style_code.slice(0, 4)}</span>
+                                        )}
+                                      </div>
+                                      <div className="min-w-0">
+                                        <div className="flex items-center gap-1.5">
+                                          <span className="font-semibold text-[#161514]">{st.style_code}</span>
+                                          <span className="truncate text-[#5B5852]">{st.style_name}</span>
+                                        </div>
+                                      </div>
+                                    </div>
+                                    <select
+                                      value={d.styleMerchMap[st.id] || ""}
+                                      onChange={(e) => {
+                                        const chosen = Number(e.target.value);
+                                        const nextMap = { ...d.styleMerchMap, [st.id]: chosen };
+                                        const nextCounts: Record<number, number> = {};
+                                        const nextIds = d.splitMerchIds.includes(chosen)
+                                          ? d.splitMerchIds
+                                          : [...d.splitMerchIds, chosen];
+                                        for (const sid of stIds) {
+                                          const mm = nextMap[sid];
+                                          if (mm) nextCounts[mm] = (nextCounts[mm] || 0) + 1;
+                                        }
+                                        patchDraft(activePo, {
+                                          splitMerchIds: nextIds,
+                                          splitCounts: nextCounts,
+                                          styleMerchMap: nextMap,
+                                        });
+                                      }}
+                                      className="rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1 text-xs font-semibold text-[#161514] outline-none focus:border-[#DC5F30]"
+                                    >
+                                      {merchandisers.map((m) => (
+                                        <option key={m.id} value={m.id}>{m.name}</option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className="font-semibold text-[#57534E]">Fabric Confirmation (PO Default)</label>
+                              <input
+                                value={d.fabric}
+                                onChange={(e) => patchDraft(activePo, { fabric: e.target.value })}
+                                className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-white px-3 py-2 text-[#141413]"
+                              />
+                            </div>
+                          </>
+                        );
+                      })()}
                     </div>
-                    <div>
-                      <label className="font-semibold text-[#57534E]">Fabric Confirmation</label>
-                      <input
-                        value={d.fabric}
-                        onChange={(e) => patchDraft(activePo, { fabric: e.target.value })}
-                        className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] px-3 py-2.5 text-[#141413]"
-                      />
-                    </div>
-                  </div>
+                  )}
                 </div>
 
                 {/* SECTION 3: CHRONOLOGICAL PHASED PRE-PRODUCTION SCHEDULE */}

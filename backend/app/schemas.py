@@ -127,9 +127,15 @@ class StylePlanDatesRequest(BaseModel):
     note: str = ""
 
 
+class StyleAssignmentItem(BaseModel):
+    assigned_merchandiser_id: Optional[int] = None
+    assigned_manager_id: Optional[int] = None
+
+
 class VerifyPORequest(BaseModel):
     assigned_manager_id: Optional[int] = None
     assigned_merchandiser_id: Optional[int] = None
+    style_assignments: Dict[int, StyleAssignmentItem] = Field(default_factory=dict)
     fabric_description: Optional[str] = None
     earliest_shipment_date: Optional[str] = None
     total_pieces: Optional[int] = None
@@ -138,6 +144,11 @@ class VerifyPORequest(BaseModel):
     enabled_checkpoint_keys: Optional[List[str]] = None
     checkpoint_target_dates: Dict[str, Optional[str]] = Field(default_factory=dict)
     verified_by_id: Optional[int] = None
+
+
+class SplitPOAssignmentsRequest(BaseModel):
+    style_assignments: Dict[int, StyleAssignmentItem] = Field(default_factory=dict)
+    note: str = ""
 
 
 class AddCustomStageRequest(BaseModel):

@@ -165,7 +165,7 @@ export default function HomePage() {
     setLoading(true);
     try {
       const [stRes, anRes, poRes, tmRes, vnRes, cfgRes] = await Promise.all([
-        api.listStyles({ sort_by: sortBy, status: "active", page: stylesPage, page_size: 50 }),
+        api.listStyles({ sort_by: sortBy, status: "active", page: stylesPage, page_size: 100 }),
         api.getAnalytics(),
         api.listOrders("pending_verification"),
         api.listTeam(),

@@ -404,60 +404,87 @@ def notify_owner_stage_completed(
 
 
 def notify_order_assigned(db: Session, po: PurchaseOrder, actor: User) -> List[NotificationLog]:
-    """Notifies assigned Merchandiser(s) & Manager(s) the moment Owner approves a New PO."""
-    notified_ids: set[int] = set()
+    """
+    Notifies each assigned Merchandiser & supervising Manager when a New PO / Tech Pack is approved.
+    Groups styles per merchandiser so multi-merchandiser splits (e.g. 19 styles split 6 / 6 / 7)
+    send 1 crisp summary alert per person listing their exact assigned count and style codes!
+    """
     logs: List[NotificationLog] = []
     ship_lbl = format_short_date_str(po.earliest_shipment_date)
-    styles_cnt = len([s for s in po.styles if s.deleted_at is None]) or 1
+    active_styles = [s for s in po.styles if s.deleted_at is None]
+    total_styles_cnt = len(active_styles) or 1
 
-    for st in po.styles:
-        if st.deleted_at is not None:
-            continue
+    styles_by_merch: dict[int, tuple[User, Optional[User], list[Style]]] = {}
+    styles_by_mgr: dict[int, tuple[User, list[Style]]] = {}
+
+    for st in active_styles:
         merch, orig = resolve_effective_assignee(db, st.assigned_merchandiser_id or po.assigned_merchandiser_id)
-        if merch and merch.id not in notified_ids:
-            notified_ids.add(merch.id)
-            cover = f" (covering for {orig.name})" if orig else ""
-            title = f"New Order Assigned · {po.buyer_name} · {st.style_name}"
-            body = (
-                f"Hi {merch.name.split()[0]}{cover}, {actor.name} approved PO {po.po_number} "
-                f"({po.total_pieces:,} pcs · {styles_cnt} style(s) · Handover {ship_lbl}). "
-                f"Fit Sample, Strike Off, Lab Dips, and Yarn prep are now open in your tasks."
-            )
-            for ch in ("app_push", "whatsapp"):
-                logs.append(
-                    record_notification(
-                        db,
-                        recipient=merch,
-                        channel=ch,
-                        escalation_level=0,
-                        event_type="order_assigned",
-                        title=title,
-                        message_body=body,
-                        po_id=po.id,
-                        style_id=st.id,
-                        triggered_by_id=actor.id,
-                    )
-                )
+        if merch:
+            entry = styles_by_merch.get(merch.id)
+            if entry:
+                entry[2].append(st)
+            else:
+                styles_by_merch[merch.id] = (merch, orig, [st])
         mgr = _get_manager(db, st, po)
-        if mgr and mgr.id not in notified_ids and mgr.id != actor.id:
-            notified_ids.add(mgr.id)
+        if mgr and mgr.id != actor.id:
+            mentry = styles_by_mgr.get(mgr.id)
+            if mentry:
+                mentry[1].append(st)
+            else:
+                styles_by_mgr[mgr.id] = (mgr, [st])
+
+    for merch, orig, st_list in styles_by_merch.values():
+        cover = f" (covering for {orig.name})" if orig else ""
+        my_cnt = len(st_list)
+        first_st = st_list[0]
+        codes_str = ", ".join(s.style_code or s.style_name[:18] for s in st_list[:4])
+        if my_cnt > 4:
+            codes_str += f" +{my_cnt - 4} more"
+        if my_cnt == 1 and total_styles_cnt == 1:
+            title = f"New Order Assigned · {po.buyer_name} · {first_st.style_name}"
+            scope_txt = f"{po.total_pieces:,} pcs · 1 style"
+        else:
+            title = f"New Styles Assigned ({my_cnt} of {total_styles_cnt}) · {po.buyer_name}"
+            scope_txt = f"{my_cnt} of {total_styles_cnt} style(s) assigned to you ({codes_str})"
+        body = (
+            f"Hi {merch.name.split()[0]}{cover}, {actor.name} approved PO {po.po_number} "
+            f"({scope_txt} · Handover {ship_lbl}). "
+            f"Confirm planned milestone dates and start Fit Sample, Strike Off, Lab Dips, and Yarn prep in your tasks."
+        )
+        for ch in ("app_push", "whatsapp"):
             logs.append(
                 record_notification(
                     db,
-                    recipient=mgr,
-                    channel="app_push",
+                    recipient=merch,
+                    channel=ch,
                     escalation_level=0,
                     event_type="order_assigned",
-                    title=f"New Team Order Active · {po.buyer_name} (PO {po.po_number})",
-                    message_body=(
-                        f"{actor.name} approved {po.buyer_name} — {po.style_name} ({po.total_pieces:,} pcs, Handover {ship_lbl}) "
-                        f"under your team."
-                    ),
+                    title=title,
+                    message_body=body,
                     po_id=po.id,
-                    style_id=st.id,
+                    style_id=first_st.id,
                     triggered_by_id=actor.id,
                 )
             )
+
+    for mgr, st_list in styles_by_mgr.values():
+        logs.append(
+            record_notification(
+                db,
+                recipient=mgr,
+                channel="app_push",
+                escalation_level=0,
+                event_type="order_assigned",
+                title=f"New Team Order Active · {po.buyer_name} (PO {po.po_number})",
+                message_body=(
+                    f"{actor.name} approved {po.buyer_name} — {po.style_name} "
+                    f"({len(st_list)} of {total_styles_cnt} style(s) under your team · Handover {ship_lbl})."
+                ),
+                po_id=po.id,
+                style_id=st_list[0].id,
+                triggered_by_id=actor.id,
+            )
+        )
     return logs
 
 

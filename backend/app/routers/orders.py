@@ -22,7 +22,7 @@ from app.models import (
     Vendor,
 )
 from app.routers.styles import serialize_style_checkpoint
-from app.schemas import AddCustomStageRequest, ReassignPORequest, VerifyPORequest
+from app.schemas import AddCustomStageRequest, ReassignPORequest, SplitPOAssignmentsRequest, VerifyPORequest
 from app.services.auth import get_current_user, require_manager_or_owner, require_owner
 from app.services.currency import aggregate_currencies, get_fx_rates, to_inr
 from app.services.escalation_engine import (
@@ -454,12 +454,26 @@ def verify_and_activate_po(
     if payload.currency is not None:
         po.currency = payload.currency.upper()
 
+    users_by_id = {u.id: u for u in db.query(User).all()}
+    per_style_map = payload.style_assignments or {}
+
     for st in po.styles:
         st.status = "active"
-        if payload.assigned_manager_id is not None:
-            st.assigned_manager_id = payload.assigned_manager_id
-        if payload.assigned_merchandiser_id is not None:
-            st.assigned_merchandiser_id = payload.assigned_merchandiser_id
+        sa = per_style_map.get(st.id)
+        if sa is not None and sa.assigned_merchandiser_id is not None:
+            st.assigned_merchandiser_id = sa.assigned_merchandiser_id
+            merch_user = users_by_id.get(sa.assigned_merchandiser_id)
+            if sa.assigned_manager_id is not None:
+                st.assigned_manager_id = sa.assigned_manager_id
+            elif merch_user and merch_user.manager_id:
+                st.assigned_manager_id = merch_user.manager_id
+            elif payload.assigned_manager_id is not None:
+                st.assigned_manager_id = payload.assigned_manager_id
+        else:
+            if payload.assigned_manager_id is not None:
+                st.assigned_manager_id = payload.assigned_manager_id
+            if payload.assigned_merchandiser_id is not None:
+                st.assigned_merchandiser_id = payload.assigned_merchandiser_id
         if payload.fabric_description is not None:
             st.fabric_description = payload.fabric_description
         if payload.earliest_shipment_date is not None and not st.shipment_date:
@@ -487,6 +501,74 @@ def verify_and_activate_po(
     db.refresh(po)
     background_tasks.add_task(export_excel_in_background)
     return serialize_po(po, db)
+
+
+@router.post("/{po_id}/split-assignments")
+def split_po_style_assignments(
+    po_id: int,
+    payload: SplitPOAssignmentsRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_owner),
+):
+    """
+    Allows Manager or Owner to split/reassign individual styles of a multi-style PO across
+    multiple merchandisers (e.g., 19 styles split 6 · 6 · 7 across 3 merchandisers) in one atomic call.
+    """
+    po = (
+        db.query(PurchaseOrder)
+        .options(selectinload(PurchaseOrder.styles))
+        .filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None))
+        .first()
+    )
+    if not po:
+        raise HTTPException(status_code=404, detail="Purchase Order not found")
+
+    users_by_id = {u.id: u for u in db.query(User).all()}
+    updated_styles = 0
+    newly_assigned_by_merch: Dict[int, List[Style]] = {}
+
+    for st in po.styles:
+        if st.deleted_at is not None:
+            continue
+        sa = payload.style_assignments.get(st.id)
+        if not sa:
+            continue
+        old_merch = st.assigned_merchandiser_id
+        if sa.assigned_merchandiser_id is not None:
+            st.assigned_merchandiser_id = sa.assigned_merchandiser_id
+            merch_user = users_by_id.get(sa.assigned_merchandiser_id)
+            if sa.assigned_manager_id is not None:
+                st.assigned_manager_id = sa.assigned_manager_id
+            elif merch_user and merch_user.manager_id:
+                st.assigned_manager_id = merch_user.manager_id
+        elif sa.assigned_manager_id is not None:
+            st.assigned_manager_id = sa.assigned_manager_id
+
+        if st.assigned_merchandiser_id != old_merch:
+            updated_styles += 1
+            if st.assigned_merchandiser_id is not None:
+                newly_assigned_by_merch.setdefault(st.assigned_merchandiser_id, []).append(st)
+
+    # Notify each newly assigned merchandiser ONCE with their grouped styles (no 19x notification spam!)
+    for merch_id, assigned_list in newly_assigned_by_merch.items():
+        if len(assigned_list) == 1:
+            notify_style_reassigned(db, assigned_list[0], merch_id, current_user, payload.note or "")
+        else:
+            codes_preview = ", ".join(s.style_code or s.style_name[:16] for s in assigned_list[:5])
+            if len(assigned_list) > 5:
+                codes_preview += f" +{len(assigned_list) - 5} more"
+            summary_note = f"{len(assigned_list)} styles assigned ({codes_preview}). {payload.note}".strip()
+            notify_style_reassigned(db, assigned_list[0], merch_id, current_user, summary_note)
+
+    db.commit()
+    db.refresh(po)
+    background_tasks.add_task(export_excel_in_background)
+    return {
+        "updated_styles": updated_styles,
+        "merchandisers_notified": len(newly_assigned_by_merch),
+        "order": serialize_po(po, db),
+    }
 
 
 @router.post("/{po_id}/custom-stage")

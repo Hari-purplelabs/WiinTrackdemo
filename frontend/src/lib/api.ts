@@ -224,6 +224,7 @@ export const api = {
     payload: {
       assigned_manager_id?: number | null;
       assigned_merchandiser_id?: number | null;
+      style_assignments?: Record<number, { assigned_merchandiser_id?: number | null; assigned_manager_id?: number | null }>;
       fabric_description?: string;
       earliest_shipment_date?: string | null;
       total_pieces?: number;
@@ -234,6 +235,17 @@ export const api = {
       verified_by_id?: number;
     }
   ) => req<PurchaseOrderItem>(`/api/orders/${poId}/verify`, { method: "POST", body: JSON.stringify(payload) }),
+  splitPoAssignments: (
+    poId: number,
+    payload: {
+      style_assignments: Record<number, { assigned_merchandiser_id?: number | null; assigned_manager_id?: number | null }>;
+      note?: string;
+    }
+  ) =>
+    req<{ updated_styles: number; merchandisers_notified: number; order: PurchaseOrderItem }>(
+      `/api/orders/${poId}/split-assignments`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
   deletePo: (poId: number, permanent = false) =>
     req<{ deleted: boolean; permanent?: boolean; po_id: number; can_restore: boolean }>(
       `/api/orders/${poId}${permanent ? "?permanent=true" : ""}`,

@@ -1,9 +1,9 @@
 "use client";
 
-import React, { useState } from "react";
-import { CalendarOff, GripVertical, UserMinus, UserPlus } from "lucide-react";
+import React, { useMemo, useState } from "react";
+import { CalendarOff, Check, GripVertical, Split, UserMinus, UserPlus, X } from "lucide-react";
 import type { StyleItem, UserItem } from "@/lib/types";
-import { api } from "@/lib/api";
+import { api, mediaUrl } from "@/lib/api";
 
 interface Props {
   users: UserItem[];
@@ -28,8 +28,120 @@ export default function AssignmentsView({ users, styles, ownerId, isOwner = true
   const [leaveUntil, setLeaveUntil] = useState("");
   const [coverId, setCoverId] = useState<number | "">("");
 
+  // Multi-Style PO Bulk Split Modal (for both Managers & CEO!)
+  const [splitModalOpen, setSplitModalOpen] = useState(false);
+  const [splitPoId, setSplitPoId] = useState<number | null>(null);
+  const [splitMerchIds, setSplitMerchIds] = useState<number[]>([]);
+  const [splitCounts, setSplitCounts] = useState<Record<number, number>>({});
+  const [splitStyleMap, setSplitStyleMap] = useState<Record<number, number>>({});
+  const [savingSplit, setSavingSplit] = useState(false);
+
   const managers = users.filter((u) => u.role === "manager" && u.active);
   const merchandisers = users.filter((u) => u.role === "merchandiser" && u.active);
+
+  // Group active styles by po_id to find all multi-style POs (2+ styles)
+  const multiStylePos = useMemo(() => {
+    const groups = new Map<number, { po_id: number; buyer_name: string; po_number: string; styles: StyleItem[] }>();
+    for (const s of styles) {
+      const g = groups.get(s.po_id);
+      if (g) {
+        g.styles.push(s);
+      } else {
+        groups.set(s.po_id, { po_id: s.po_id, buyer_name: s.buyer_name, po_number: s.po_number, styles: [s] });
+      }
+    }
+    return Array.from(groups.values())
+      .filter((g) => g.styles.length >= 2)
+      .sort((a, b) => b.styles.length - a.styles.length);
+  }, [styles]);
+
+  const computeBalanced = (total: number, ids: number[]): Record<number, number> => {
+    const counts: Record<number, number> = {};
+    if (ids.length === 0) return counts;
+    const base = Math.floor(total / ids.length);
+    const rem = total % ids.length;
+    ids.forEach((id, idx) => {
+      counts[id] = base + (idx >= ids.length - rem ? 1 : 0);
+    });
+    return counts;
+  };
+
+  const applyCountsToStyles = (poStyles: StyleItem[], ids: number[], counts: Record<number, number>): Record<number, number> => {
+    const out: Record<number, number> = {};
+    let cursor = 0;
+    for (const mid of ids) {
+      const c = Math.max(0, Number(counts[mid] || 0));
+      for (let i = 0; i < c && cursor < poStyles.length; i += 1) {
+        out[poStyles[cursor].id] = mid;
+        cursor += 1;
+      }
+    }
+    while (cursor < poStyles.length) {
+      out[poStyles[cursor].id] = ids[ids.length - 1] || poStyles[cursor].assigned_merchandiser_id || 0;
+      cursor += 1;
+    }
+    return out;
+  };
+
+  const openSplitModal = (targetPoId?: number) => {
+    const chosen = multiStylePos.find((p) => p.po_id === targetPoId) || multiStylePos[0];
+    if (!chosen) return;
+    setSplitPoId(chosen.po_id);
+    const existingIds = Array.from(
+      new Set(chosen.styles.map((s) => s.assigned_merchandiser_id).filter((id): id is number => Boolean(id)))
+    );
+    const initIds = existingIds.length >= 2
+      ? existingIds
+      : merchandisers.slice(0, Math.min(3, merchandisers.length)).map((m) => m.id);
+    const initCounts = computeBalanced(chosen.styles.length, initIds);
+    const initMap: Record<number, number> = {};
+    if (existingIds.length >= 2) {
+      for (const s of chosen.styles) initMap[s.id] = s.assigned_merchandiser_id || initIds[0];
+      const exactCounts: Record<number, number> = {};
+      for (const s of chosen.styles) {
+        const m = initMap[s.id];
+        exactCounts[m] = (exactCounts[m] || 0) + 1;
+      }
+      setSplitMerchIds(initIds);
+      setSplitCounts(exactCounts);
+      setSplitStyleMap(initMap);
+    } else {
+      setSplitMerchIds(initIds);
+      setSplitCounts(initCounts);
+      setSplitStyleMap(applyCountsToStyles(chosen.styles, initIds, initCounts));
+    }
+    setSplitModalOpen(true);
+  };
+
+  const handleSaveSplit = async () => {
+    const chosen = multiStylePos.find((p) => p.po_id === splitPoId);
+    if (!chosen) return;
+    setSavingSplit(true);
+    try {
+      const payloadMap: Record<number, { assigned_merchandiser_id?: number | null; assigned_manager_id?: number | null }> = {};
+      for (const s of chosen.styles) {
+        const mid = splitStyleMap[s.id];
+        const mObj = merchandisers.find((m) => m.id === mid);
+        payloadMap[s.id] = {
+          assigned_merchandiser_id: mid || null,
+          assigned_manager_id: mObj?.manager_id ?? s.assigned_manager_id ?? null,
+        };
+      }
+      const res = await api.splitPoAssignments(chosen.po_id, {
+        style_assignments: payloadMap,
+        note: `Split across ${splitMerchIds.length} merchandisers from Assignments`,
+      });
+      setSplitModalOpen(false);
+      flash(
+        `Updated ${res.updated_styles} style(s) on ${chosen.buyer_name} (${chosen.po_number}) and notified ${res.merchandisers_notified} merchandiser(s).`
+      );
+      onRefresh();
+    } catch (e) {
+      flash(`Split failed: ${String(e).replace(/^ApiError:\s*|^Error:\s*/i, "")}`);
+    } finally {
+      setSavingSplit(false);
+    }
+  };
 
   const flash = (t: string) => {
     setBanner(t);
@@ -95,16 +207,28 @@ export default function AssignmentsView({ users, styles, ownerId, isOwner = true
             Drag any style onto another merchandiser to rebalance workload, drag staff between managers, or configure leave cover.
           </p>
         </div>
-        {isOwner && (
-          <button
-            type="button"
-            onClick={() => setShowHire(!showHire)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-b from-[#EE7845] to-[#CE5224] px-4 py-2 text-xs font-semibold text-white shadow-[0_4px_12px_rgba(220,95,48,0.26)] transition hover:brightness-105"
-          >
-            <UserPlus className="h-4 w-4" />
-            Add Person
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {multiStylePos.length > 0 && (
+            <button
+              type="button"
+              onClick={() => openSplitModal()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#E6E2D8] bg-white px-4 py-2 text-xs font-semibold text-[#161514] shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition hover:border-[#DC5F30]/60 hover:text-[#DC5F30]"
+            >
+              <Split className="h-4 w-4 text-[#DC5F30]" />
+              Split Multi-Style PO ({multiStylePos.length})
+            </button>
+          )}
+          {isOwner && (
+            <button
+              type="button"
+              onClick={() => setShowHire(!showHire)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-b from-[#EE7845] to-[#CE5224] px-4 py-2 text-xs font-semibold text-white shadow-[0_4px_12px_rgba(220,95,48,0.26)] transition hover:brightness-105"
+            >
+              <UserPlus className="h-4 w-4" />
+              Add Person
+            </button>
+          )}
+        </div>
       </div>
 
       {banner && (
@@ -263,6 +387,191 @@ export default function AssignmentsView({ users, styles, ownerId, isOwner = true
           );
         })}
       </div>
+
+      {/* Split Multi-Style PO Modal (e.g. split 19 styles -> 6 · 6 · 7 across 3 merchandisers!) */}
+      {splitModalOpen && (() => {
+        const chosen = multiStylePos.find((p) => p.po_id === splitPoId) || multiStylePos[0];
+        if (!chosen) return null;
+        const liveCounts: Record<number, number> = {};
+        for (const s of chosen.styles) {
+          const mid = splitStyleMap[s.id];
+          if (mid) liveCounts[mid] = (liveCounts[mid] || 0) + 1;
+        }
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#161514]/50 p-4 backdrop-blur-[2px]">
+            <div className="wt-card flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden p-6 shadow-2xl">
+              <div className="flex items-start justify-between gap-3 border-b border-[#EFECE4] pb-4">
+                <div>
+                  <h3 className="text-lg font-semibold text-[#161514]">Split Multi-Style PO Across Merchandisers</h3>
+                  <p className="mt-0.5 text-xs text-[#64615B]">
+                    Distribute styles evenly (e.g. 6 · 6 · 7) or pick exact counts and fine-tune individual styles.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSplitModalOpen(false)}
+                  className="rounded-lg p-1.5 text-[#8C8880] hover:bg-[#FAF9F6] hover:text-[#161514]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="mt-4 flex-1 space-y-4 overflow-y-auto pr-1 text-xs">
+                <div>
+                  <label className="font-semibold text-[#5B5852]">Select Multi-Style PO</label>
+                  <select
+                    value={chosen.po_id}
+                    onChange={(e) => openSplitModal(Number(e.target.value))}
+                    className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-[#FAF9F6] px-3 py-2 font-semibold text-[#161514]"
+                  >
+                    {multiStylePos.map((p) => (
+                      <option key={p.po_id} value={p.po_id}>
+                        {p.buyer_name} · PO {p.po_number} ({p.styles.length} styles)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <div className="font-semibold text-[#5B5852]">1. Pick Merchandisers</div>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {merchandisers.map((m) => {
+                      const active = splitMerchIds.includes(m.id);
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => {
+                            const nextIds = active
+                              ? splitMerchIds.filter((id) => id !== m.id)
+                              : [...splitMerchIds, m.id];
+                            if (nextIds.length === 0) return;
+                            const nextCounts = computeBalanced(chosen.styles.length, nextIds);
+                            setSplitMerchIds(nextIds);
+                            setSplitCounts(nextCounts);
+                            setSplitStyleMap(applyCountsToStyles(chosen.styles, nextIds, nextCounts));
+                          }}
+                          className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 font-semibold transition ${
+                            active
+                              ? "border-[#DC5F30] bg-[#DC5F30] text-white"
+                              : "border-[#E6E2D8] bg-white text-[#5B5852] hover:border-[#DC5F30]/50"
+                          }`}
+                        >
+                          {active && <Check className="h-3 w-3" />}
+                          {m.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-[#ECEAE4] bg-[#FAF9F6] p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-[#161514]">
+                      2. Style Counts ({chosen.styles.length} total styles)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const balanced = computeBalanced(chosen.styles.length, splitMerchIds);
+                        setSplitCounts(balanced);
+                        setSplitStyleMap(applyCountsToStyles(chosen.styles, splitMerchIds, balanced));
+                      }}
+                      className="rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#DC5F30] hover:bg-[#FFF3EC]"
+                    >
+                      Auto-Split Evenly ({Object.values(computeBalanced(chosen.styles.length, splitMerchIds)).join(" · ")})
+                    </button>
+                  </div>
+                  <div className="mt-2.5 flex flex-wrap gap-2.5">
+                    {splitMerchIds.map((mid) => {
+                      const m = merchandisers.find((u) => u.id === mid);
+                      if (!m) return null;
+                      return (
+                        <div key={mid} className="flex items-center gap-2 rounded-xl border border-[#E6E2D8] bg-white px-3 py-2">
+                          <div>
+                            <div className="font-semibold text-[#161514]">{m.name}</div>
+                            <div className="text-[10px] text-[#8C8880]">Assigned: {liveCounts[mid] || 0}</div>
+                          </div>
+                          <input
+                            type="number"
+                            min={0}
+                            max={chosen.styles.length}
+                            value={splitCounts[mid] ?? 0}
+                            onChange={(e) => {
+                              const val = Math.max(0, parseInt(e.target.value, 10) || 0);
+                              const nextCounts = { ...splitCounts, [mid]: val };
+                              setSplitCounts(nextCounts);
+                              setSplitStyleMap(applyCountsToStyles(chosen.styles, splitMerchIds, nextCounts));
+                            }}
+                            className="w-14 rounded-lg border border-[#DAD5CA] px-2 py-1 text-center font-bold tabular-nums"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-2 font-semibold text-[#5B5852]">3. Per-Style Assignment ({chosen.styles.length})</div>
+                  <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
+                    {chosen.styles.map((s, idx) => (
+                      <div key={s.id} className="flex items-center justify-between gap-2 rounded-lg border border-[#EFECE4] bg-white px-3 py-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="w-5 text-[10px] font-bold text-[#9A968E]">{idx + 1}.</span>
+                          {s.thumbnail_url && (
+                            <img src={mediaUrl(s.thumbnail_url)} alt={s.style_code} className="h-7 w-7 rounded object-contain bg-[#FAF9F6] p-0.5" />
+                          )}
+                          <span className="font-semibold text-[#161514]">{s.style_code}</span>
+                          <span className="truncate text-[#64615B]">{s.style_name}</span>
+                        </div>
+                        <select
+                          value={splitStyleMap[s.id] || ""}
+                          onChange={(e) => {
+                            const mid = Number(e.target.value);
+                            const nextMap = { ...splitStyleMap, [s.id]: mid };
+                            setSplitStyleMap(nextMap);
+                            const nextIds = splitMerchIds.includes(mid) ? splitMerchIds : [...splitMerchIds, mid];
+                            const nextCounts: Record<number, number> = {};
+                            for (const st of chosen.styles) {
+                              const mm = nextMap[st.id];
+                              if (mm) nextCounts[mm] = (nextCounts[mm] || 0) + 1;
+                            }
+                            setSplitMerchIds(nextIds);
+                            setSplitCounts(nextCounts);
+                          }}
+                          className="rounded-lg border border-[#E6E2D8] bg-[#FAF9F6] px-2 py-1 text-xs font-semibold text-[#161514]"
+                        >
+                          {merchandisers.map((m) => (
+                            <option key={m.id} value={m.id}>{m.name}</option>
+                          ))}
+                        </select>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-5 flex justify-end gap-2 border-t border-[#EFECE4] pt-4 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setSplitModalOpen(false)}
+                  className="rounded-xl border border-[#ECEAE4] bg-white px-4 py-2 font-semibold text-[#5B5852]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={savingSplit}
+                  onClick={handleSaveSplit}
+                  className="rounded-xl bg-[#DC5F30] px-5 py-2 font-semibold text-white hover:bg-[#C24F24] disabled:opacity-50"
+                >
+                  {savingSplit ? "Saving Split..." : "Apply Split & Notify Staff"}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {leaveTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#141413]/50 p-4">
