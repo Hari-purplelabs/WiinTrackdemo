@@ -1,13 +1,15 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { ArrowDownUp, BookOpen, Download, Layers, Package, RefreshCw, Search, Wallet } from "lucide-react";
+import { AlertTriangle, ArrowDownUp, BookOpen, Download, Layers, Package, RefreshCw, Search, Trash2, Wallet } from "lucide-react";
 import type { OrderBookRow } from "@/lib/types";
 import { api } from "@/lib/api";
 import { formatCurrencyBuckets, formatInrCompact, formatMoney } from "@/lib/currency";
 
 interface Props {
+  isOwner?: boolean;
   onOpenStyle: (styleId: number) => void;
+  onRefresh?: () => void;
 }
 
 function fmtDate(iso: string | null) {
@@ -23,7 +25,7 @@ function fmtDate(iso: string | null) {
   }
 }
 
-export default function OrderBookView({ onOpenStyle }: Props) {
+export default function OrderBookView({ isOwner = false, onOpenStyle, onRefresh }: Props) {
   const [rows, setRows] = useState<OrderBookRow[]>([]);
   const [totals, setTotals] = useState<{
     orders: number;
@@ -39,11 +41,31 @@ export default function OrderBookView({ onOpenStyle }: Props) {
   const [q, setQ] = useState("");
   const [syncMsg, setSyncMsg] = useState("");
   const [syncing, setSyncing] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState<OrderBookRow | null>(null);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
 
   const load = async () => {
     const res = await api.getOrderBook(sortBy, sortDir, q);
     setRows(res.orders);
     setTotals(res.totals);
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!confirmDelete) return;
+    setDeletingId(confirmDelete.id);
+    try {
+      await api.deletePo(confirmDelete.id, true);
+      const deletedLabel = `${confirmDelete.buyer_name} (PO ${confirmDelete.po_number})`;
+      setConfirmDelete(null);
+      setSyncMsg(`Permanently deleted ${deletedLabel} along with all its styles, milestones, and alerts — you can now upload its PDF fresh in New POs.`);
+      await load();
+      onRefresh?.();
+    } catch (e) {
+      setSyncMsg(`Could not delete order: ${String(e).replace(/^ApiError:\s*|^Error:\s*/i, "")}`);
+      setConfirmDelete(null);
+    } finally {
+      setDeletingId(null);
+    }
   };
 
   useEffect(() => {
@@ -221,6 +243,7 @@ export default function OrderBookView({ onOpenStyle }: Props) {
               <th className="px-4 py-4">Handover</th>
               <th className="px-4 py-4">Followed By</th>
               <th className="px-5 py-4 text-right">Status</th>
+              {isOwner && <th className="px-4 py-4 text-right">Action</th>}
             </tr>
           </thead>
           <tbody className="divide-y divide-[#F4F2ED]">
@@ -316,11 +339,70 @@ export default function OrderBookView({ onOpenStyle }: Props) {
                       : "Active"}
                   </span>
                 </td>
+                {isOwner && (
+                  <td className="whitespace-nowrap px-4 py-4 text-right">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(r)}
+                      title={`Permanently delete PO ${r.po_number}`}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#ECEAE4] bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#7A766E] transition hover:border-[#9E4742]/40 hover:bg-[#FBF1F0] hover:text-[#9E4742]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Delete
+                    </button>
+                  </td>
+                )}
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+
+      {/* Owner Confirmation Modal for Permanent Order Deletion */}
+      {confirmDelete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#161514]/45 p-4 backdrop-blur-[2px]">
+          <div className="wt-card w-full max-w-md p-6 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#FBF1F0] text-[#9E4742]">
+                <AlertTriangle className="h-5 w-5" />
+              </span>
+              <div className="min-w-0">
+                <h3 className="text-base font-semibold text-[#161514]">Delete Order Permanently?</h3>
+                <p className="mt-1 text-xs leading-relaxed text-[#64615B]">
+                  This will completely erase{" "}
+                  <strong className="text-[#161514]">
+                    {confirmDelete.buyer_name} · PO {confirmDelete.po_number}
+                  </strong>{" "}
+                  ({confirmDelete.styles_count} {confirmDelete.styles_count === 1 ? "style" : "styles"}
+                  {confirmDelete.total_pieces > 0 ? `, ${confirmDelete.total_pieces.toLocaleString()} pcs` : ""}) along with all its checkpoints, sub-POs, comments, and alerts.
+                </p>
+                <p className="mt-2 rounded-xl bg-[#FAF9F6] px-3 py-2 text-[11px] text-[#5B5852]">
+                  After deleting, uploading this buyer&apos;s PDF again will import it completely fresh from Step 0 (not as a revision).
+                </p>
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2 text-xs">
+              <button
+                type="button"
+                disabled={deletingId !== null}
+                onClick={() => setConfirmDelete(null)}
+                className="rounded-xl border border-[#ECEAE4] bg-white px-4 py-2 font-semibold text-[#5B5852] transition hover:bg-[#FAF9F6]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingId !== null}
+                onClick={handleConfirmDelete}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#9E4742] px-4 py-2 font-semibold text-white transition hover:bg-[#883934] disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {deletingId !== null ? "Deleting..." : "Delete Permanently"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -225,13 +225,20 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
     }
   };
 
-  const handleDiscard = async (po: PurchaseOrderItem) => {
-    await api.deletePo(po.id);
-    setBanner({
-      kind: "undo",
-      text: `Removed ${po.buyer_name} (${po.po_number}).`,
-      undoPoId: po.id,
-    });
+  const handleDiscard = async (po: PurchaseOrderItem, permanent = false) => {
+    await api.deletePo(po.id, permanent);
+    setBanner(
+      permanent
+        ? {
+            kind: "ok",
+            text: `Permanently deleted ${po.buyer_name} (${po.po_number}) — you can re-upload its PDF fresh anytime.`,
+          }
+        : {
+            kind: "undo",
+            text: `Removed ${po.buyer_name} (${po.po_number}).`,
+            undoPoId: po.id,
+          }
+    );
     onRefresh();
   };
 
@@ -532,11 +539,12 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                     {isOwner && (
                       <button
                         type="button"
-                        onClick={() => handleDiscard(activePo)}
-                        title="Discard PO (can be undone)"
-                        className="rounded-xl border border-[#E6E2D8] p-2 text-[#8A857C] hover:border-[#9E4742]/40 hover:text-[#9E4742]"
+                        onClick={() => handleDiscard(activePo, true)}
+                        title="Delete this pending PO permanently"
+                        className="inline-flex items-center gap-1 rounded-xl border border-[#E6E2D8] bg-white px-3 py-1.5 text-xs font-semibold text-[#7A766E] transition hover:border-[#9E4742]/45 hover:bg-[#FBF1F0] hover:text-[#9E4742]"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
+                        Delete PO
                       </button>
                     )}
                   </div>

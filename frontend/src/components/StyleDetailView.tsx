@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   CalendarClock,
   Camera,
@@ -37,6 +38,7 @@ interface Props {
   styleId: number;
   actorId: number;
   canManage?: boolean;
+  isOwner?: boolean;
   vendors: VendorItem[];
   settings: AppSettingsData | null;
   backLabel?: string;
@@ -94,6 +96,7 @@ export default function StyleDetailView({
   styleId,
   actorId,
   canManage = true,
+  isOwner = false,
   vendors,
   settings,
   backLabel = "Back to Styles",
@@ -103,6 +106,8 @@ export default function StyleDetailView({
   const [style, setStyle] = useState<StyleItem | null>(null);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [confirmDeletePo, setConfirmDeletePo] = useState(false);
+  const [deletingPo, setDeletingPo] = useState(false);
   const [completedSectionOpen, setCompletedSectionOpen] = useState(false);
   const [expandedDoneId, setExpandedDoneId] = useState<number | null>(null);
   const [activePanel, setActivePanel] = useState<{ cpId: number; kind: "photo" | "delay" | "reject" | "note" | "add_vendor" } | null>(null);
@@ -226,6 +231,21 @@ export default function StyleDetailView({
     await api.updateStyle(style.id, { pinned: !style.pinned });
     await load();
     onRefreshParent();
+  };
+
+  const handlePermanentDeleteOrder = async () => {
+    setDeletingPo(true);
+    try {
+      await api.deletePo(style.po_id, true);
+      setConfirmDeletePo(false);
+      onRefreshParent();
+      onBack();
+    } catch (e) {
+      flash("err", `Could not delete order: ${String(e).replace(/^ApiError:\s*|^Error:\s*/i, "")}`);
+      setConfirmDeletePo(false);
+    } finally {
+      setDeletingPo(false);
+    }
   };
 
   const handleDateChange = async (cp: CheckpointItem, val: string) => {
@@ -762,8 +782,63 @@ export default function StyleDetailView({
               {style.pinned ? "Pinned" : "Pin to top"}
             </button>
           )}
+          {isOwner && (
+            <button
+              type="button"
+              onClick={() => setConfirmDeletePo(true)}
+              title={`Permanently delete PO ${style.po_number}`}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#E6E2D8] bg-white/85 px-3 py-1.5 text-xs font-semibold text-[#7A766E] transition hover:border-[#9E4742]/45 hover:bg-[#FBF1F0] hover:text-[#9E4742]"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Delete Order
+            </button>
+          )}
         </div>
       </div>
+
+      {confirmDeletePo && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#161514]/45 p-4 backdrop-blur-[2px]">
+          <div className="wt-card w-full max-w-md p-6 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#FBF1F0] text-[#9E4742]">
+                <AlertTriangle className="h-5 w-5" />
+              </span>
+              <div className="min-w-0">
+                <h3 className="text-base font-semibold text-[#161514]">Delete Order Permanently?</h3>
+                <p className="mt-1 text-xs leading-relaxed text-[#64615B]">
+                  This will permanently erase{" "}
+                  <strong className="text-[#161514]">
+                    {style.buyer_name} · PO {style.po_number}
+                  </strong>{" "}
+                  and every style, checkpoint, sub-PO, comment, and alert belonging to this Purchase Order.
+                </p>
+                <p className="mt-2 rounded-xl bg-[#FAF9F6] px-3 py-2 text-[11px] text-[#5B5852]">
+                  Re-uploading this PO PDF in New POs will then extract it fresh from Step 0 instead of flagging a revision.
+                </p>
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2 text-xs">
+              <button
+                type="button"
+                disabled={deletingPo}
+                onClick={() => setConfirmDeletePo(false)}
+                className="rounded-xl border border-[#ECEAE4] bg-white px-4 py-2 font-semibold text-[#5B5852] transition hover:bg-[#FAF9F6]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingPo}
+                onClick={handlePermanentDeleteOrder}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#9E4742] px-4 py-2 font-semibold text-white transition hover:bg-[#883934] disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {deletingPo ? "Deleting..." : "Delete Permanently"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {notice && (
         <div

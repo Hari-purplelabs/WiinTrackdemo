@@ -14,6 +14,7 @@ from app.models import (
     AppSettings,
     Checkpoint,
     CheckpointHistory,
+    NotificationLog,
     PORevision,
     PurchaseOrder,
     Style,
@@ -606,23 +607,47 @@ def remove_custom_stage_from_po(
 
 
 @router.delete("/{po_id}")
-def soft_delete_po(
+def delete_po(
     po_id: int,
     background_tasks: BackgroundTasks,
+    permanent: bool = False,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_owner),
 ):
-    """Owner-only soft-delete with clean undo/restore capability."""
-    po = db.query(PurchaseOrder).filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None)).first()
+    """
+    Owner-only order deletion:
+    - permanent=False (default): soft-delete with clean undo/restore capability.
+    - permanent=True: permanently erases the PO and all child styles, sub-POs, checkpoints,
+      comments, revisions, photos, and notification logs so re-uploading the same PDF imports fresh.
+    """
+    query = db.query(PurchaseOrder).filter(PurchaseOrder.id == po_id)
+    if not permanent:
+        query = query.filter(PurchaseOrder.deleted_at.is_(None))
+    po = query.first()
     if not po:
         raise HTTPException(status_code=404, detail="Purchase Order not found")
+
+    if permanent:
+        style_ids = [s.id for s in po.styles]
+        cp_ids = [c.id for c in po.checkpoints]
+        # Clear NotificationLog foreign keys referencing this PO, its styles, or its checkpoints
+        db.query(NotificationLog).filter(NotificationLog.po_id == po.id).delete(synchronize_session=False)
+        if style_ids:
+            db.query(NotificationLog).filter(NotificationLog.style_id.in_(style_ids)).delete(synchronize_session=False)
+        if cp_ids:
+            db.query(NotificationLog).filter(NotificationLog.checkpoint_id.in_(cp_ids)).delete(synchronize_session=False)
+        db.delete(po)
+        db.commit()
+        background_tasks.add_task(export_excel_in_background)
+        return {"deleted": True, "permanent": True, "po_id": po_id, "can_restore": False}
+
     now = datetime.now(timezone.utc)
     po.deleted_at = now
     for st in po.styles:
         st.deleted_at = now
     db.commit()
     background_tasks.add_task(export_excel_in_background)
-    return {"deleted": True, "po_id": po.id, "can_restore": True}
+    return {"deleted": True, "permanent": False, "po_id": po.id, "can_restore": True}
 
 
 @router.post("/{po_id}/restore")

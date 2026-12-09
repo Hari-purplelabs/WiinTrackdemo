@@ -764,6 +764,7 @@ export default function HomePage() {
               styleId={selectedStyleId}
               actorId={workspaceMode === "staff" ? selectedStaffId : authUser.id}
               canManage={isManagerOrOwner}
+              isOwner={isOwner}
               vendors={vendors}
               settings={settings}
               backLabel={
@@ -817,7 +818,9 @@ export default function HomePage() {
                   onRefresh={loadAll}
                 />
               )}
-              {activeTab === "order_book" && <OrderBookView onOpenStyle={openStyle} />}
+              {activeTab === "order_book" && (
+                <OrderBookView isOwner={isOwner} onOpenStyle={openStyle} onRefresh={loadAll} />
+              )}
               {activeTab === "new_pos" && (
                 <NewPosView
                   pendingOrders={pendingOrders}

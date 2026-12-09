@@ -234,7 +234,11 @@ export const api = {
       verified_by_id?: number;
     }
   ) => req<PurchaseOrderItem>(`/api/orders/${poId}/verify`, { method: "POST", body: JSON.stringify(payload) }),
-  deletePo: (poId: number) => req<{ deleted: boolean; po_id: number; can_restore: boolean }>(`/api/orders/${poId}`, { method: "DELETE" }),
+  deletePo: (poId: number, permanent = false) =>
+    req<{ deleted: boolean; permanent?: boolean; po_id: number; can_restore: boolean }>(
+      `/api/orders/${poId}${permanent ? "?permanent=true" : ""}`,
+      { method: "DELETE" }
+    ),
   addCustomPoStage: (
     poId: number,
     payload: {
