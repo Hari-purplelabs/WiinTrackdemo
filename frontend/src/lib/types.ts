@@ -250,9 +250,15 @@ export interface StyleItem {
   }>;
   artwork_specs?: Array<{
     combo?: string;
+    placement?: string;
     body_color?: string;
     body_pantone?: string;
     print_type?: string;
+    dimensions?: string;
+    placement_measurements?: string;
+    artwork_ref?: string;
+    page_number?: number;
+    source?: string;
     print_colors?: Array<{ color_name: string; pantone_code?: string; role?: string }>;
     embellishment?: string;
     notes?: string;
@@ -379,6 +385,19 @@ export interface PurchaseOrderItem {
   math_checks: { name: string; passed: boolean; detail: string }[];
   all_math_passed: boolean;
   extraction_engine: string;
+  has_stored_pdf?: boolean;
+  vision_specs_preview?: Array<{
+    style_code?: string;
+    combo?: string;
+    placement?: string;
+    print_type?: string;
+    dimensions?: string;
+    placement_measurements?: string;
+    artwork_ref?: string;
+    page_number?: number;
+    print_colors?: Array<{ color_name: string; pantone_code?: string }>;
+    notes?: string;
+  }>;
   source_filename: string;
   assigned_manager_id: number | null;
   assigned_manager_name: string | null;
@@ -604,6 +623,7 @@ export interface AppSettingsData {
   custom_checkpoints: Array<{ key: string; label: string; supports_rejection_loop: boolean; requires_photo: boolean; default_enabled: boolean }>;
   vendor_categories: string[];
   integrations: Record<string, string | number | boolean>;
+  gemini_models?: Array<{ id: string; label: string; description: string }>;
   scheduler?: SchedulerStatus;
 }
 

@@ -4,11 +4,14 @@ import json
 import re
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import fitz
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session, selectinload
 
+from app.config import get_effective_gemini_api_key, get_effective_gemini_model
 from app.database import get_db
 from app.models import (
     AppSettings,
@@ -39,7 +42,12 @@ from app.services.po_extractor import UnsupportedDocumentError, extract_po_docum
 from app.services.po_factory import create_or_revise_po_from_extraction
 from app.services.sheet_sync import export_excel_in_background
 from app.services.storage import save_uploaded_pdf
-from app.services.tech_pack_parsers import release_pdf_memory
+from app.services.tech_pack_parsers import (
+    detect_visual_pages_needing_vision,
+    enrich_visual_pages_with_gemini,
+    merge_vision_data_into_style_entry,
+    release_pdf_memory,
+)
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
 
@@ -142,6 +150,15 @@ def serialize_po(
         "all_math_passed": po.all_math_passed,
         "extraction_engine": po.extraction_engine,
         "confidence": po.confidence,
+        "vision_enrichment_status": (json.loads(po.raw_extracted_json or "{}") or {}).get("vision_enrichment_status", "not_needed"),
+        "visual_pages_detected": (json.loads(po.raw_extracted_json or "{}") or {}).get("visual_pages_detected", []),
+        "has_stored_pdf": bool(po.stored_pdf_path and Path(po.stored_pdf_path).is_file()),
+        "vision_specs_preview": [
+            {**a, "style_code": s.style_code}
+            for s in active_styles
+            for a in json.loads(s.artwork_specs_json or "[]")
+            if isinstance(a, dict) and a.get("source") == "gemini_vision"
+        ][:12],
         "source_filename": po.source_filename,
         "email_subject": po.email_subject,
         "email_body_excerpt": po.email_body_excerpt,
@@ -424,6 +441,141 @@ def upload_and_extract_po(
         "pdf_repaired": extracted["pdf_repair"]["was_repaired"],
         "is_scanned_pdf": extracted.get("is_scanned_pdf", False),
         "needs_ocr": extracted.get("needs_ocr", False),
+    }
+
+
+@router.post("/{po_id}/vision-enrich")
+def run_vision_ocr_on_po(
+    po_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_owner),
+):
+    """
+    Runs Gemini Vision OCR on image-locked visual pages of an already-uploaded PO / Tech Pack
+    (e.g., after configuring Gemini API key in Settings) to extract print dimensions, placement
+    distances, Pantone codes, stitch/construction callouts, and compliance rules.
+    Runs synchronously inside FastAPI's worker threadpool.
+    """
+    if not get_effective_gemini_api_key():
+        raise HTTPException(
+            status_code=400,
+            detail="Gemini API key is not configured yet. Add it in Settings → FX, Email & APIs first.",
+        )
+
+    po = (
+        db.query(PurchaseOrder)
+        .options(selectinload(PurchaseOrder.styles))
+        .filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None))
+        .first()
+    )
+    if not po:
+        raise HTTPException(status_code=404, detail="Purchase Order not found")
+
+    pdf_path = Path(po.stored_pdf_path or "")
+    if not po.stored_pdf_path or not pdf_path.is_file():
+        raise HTTPException(
+            status_code=400,
+            detail="Original PDF file is not stored for this order (seeded demo or missing upload). Re-upload the PDF to scan visual pages.",
+        )
+
+    pdf_bytes = pdf_path.read_bytes()
+    doc = None
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        page_texts = [p.get_text("text") or "" for p in doc]
+        visual_pages = detect_visual_pages_needing_vision(pdf_bytes, page_texts, doc=doc)
+        if not visual_pages and len(page_texts) > 0:
+            visual_pages = [
+                {"page_number": i + 1, "reason": "Visual artwork / spec sheet", "image_count": 1}
+                for i in range(min(len(page_texts), 6))
+            ]
+    finally:
+        if doc is not None:
+            doc.close()
+        release_pdf_memory()
+
+    buyer_hint = f"{po.buyer_name} ({po.po_number})"
+    vision_data = enrich_visual_pages_with_gemini(pdf_bytes, visual_pages, buyer_hint)
+    del pdf_bytes
+    if not vision_data:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Gemini Vision ({get_effective_gemini_model()}) did not return visual specs. Verify your API key & quota in Settings → Test Gemini Connection.",
+        )
+
+    total_counts = {"prints": 0, "stitch": 0, "trims": 0, "compliance": 0}
+    active_styles = [s for s in po.styles if s.deleted_at is None]
+    for st in active_styles:
+        entry = {
+            "artwork_specs": json.loads(st.artwork_specs_json or "[]"),
+            "trims_bom": json.loads(st.trims_bom_json or "[]"),
+            "compliance_checklist": json.loads(st.compliance_checklist_json or "[]"),
+        }
+        c = merge_vision_data_into_style_entry(entry, vision_data)
+        for k in total_counts:
+            total_counts[k] += c[k]
+        st.artwork_specs_json = json.dumps(entry["artwork_specs"])
+        st.trims_bom_json = json.dumps(entry["trims_bom"])
+        st.compliance_checklist_json = json.dumps(entry["compliance_checklist"])
+        if vision_data.get("licensor") and not st.licensor:
+            st.licensor = str(vision_data["licensor"])[:120]
+
+    if vision_data.get("testing_requirements"):
+        tr = str(vision_data["testing_requirements"]).strip()
+        if tr and tr not in (po.testing_requirements or ""):
+            po.testing_requirements = f"{po.testing_requirements} | {tr}".strip(" |") if po.testing_requirements else tr
+    if vision_data.get("packing_and_label_notes"):
+        pl = str(vision_data["packing_and_label_notes"]).strip()
+        if pl and pl not in (po.packing_and_label_notes or ""):
+            po.packing_and_label_notes = f"{po.packing_and_label_notes} | {pl}".strip(" |") if po.packing_and_label_notes else pl
+
+    # Update math_checks & remove "configure GEMINI_API_KEY" warnings now that Vision OCR succeeded!
+    checks = json.loads(po.math_checks_json or "[]")
+    found_vis_check = False
+    pages_analyzed = vision_data.get("pages_analyzed") or [v["page_number"] for v in visual_pages[:8]]
+    detail_str = (
+        f"Gemini Vision ({vision_data.get('model_used', get_effective_gemini_model())}) extracted "
+        f"{total_counts['prints']} print/placement spec(s), {total_counts['stitch']} stitch callout(s), "
+        f"and {total_counts['trims']} trim/label detail(s) across {len(pages_analyzed)} visual page(s)"
+    )
+    for chk in checks:
+        if isinstance(chk, dict) and chk.get("name") == "Image-Locked Spec Pages":
+            chk["passed"] = True
+            chk["detail"] = detail_str
+            found_vis_check = True
+    if not found_vis_check:
+        checks.append({"name": "Image-Locked Spec Pages", "passed": True, "detail": detail_str})
+    po.math_checks_json = json.dumps(checks)
+    po.all_math_passed = all(bool(c.get("passed", True)) for c in checks if isinstance(c, dict))
+
+    warnings = json.loads(po.penalty_warnings_json or "[]")
+    cleaned_warnings = [
+        w for w in warnings
+        if not (
+            isinstance(w, dict)
+            and ("GEMINI_API_KEY" in str(w.get("clause", "")) or "Visual Artwork / Trim Sheets Detected" in str(w.get("title", "")))
+        )
+    ]
+    po.penalty_warnings_json = json.dumps(cleaned_warnings)
+
+    raw_meta = json.loads(po.raw_extracted_json or "{}")
+    if isinstance(raw_meta, dict):
+        raw_meta["vision_enrichment_status"] = "completed"
+        raw_meta["visual_pages_detected"] = visual_pages
+        raw_meta["vision_pages_analyzed"] = pages_analyzed
+        po.raw_extracted_json = json.dumps(raw_meta)
+
+    db.commit()
+    db.refresh(po)
+    background_tasks.add_task(export_excel_in_background)
+    return {
+        "enriched": True,
+        "model_used": vision_data.get("model_used", get_effective_gemini_model()),
+        "pages_analyzed": pages_analyzed,
+        "counts": total_counts,
+        "message": detail_str,
+        "order": serialize_po(po, db),
     }
 
 

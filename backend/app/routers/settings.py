@@ -4,9 +4,16 @@ import json
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
+from app.config import (
+    SUPPORTED_GEMINI_MODELS,
+    get_effective_gemini_config,
+    mask_secret,
+    normalize_gemini_model,
+    set_runtime_gemini_override,
+)
 from app.database import get_db
 from app.models import AppSettings, User
-from app.schemas import ImapTestRequest, SettingsUpdateRequest
+from app.schemas import GeminiTestRequest, ImapTestRequest, SettingsUpdateRequest
 from app.services.auth import get_current_user, require_owner
 from app.services.email_watcher import poll_inbox_once, test_imap_connection
 from app.services.scheduler import scheduler
@@ -14,7 +21,28 @@ from app.services.scheduler import scheduler
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 
+def sync_gemini_override_from_cfg(cfg: AppSettings) -> None:
+    """Hydrates in-memory runtime Gemini settings from AppSettings.integrations_json."""
+    try:
+        integ = json.loads(cfg.integrations_json or "{}")
+    except Exception:
+        integ = {}
+    set_runtime_gemini_override(
+        api_key=str(integ.get("gemini_api_key") or ""),
+        model=str(integ.get("gemini_model") or ""),
+    )
+
+
 def _serialize_settings(cfg: AppSettings):
+    sync_gemini_override_from_cfg(cfg)
+    raw_integ = json.loads(cfg.integrations_json or "{}")
+    safe_integ = {k: v for k, v in raw_integ.items() if k != "gemini_api_key"}
+    eff_key, eff_model, eff_source = get_effective_gemini_config()
+    safe_integ["gemini_model"] = eff_model
+    safe_integ["gemini_configured"] = bool(eff_key)
+    safe_integ["gemini_key_masked"] = mask_secret(eff_key)
+    safe_integ["gemini_source"] = eff_source
+
     return {
         "company_name": cfg.company_name,
         "company_domain": cfg.company_domain,
@@ -39,7 +67,8 @@ def _serialize_settings(cfg: AppSettings):
             cfg.vendor_categories_json
             or '["Knitting","Dyeing","Printing","Embroidery","Compacting/Finishing","Washing","Trims & Labels","Testing Labs","Courier"]'
         ),
-        "integrations": json.loads(cfg.integrations_json or "{}"),
+        "integrations": safe_integ,
+        "gemini_models": SUPPORTED_GEMINI_MODELS,
         "scheduler": scheduler.status(),
     }
 
@@ -77,13 +106,78 @@ def update_settings(
         cfg.vendor_categories_json = json.dumps(data.pop("vendor_categories"))
     if "integrations" in data:
         existing = json.loads(cfg.integrations_json or "{}")
-        existing.update(data.pop("integrations"))
+        incoming = dict(data.pop("integrations") or {})
+        # Strip read-only computed fields sent back by frontend
+        for readonly_k in ("gemini_configured", "gemini_key_masked", "gemini_source"):
+            incoming.pop(readonly_k, None)
+        clear_key = bool(incoming.pop("clear_gemini_api_key", False))
+        new_key = incoming.pop("gemini_api_key", None)
+        if clear_key:
+            existing.pop("gemini_api_key", None)
+        elif isinstance(new_key, str) and new_key.strip() and "•" not in new_key:
+            existing["gemini_api_key"] = new_key.strip()
+        if "gemini_model" in incoming:
+            incoming["gemini_model"] = normalize_gemini_model(str(incoming["gemini_model"] or ""))
+        existing.update(incoming)
         cfg.integrations_json = json.dumps(existing)
     for k, v in data.items():
         setattr(cfg, k, v)
     db.commit()
     db.refresh(cfg)
     return _serialize_settings(cfg)
+
+
+@router.post("/test-gemini")
+def api_test_gemini(
+    payload: GeminiTestRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_owner),
+):
+    """Verifies a Gemini API key live using the current google-genai Interactions API."""
+    cfg = db.query(AppSettings).first()
+    if cfg:
+        sync_gemini_override_from_cfg(cfg)
+    eff_key, eff_model, _ = get_effective_gemini_config()
+    test_key = (payload.api_key or "").strip()
+    if not test_key or "•" in test_key:
+        test_key = eff_key
+    test_model = normalize_gemini_model(payload.model or eff_model)
+
+    if not test_key:
+        return {
+            "ok": False,
+            "model": test_model,
+            "message": "No Gemini API key entered yet. Paste your key from Google AI Studio (aistudio.google.com/apikey) and click Test.",
+        }
+
+    try:
+        from google import genai  # type: ignore
+
+        client = genai.Client(api_key=test_key)
+        interaction = client.interactions.create(
+            model=test_model,
+            input="Reply with the single word OK.",
+            store=False,
+        )
+        reply_text = (interaction.output_text or "").strip()
+        return {
+            "ok": True,
+            "model": test_model,
+            "reply": reply_text[:60],
+            "message": f"Connected to {test_model} — Gemini Vision OCR is live and ready to extract print dimensions & placements!",
+        }
+    except Exception as exc:
+        err = str(exc)
+        low = err.lower()
+        if "api_key_invalid" in low or "api key not valid" in low or "401" in low or "403" in low:
+            msg = "Invalid Gemini API key. Double-check the key copied from Google AI Studio."
+        elif "429" in low or "quota" in low or "resource_exhausted" in low:
+            msg = f"Gemini API key is valid, but quota/rate limit was hit on {test_model}: {err[:160]}"
+        elif "404" in low or "not found" in low:
+            msg = f"Model '{test_model}' is not available on this API key yet — try switching model to Gemini 3.5 Flash-Lite or Gemini 4 Hydrogen."
+        else:
+            msg = f"Could not reach Gemini API ({type(exc).__name__}): {err[:180]}"
+        return {"ok": False, "model": test_model, "message": msg}
 
 
 @router.post("/test-imap")

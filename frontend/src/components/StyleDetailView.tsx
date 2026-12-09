@@ -156,6 +156,22 @@ export default function StyleDetailView({
   const [commentDrafts, setCommentDrafts] = useState<Record<number, string>>({});
   const [postingCommentId, setPostingCommentId] = useState<number | null>(null);
   const [openCommentsIds, setOpenCommentsIds] = useState<Record<number, boolean>>({});
+  const [visionScanning, setVisionScanning] = useState(false);
+
+  const handleRunVisionOcr = async () => {
+    if (!style) return;
+    setVisionScanning(true);
+    try {
+      const res = await api.runVisionOcr(style.po_id);
+      flash("ok", res.message);
+      await load();
+      onRefreshParent();
+    } catch (e) {
+      flash("err", String(e).replace(/^ApiError:\s*|^Error:\s*/i, ""));
+    } finally {
+      setVisionScanning(false);
+    }
+  };
 
   const load = async () => {
     try {
@@ -1170,7 +1186,7 @@ export default function StyleDetailView({
                 Extracted directly from buyer PDM / Tech Pack / Artwork sheets
               </p>
             </div>
-            <div className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
               {(style.components || []).length > 0 && (
                 <span className="rounded-full bg-[#F6F5F2] px-2.5 py-0.5 text-[#5B5852]">
                   {style.components?.length} components
@@ -1185,6 +1201,17 @@ export default function StyleDetailView({
                 <span className="rounded-full bg-[#FFF3EC] px-2.5 py-0.5 text-[#D45628]">
                   {style.compliance_checklist?.length} compliance rules
                 </span>
+              )}
+              {canManage && (
+                <button
+                  type="button"
+                  disabled={visionScanning}
+                  onClick={handleRunVisionOcr}
+                  className="inline-flex items-center gap-1 rounded-full border border-[#DC5F30]/35 bg-[#FFF3EC] px-2.5 py-0.5 text-[11px] font-semibold text-[#C25427] transition hover:bg-[#DC5F30] hover:text-white disabled:opacity-50"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  {visionScanning ? "Scanning Visual Pages..." : "Scan Visual Pages (Gemini Vision)"}
+                </button>
               )}
             </div>
           </div>
@@ -1245,21 +1272,54 @@ export default function StyleDetailView({
 
             {(style.artwork_specs || []).length > 0 && (
               <div className="rounded-2xl border border-[#F1EFEA] bg-[#FAF9F6] p-4">
-                <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#8C8880]">
-                  Artwork &amp; Pantone TCX Combos
+                <div className="mb-2 flex items-center justify-between gap-2 text-[11px] font-semibold uppercase tracking-wider text-[#8C8880]">
+                  <span>Artwork, Print Measurements &amp; Pantone TCX</span>
+                  {(style.artwork_specs || []).some((a) => a.source === "gemini_vision") && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[#EDF3EE] px-2 py-0.5 text-[10px] normal-case tracking-normal text-[#3F6951]">
+                      <Sparkles className="h-2.5 w-2.5" /> Gemini Vision OCR
+                    </span>
+                  )}
                 </div>
                 <div className="space-y-2 text-xs">
                   {(style.artwork_specs || []).map((a, idx) => (
                     <div key={idx} className="rounded-xl bg-white p-3 ring-1 ring-[#ECEAE4]">
                       <div className="flex flex-wrap items-center justify-between gap-1">
-                        <span className="font-semibold text-[#161514]">{a.combo || `Combo ${idx + 1}`}</span>
-                        {a.body_color && (
-                          <span className="text-[11px] text-[#64615B]">
-                            Body: <strong>{a.body_color}</strong> {a.body_pantone || ""}
-                          </span>
-                        )}
+                        <span className="font-semibold text-[#161514]">
+                          {a.placement || a.combo || `Combo ${idx + 1}`}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {a.source === "gemini_vision" && (
+                            <span className="rounded-full bg-[#FFF3EC] px-2 py-0.5 text-[10px] font-semibold text-[#C25427]">
+                              Vision OCR{a.page_number ? ` · p.${a.page_number}` : ""}
+                            </span>
+                          )}
+                          {a.body_color && (
+                            <span className="text-[11px] text-[#64615B]">
+                              Body: <strong>{a.body_color}</strong> {a.body_pantone || ""}
+                            </span>
+                          )}
+                        </div>
                       </div>
-                      {a.print_type && <div className="mt-1 text-[#DC5F30] font-medium">{a.print_type}</div>}
+                      {a.print_type && <div className="mt-1 font-medium text-[#DC5F30]">{a.print_type}</div>}
+                      {(a.dimensions || a.placement_measurements || a.artwork_ref) && (
+                        <div className="mt-1.5 flex flex-wrap gap-1.5">
+                          {a.dimensions && (
+                            <span className="rounded-md bg-[#FFF3EC] px-2 py-0.5 text-[11px] font-semibold text-[#C25427]">
+                              Size: {a.dimensions}
+                            </span>
+                          )}
+                          {a.placement_measurements && (
+                            <span className="rounded-md bg-[#EDF3EE] px-2 py-0.5 text-[11px] font-semibold text-[#2F5941]">
+                              Placement: {a.placement_measurements}
+                            </span>
+                          )}
+                          {a.artwork_ref && (
+                            <span className="rounded-md bg-[#F6F5F2] px-2 py-0.5 font-mono text-[10px] font-medium text-[#5B5852]">
+                              Ref: {a.artwork_ref}
+                            </span>
+                          )}
+                        </div>
+                      )}
                       {(a.print_colors || []).length > 0 && (
                         <div className="mt-1.5 flex flex-wrap gap-1.5">
                           {(a.print_colors || []).map((pc, i) => (
@@ -1269,6 +1329,7 @@ export default function StyleDetailView({
                           ))}
                         </div>
                       )}
+                      {a.notes && <div className="mt-1.5 text-[11px] text-[#64615B]">{a.notes}</div>}
                     </div>
                   ))}
                 </div>

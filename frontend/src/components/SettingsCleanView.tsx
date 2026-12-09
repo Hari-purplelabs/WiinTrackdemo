@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { Activity, Bell, Plus, Save, X } from "lucide-react";
+import { Activity, Bell, CheckCircle2, ExternalLink, KeyRound, Plus, Save, Sparkles, X } from "lucide-react";
 import type { AppSettingsData } from "@/lib/types";
 import { api } from "@/lib/api";
 import { registerWebPushServiceWorker } from "@/lib/native";
@@ -17,6 +17,10 @@ export default function SettingsCleanView({ settings, onUpdated }: Props) {
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState("");
   const [imapMsg, setImapMsg] = useState("");
+  const [geminiKeyInput, setGeminiKeyInput] = useState("");
+  const [geminiTesting, setGeminiTesting] = useState(false);
+  const [geminiSaving, setGeminiSaving] = useState(false);
+  const [geminiStatus, setGeminiStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [newVendorCat, setNewVendorCat] = useState("");
   const [newStageLabel, setNewStageLabel] = useState("");
 
@@ -24,17 +28,95 @@ export default function SettingsCleanView({ settings, onUpdated }: Props) {
   const setInteg = (k: string, v: string | number | boolean) =>
     setForm((p) => ({ ...p, integrations: { ...p.integrations, [k]: v } }));
 
+  const geminiConfigured = Boolean(integrations.gemini_configured);
+  const geminiKeyMasked = String(integrations.gemini_key_masked || "");
+  const geminiModel = String(integrations.gemini_model || "gemini-4-hydrogen");
+  const geminiSource = String(integrations.gemini_source || "none");
+  const availableGeminiModels = form.gemini_models || [
+    { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen (Recommended)", description: "Fast multimodal Vision OCR for print dimensions & placements." },
+    { id: "gemini-4-argon", label: "Gemini 4 Argon (Deep Reasoning)", description: "Deep reasoning for dense multi-table specs." },
+    { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite (Lowest Cost)", description: "Lowest-cost Vision OCR for high daily volume." },
+  ];
+
   const handleSave = async () => {
     setSaving(true);
     try {
-      const next = await api.updateSettings(form);
+      const payload: Partial<AppSettingsData> = {
+        ...form,
+        integrations: {
+          ...form.integrations,
+          ...(geminiKeyInput.trim() ? { gemini_api_key: geminiKeyInput.trim() } : {}),
+        },
+      };
+      const next = await api.updateSettings(payload);
+      setForm(next);
       onUpdated(next);
+      if (geminiKeyInput.trim()) setGeminiKeyInput("");
       setMsg("Settings saved.");
     } catch (e) {
       setMsg(String(e).replace(/^ApiError:\s*|^Error:\s*/i, ""));
     } finally {
       setSaving(false);
       setTimeout(() => setMsg(""), 4000);
+    }
+  };
+
+  const handleTestGemini = async () => {
+    setGeminiTesting(true);
+    setGeminiStatus(null);
+    try {
+      const res = await api.testGemini({
+        api_key: geminiKeyInput.trim() || undefined,
+        model: geminiModel,
+      });
+      setGeminiStatus({ ok: res.ok, text: res.message });
+    } catch (e) {
+      setGeminiStatus({ ok: false, text: String(e).replace(/^ApiError:\s*|^Error:\s*/i, "") });
+    } finally {
+      setGeminiTesting(false);
+    }
+  };
+
+  const handleSaveGeminiKey = async () => {
+    setGeminiSaving(true);
+    setGeminiStatus(null);
+    try {
+      const next = await api.updateSettings({
+        integrations: {
+          gemini_model: geminiModel,
+          ...(geminiKeyInput.trim() ? { gemini_api_key: geminiKeyInput.trim() } : {}),
+        },
+      });
+      setForm(next);
+      onUpdated(next);
+      setGeminiKeyInput("");
+      setGeminiStatus({
+        ok: Boolean(next.integrations?.gemini_configured),
+        text: next.integrations?.gemini_configured
+          ? `Saved! Gemini Vision OCR (${String(next.integrations.gemini_model || geminiModel)}) is now active for all Tech Pack uploads and 1-click re-scans.`
+          : "Model saved. Enter a Gemini API key to activate Vision OCR.",
+      });
+    } catch (e) {
+      setGeminiStatus({ ok: false, text: String(e).replace(/^ApiError:\s*|^Error:\s*/i, "") });
+    } finally {
+      setGeminiSaving(false);
+    }
+  };
+
+  const handleClearGeminiKey = async () => {
+    setGeminiSaving(true);
+    try {
+      const next = await api.updateSettings({
+        integrations: { clear_gemini_api_key: true },
+      });
+      setForm(next);
+      onUpdated(next);
+      setGeminiKeyInput("");
+      setGeminiStatus({ ok: true, text: "Saved Gemini API key removed from Settings." });
+    } catch (e) {
+      setGeminiStatus({ ok: false, text: String(e).replace(/^ApiError:\s*|^Error:\s*/i, "") });
+    } finally {
+      setGeminiSaving(false);
     }
   };
 
@@ -219,7 +301,127 @@ export default function SettingsCleanView({ settings, onUpdated }: Props) {
 
       {section === "integrations" && (
         <section className="space-y-6 rounded-2xl border border-[#E6E2D8] bg-white p-6 text-xs">
-          <div>
+          {/* Gemini Vision OCR Card — Primary AI Visual Spec Extractor */}
+          <div className="rounded-2xl border border-[#EAD4C8] bg-gradient-to-br from-[#FFF9F5] to-[#FAF7F2] p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-[#DC5F30]" />
+                  <h2 className="font-serif text-xl font-semibold text-[#141413]">
+                    Gemini Vision OCR (Print Measurements &amp; Visual Spec Pages)
+                  </h2>
+                  {geminiConfigured ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[#EDF3EE] px-2.5 py-0.5 text-[11px] font-semibold text-[#3F6951]">
+                      <CheckCircle2 className="h-3 w-3" /> Active · {geminiModel}
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-[#FFF3EC] px-2.5 py-0.5 text-[11px] font-semibold text-[#C25427]">
+                      Not Configured
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 max-w-2xl text-[#5B5852]">
+                  Reads image-locked Tech Pack &amp; Artwork pages automatically to extract <strong>numerical print dimensions (W × H)</strong>,{" "}
+                  <strong>placement distances (cm from HPS/hem)</strong>, <strong>Pantone TCX shades</strong>,{" "}
+                  <strong>stitch callout measurements</strong>, hangtags, and lab testing rules that plain PDF text extraction cannot read.
+                </p>
+              </div>
+              <a
+                href="https://aistudio.google.com/apikey"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded-xl border border-[#E6E2D8] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#DC5F30] transition hover:border-[#DC5F30]"
+              >
+                Get Gemini API Key <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
+
+            <div className="mt-4 grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+              <div>
+                <label className="flex items-center justify-between font-semibold text-[#57534E]">
+                  <span className="inline-flex items-center gap-1">
+                    <KeyRound className="h-3.5 w-3.5 text-[#DC5F30]" /> Gemini API Key
+                  </span>
+                  {geminiConfigured && (
+                    <span className="font-mono text-[10px] font-normal text-[#3F6951]">
+                      Saved ({geminiSource}): {geminiKeyMasked}
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="password"
+                  value={geminiKeyInput}
+                  onChange={(e) => setGeminiKeyInput(e.target.value)}
+                  placeholder={geminiConfigured ? "Enter a new key to replace saved key..." : "Paste AIza... key from Google AI Studio"}
+                  className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-white px-3 py-2 font-mono text-xs text-[#161514] outline-none focus:border-[#DC5F30]"
+                />
+              </div>
+
+              <div>
+                <label className="font-semibold text-[#57534E]">Gemini Vision Model</label>
+                <select
+                  value={geminiModel}
+                  onChange={(e) => setInteg("gemini_model", e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-white px-3 py-2 font-semibold text-[#161514] outline-none focus:border-[#DC5F30]"
+                >
+                  {availableGeminiModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+                <p className="mt-1 text-[11px] text-[#8C8880]">
+                  {availableGeminiModels.find((m) => m.id === geminiModel)?.description ||
+                    "High-resolution multimodal Vision OCR via Google GenAI Interactions API."}
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={geminiSaving}
+                onClick={handleSaveGeminiKey}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#DC5F30] px-4 py-2 font-semibold text-white transition hover:bg-[#C25427] disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {geminiSaving ? "Saving..." : "Save Gemini Settings"}
+              </button>
+              <button
+                type="button"
+                disabled={geminiTesting}
+                onClick={handleTestGemini}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E6E2D8] bg-white px-4 py-2 font-semibold text-[#161514] transition hover:border-[#DC5F30] hover:text-[#DC5F30] disabled:opacity-50"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-[#DC5F30]" />
+                {geminiTesting ? "Testing connection..." : "Test Gemini Connection"}
+              </button>
+              {geminiConfigured && geminiSource === "settings" && (
+                <button
+                  type="button"
+                  disabled={geminiSaving}
+                  onClick={handleClearGeminiKey}
+                  className="rounded-xl border border-[#E6E2D8] bg-white px-3 py-2 font-medium text-[#8C8880] hover:border-[#9E4742]/40 hover:text-[#9E4742]"
+                >
+                  Remove Saved Key
+                </button>
+              )}
+            </div>
+
+            {geminiStatus && (
+              <div
+                className={`mt-3 rounded-xl px-3.5 py-2.5 text-xs font-medium ${
+                  geminiStatus.ok
+                    ? "border border-[#3F6951]/30 bg-[#EDF3EE] text-[#2F5941]"
+                    : "border border-[#9E4742]/30 bg-[#FBF1F0] text-[#9E4742]"
+                }`}
+              >
+                {geminiStatus.text}
+              </div>
+            )}
+          </div>
+
+          <div className="border-t border-[#EFECE4] pt-5">
             <h2 className="font-serif text-xl font-semibold text-[#141413]">Multi-Currency Exchange Rates (to INR ₹)</h2>
             <p className="text-[#6B6860]">Used to normalize USD, EUR, and GBP orders honestly in Dashboard & Order Book.</p>
             <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">

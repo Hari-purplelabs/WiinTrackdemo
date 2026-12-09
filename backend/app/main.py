@@ -41,6 +41,12 @@ async def lifespan(app: FastAPI):
     db = SessionLocal()
     try:
         seed_database(db)
+        from app.models import AppSettings
+        from app.routers.settings import sync_gemini_override_from_cfg
+
+        cfg = db.query(AppSettings).first()
+        if cfg:
+            sync_gemini_override_from_cfg(cfg)
     finally:
         db.close()
     scheduler.start()

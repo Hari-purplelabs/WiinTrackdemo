@@ -23,7 +23,7 @@ import re
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-from app.config import settings
+from app.config import get_effective_gemini_api_key, get_effective_gemini_model, settings
 from app.services.pdf_repair import (
     InvalidPdfDocumentError,
     PdfPasswordInvalidError,
@@ -968,14 +968,16 @@ def _extract_woolworth(full_text: str, page_texts: List[str]) -> Dict[str, Any]:
 def _extract_with_gemini(pdf_bytes: bytes, email_subject: str = "", email_body: str = "") -> Optional[Dict[str, Any]]:
     """
     Calls Gemini 4 Hydrogen via the current google-genai Interactions API with
-    inline PDF + structured JSON response_format. Only runs when GEMINI_API_KEY is set.
+    inline PDF + structured JSON response_format. Only runs when a Gemini API key is configured.
     """
-    if not settings.gemini_api_key:
+    api_key = get_effective_gemini_api_key()
+    model_name = get_effective_gemini_model()
+    if not api_key:
         return None
     try:
         from google import genai  # type: ignore
 
-        client = genai.Client(api_key=settings.gemini_api_key)
+        client = genai.Client(api_key=api_key)
         schema = {
             "type": "object",
             "properties": {
@@ -1072,7 +1074,7 @@ def _extract_with_gemini(pdf_bytes: bytes, email_subject: str = "", email_body: 
             prompt += f"\nAssociated Email Subject: {email_subject}\nAssociated Email Body:\n{email_body}\n"
 
         interaction = client.interactions.create(
-            model=settings.gemini_model,
+            model=model_name,
             input=[
                 {
                     "type": "document",
@@ -1086,9 +1088,10 @@ def _extract_with_gemini(pdf_bytes: bytes, email_subject: str = "", email_body: 
                 "mime_type": "application/json",
                 "schema": schema,
             },
+            store=False,
         )
         parsed = json.loads(interaction.output_text)
-        parsed["extraction_engine"] = f"gemini_{settings.gemini_model}"
+        parsed["extraction_engine"] = f"gemini_{model_name}"
         parsed["confidence"] = 0.96
         parsed.setdefault("triggered_optional_checkpoints", [])
         parsed.setdefault("size_spec_chart", [])
@@ -1579,14 +1582,21 @@ def run_math_cross_checks(extracted: Dict[str, Any]) -> List[Dict[str, Any]]:
         )
         vis_pages = extracted.get("visual_pages_detected") or []
         if vis_pages:
+            vision_done = extracted.get("vision_enrichment_status") == "completed"
+            vision_art_cnt = sum(
+                1
+                for st in (extracted.get("styles") or [])
+                for a in (st.get("artwork_specs") or [])
+                if a.get("source") == "gemini_vision"
+            )
             checks.append(
                 {
                     "name": "Image-Locked Spec Pages",
-                    "passed": extracted.get("vision_enrichment_status") == "completed",
+                    "passed": vision_done,
                     "detail": (
-                        f"Vision OCR analyzed {len(vis_pages)} visual pages"
-                        if extracted.get("vision_enrichment_status") == "completed"
-                        else f"{len(vis_pages)} visual pages detected (p. {', '.join(str(v['page_number']) for v in vis_pages[:5])}) — configure GEMINI_API_KEY for automatic Vision OCR"
+                        f"Gemini Vision OCR extracted {vision_art_cnt} visual print/placement spec(s) from {len(vis_pages)} visual pages"
+                        if vision_done
+                        else f"{len(vis_pages)} visual pages detected (p. {', '.join(str(v['page_number']) for v in vis_pages[:5])}) — configure Gemini API key in Settings for automatic Vision OCR"
                     ),
                 }
             )

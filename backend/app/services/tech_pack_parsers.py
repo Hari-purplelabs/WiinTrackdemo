@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import fitz  # PyMuPDF
 from PIL import Image, ImageChops
 
-from app.config import settings
+from app.config import get_effective_gemini_api_key, get_effective_gemini_model, settings
 
 
 def release_pdf_memory() -> None:
@@ -336,31 +336,97 @@ def enrich_visual_pages_with_gemini(
 ) -> Optional[Dict[str, Any]]:
     """
     Renders detected image-only spec pages to PNG and runs Gemini 4 Hydrogen
-    via the current google-genai Interactions API to extract testing labs,
-    compliance rules, Pantone shades, print methods, and trim/artwork codes.
+    via the current google-genai Interactions API (high media resolution) to extract
+    numerical print measurements, placement distances, Pantone codes, stitch/construction
+    measurements, trim/hangtag specs, testing labs, and compliance rules.
     """
-    if not settings.gemini_api_key or not visual_pages or not pdf_bytes:
+    api_key = get_effective_gemini_api_key()
+    model_name = get_effective_gemini_model()
+    if not api_key or not visual_pages or not pdf_bytes:
         return None
+    doc = None
     try:
         from google import genai  # type: ignore
 
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
         content_items: List[Dict[str, Any]] = []
-        # Cap at 6 distinct visual pages per upload for predictable latency/cost
-        selected = visual_pages[:6]
+        # Cap at 8 distinct visual pages per pass (covers Sinsay's 7 visual sheets + WavePLM bundles)
+        selected = visual_pages[:8]
+        page_hints: List[str] = []
         for vp in selected:
-            p_idx = vp["page_number"] - 1
+            p_num = int(vp["page_number"])
+            p_idx = p_num - 1
             if 0 <= p_idx < len(doc):
                 pix = doc[p_idx].get_pixmap(dpi=150)
-                b64 = base64.b64encode(pix.tobytes("png")).decode("utf-8")
-                content_items.append({"type": "image", "data": b64, "mime_type": "image/png"})
+                png_bytes = pix.tobytes("png")
+                del pix
+                b64 = base64.b64encode(png_bytes).decode("utf-8")
+                del png_bytes
+                content_items.append(
+                    {
+                        "type": "text",
+                        "text": f"[PDF Page {p_num} — {vp.get('reason', 'Visual spec sheet')}]",
+                    }
+                )
+                content_items.append(
+                    {
+                        "type": "image",
+                        "data": b64,
+                        "mime_type": "image/png",
+                        "resolution": "high",
+                    }
+                )
+                page_hints.append(f"p.{p_num}")
         doc.close()
+        doc = None
+        release_pdf_memory()
         if not content_items:
             return None
 
         schema = {
             "type": "object",
             "properties": {
+                "artwork_and_prints": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "page_number": {"type": "integer"},
+                            "placement": {"type": "string"},
+                            "print_type": {"type": "string"},
+                            "dimensions": {"type": "string"},
+                            "placement_measurements": {"type": "string"},
+                            "pantone_colors": {"type": "array", "items": {"type": "string"}},
+                            "artwork_ref": {"type": "string"},
+                            "notes": {"type": "string"},
+                        },
+                    },
+                },
+                "construction_and_stitch_notes": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "page_number": {"type": "integer"},
+                            "area": {"type": "string"},
+                            "measurement": {"type": "string"},
+                            "stitch_detail": {"type": "string"},
+                        },
+                    },
+                },
+                "trim_and_label_specs": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "page_number": {"type": "integer"},
+                            "code": {"type": "string"},
+                            "item_type": {"type": "string"},
+                            "dimensions_or_placement": {"type": "string"},
+                            "notes": {"type": "string"},
+                        },
+                    },
+                },
                 "testing_labs": {"type": "array", "items": {"type": "string"}},
                 "testing_requirements": {"type": "string"},
                 "compliance_rules": {
@@ -384,31 +450,225 @@ def enrich_visual_pages_with_gemini(
         }
 
         prompt = (
-            f"You are reading image-locked garment tech pack specification pages for {buyer_hint or 'an export buyer'}.\n"
-            "Extract ALL visible rules from the images into the JSON schema:\n"
-            "1. Approved testing labs (BV, SGS, Intertek, TÜV, Oeko-Tex, etc.) and testing rules.\n"
-            "2. Child safety & compliance rules (lead content, pull test lbs/seconds, fusible backing, metal snaps, banned chemicals).\n"
-            "3. Label/hangtag/hanger/care-label approval rules.\n"
-            "4. Print types (rubber, puff, waterprint, AOP), Pantone TCX/C codes, print numbers, .AI artwork filenames, license names.\n"
-            "Only extract text literally visible in the images — never invent specs."
+            f"You are an expert Tiruppur knitted garment merchandising engineer reading image-locked tech pack pages ({', '.join(page_hints)}) for {buyer_hint or 'an export buyer'}.\n"
+            "Extract ALL visible numerical and technical specs from these images into the JSON schema:\n"
+            "1. artwork_and_prints: Every print, graphic, appliqué, embroidery, or AOP shown. Capture EXACT numerical print dimensions (width x height in cm/mm/inches, motif size, repeat size), EXACT placement distances (e.g. '3.5 cm below HPS', '2 cm from neck seam', 'centered on front chest'), print technique (rubber, puff, waterprint, pigment, embroidery, chenille, AOP), all Pantone TCX/C codes, and .AI / artwork codes.\n"
+            "2. construction_and_stitch_notes: Every stitch/construction callout drawn on diagrams with exact numbers (e.g. '1.0 cm neckline binding', '1.5 cm double-needle hem', '19° shoulder slant', elastic width, seam allowance, SPI).\n"
+            "3. trim_and_label_specs: Hangtags, care/main labels, neck prints, snaps, buttons, hangers with their codes, dimensions, and exact placement measurements.\n"
+            "4. testing_labs & testing_requirements & compliance_rules: Approved labs (BV, SGS, Intertek, TÜV, Oeko-Tex), lead/nickel/phthalate limits, pull-test lbs/seconds, fusible backing, metal detection, hot-knife ribbon sealing.\n"
+            "5. pantone_codes, licensor, packing_and_label_notes.\n"
+            "STRICT RULE: Only report numbers, measurements, codes, and rules literally visible in the images. Never invent or guess numbers."
         )
         content_items.append({"type": "text", "text": prompt})
 
-        client = genai.Client(api_key=settings.gemini_api_key)
+        client = genai.Client(api_key=api_key)
         interaction = client.interactions.create(
-            model=settings.gemini_model,
+            model=model_name,
             input=content_items,
             response_format={
                 "type": "text",
                 "mime_type": "application/json",
                 "schema": schema,
             },
+            store=False,
         )
-        parsed = json.loads(interaction.output_text)
-        parsed["pages_analyzed"] = [vp["page_number"] for vp in selected]
+        raw_out = (interaction.output_text or "").strip()
+        if not raw_out:
+            return None
+        parsed = json.loads(raw_out)
+        parsed["pages_analyzed"] = [int(vp["page_number"]) for vp in selected]
+        parsed["model_used"] = model_name
         return parsed
-    except Exception:
+    except Exception as exc:
+        print(f"[Gemini Vision OCR] enrichment skipped/failed: {type(exc).__name__}: {exc}")
         return None
+    finally:
+        if doc is not None:
+            try:
+                doc.close()
+            except Exception:
+                pass
+        release_pdf_memory()
+
+
+def merge_vision_data_into_style_entry(
+    style_entry: Dict[str, Any],
+    vision_data: Optional[Dict[str, Any]],
+    page_range: Optional[Tuple[int, int]] = None,
+) -> Dict[str, int]:
+    """
+    Merges structured Gemini Vision OCR outputs (print dimensions, placement distances,
+    Pantone colors, stitch/construction measurements, trims & compliance rules) cleanly
+    into a style's artwork_specs, trims_bom, and compliance_checklist without duplicates.
+    Returns counts of merged items.
+    """
+    counts = {"prints": 0, "stitch": 0, "trims": 0, "compliance": 0}
+    if not vision_data:
+        return counts
+
+    def _page_in_scope(p_num: Any) -> bool:
+        if page_range is None or not p_num:
+            return True
+        try:
+            pn = int(p_num)
+        except Exception:
+            return True
+        return page_range[0] <= pn <= page_range[1]
+
+    artwork_specs: List[Dict[str, Any]] = list(style_entry.get("artwork_specs") or [])
+    existing_art_keys = {
+        (
+            str(a.get("combo", "")).strip().lower(),
+            str(a.get("print_type", "")).strip().lower(),
+            str(a.get("dimensions", "")).strip().lower(),
+            str(a.get("placement_measurements", "")).strip().lower(),
+        )
+        for a in artwork_specs
+    }
+
+    for item in vision_data.get("artwork_and_prints") or []:
+        if not isinstance(item, dict) or not _page_in_scope(item.get("page_number")):
+            continue
+        placement = str(item.get("placement") or "").strip()
+        print_type = str(item.get("print_type") or "").strip()
+        dims = str(item.get("dimensions") or "").strip()
+        place_meas = str(item.get("placement_measurements") or "").strip()
+        art_ref = str(item.get("artwork_ref") or "").strip()
+        notes = str(item.get("notes") or "").strip()
+        p_num = item.get("page_number")
+        if not (placement or print_type or dims or place_meas or art_ref or notes):
+            continue
+        combo_label = placement or art_ref or (f"Visual Print (p.{p_num})" if p_num else "Visual Print Spec")
+        dedupe_k = (combo_label.lower(), print_type.lower(), dims.lower(), place_meas.lower())
+        if dedupe_k in existing_art_keys:
+            continue
+        existing_art_keys.add(dedupe_k)
+        pantones_raw = item.get("pantone_colors") or []
+        print_colors = []
+        for pc in pantones_raw:
+            s = str(pc).strip()
+            if s:
+                print_colors.append({"color_name": s, "pantone_code": ""})
+        artwork_specs.append(
+            {
+                "combo": combo_label,
+                "placement": placement,
+                "print_type": print_type or "Graphic / Print Artwork",
+                "dimensions": dims,
+                "placement_measurements": place_meas,
+                "artwork_ref": art_ref,
+                "notes": notes,
+                "print_colors": print_colors,
+                "page_number": p_num,
+                "source": "gemini_vision",
+            }
+        )
+        counts["prints"] += 1
+
+    # Also capture free-text print_and_artwork_notes if artwork_and_prints was empty
+    if counts["prints"] == 0:
+        for note_txt in vision_data.get("print_and_artwork_notes") or []:
+            nt = str(note_txt).strip()
+            if not nt:
+                continue
+            dedupe_k = ("vision artwork note", nt.lower(), "", "")
+            if dedupe_k in existing_art_keys:
+                continue
+            existing_art_keys.add(dedupe_k)
+            artwork_specs.append(
+                {
+                    "combo": "Visual Artwork Note",
+                    "print_type": nt,
+                    "source": "gemini_vision",
+                }
+            )
+            counts["prints"] += 1
+
+    style_entry["artwork_specs"] = artwork_specs
+
+    # Merge stitch & construction callouts + compliance rules into compliance_checklist
+    comp_list: List[Dict[str, Any]] = list(style_entry.get("compliance_checklist") or [])
+    existing_comp_titles = {str(c.get("title", "")).strip().lower() for c in comp_list}
+
+    for st_note in vision_data.get("construction_and_stitch_notes") or []:
+        if not isinstance(st_note, dict) or not _page_in_scope(st_note.get("page_number")):
+            continue
+        area = str(st_note.get("area") or "").strip()
+        meas = str(st_note.get("measurement") or "").strip()
+        detail = str(st_note.get("stitch_detail") or "").strip()
+        p_num = st_note.get("page_number")
+        if not (area or meas or detail):
+            continue
+        title = f"{area}: {meas}" if (area and meas) else (area or meas or "Stitch Callout")
+        if title.lower() in existing_comp_titles:
+            continue
+        existing_comp_titles.add(title.lower())
+        comp_list.append(
+            {
+                "code": f"STITCH-p{p_num}" if p_num else "STITCH-OCR",
+                "title": title,
+                "detail": detail or title,
+                "severity": "medium",
+                "source": "gemini_vision",
+            }
+        )
+        counts["stitch"] += 1
+
+    for rule in vision_data.get("compliance_rules") or []:
+        if not isinstance(rule, dict):
+            continue
+        title = str(rule.get("title") or "").strip()
+        detail = str(rule.get("detail") or "").strip()
+        if not (title or detail) or title.lower() in existing_comp_titles:
+            continue
+        existing_comp_titles.add(title.lower())
+        comp_list.append(
+            {
+                "code": str(rule.get("code") or "VISION-RULE").strip(),
+                "title": title or "Visual Compliance Rule",
+                "detail": detail or title,
+                "severity": str(rule.get("severity") or "high").strip().lower(),
+                "source": "gemini_vision",
+            }
+        )
+        counts["compliance"] += 1
+
+    style_entry["compliance_checklist"] = comp_list
+
+    # Merge trim/hangtag/label visual specs into trims_bom
+    trims_list: List[Dict[str, Any]] = list(style_entry.get("trims_bom") or [])
+    existing_trim_keys = {
+        (str(t.get("code", "")).strip().lower(), str(t.get("description", "")).strip().lower())
+        for t in trims_list
+    }
+    for tr in vision_data.get("trim_and_label_specs") or []:
+        if not isinstance(tr, dict) or not _page_in_scope(tr.get("page_number")):
+            continue
+        code = str(tr.get("code") or "").strip()
+        item_type = str(tr.get("item_type") or "").strip()
+        dim_place = str(tr.get("dimensions_or_placement") or "").strip()
+        notes = str(tr.get("notes") or "").strip()
+        p_num = tr.get("page_number")
+        desc = f"{item_type} — {dim_place}" if (item_type and dim_place) else (item_type or dim_place or code)
+        if not desc:
+            continue
+        tk = (code.lower(), desc.lower())
+        if tk in existing_trim_keys:
+            continue
+        existing_trim_keys.add(tk)
+        trims_list.append(
+            {
+                "code": code or (f"VIS-p{p_num}" if p_num else "VIS-TRIM"),
+                "category": item_type or "Visual Trim/Label",
+                "description": desc,
+                "position": dim_place,
+                "notes": (f"{notes} · Gemini Vision p.{p_num}" if (notes and p_num) else (notes or f"Gemini Vision p.{p_num}" if p_num else "Gemini Vision")),
+            }
+        )
+        counts["trims"] += 1
+
+    style_entry["trims_bom"] = trims_list
+    return counts
 
 
 # ---------------------------------------------------------------------------
@@ -1199,6 +1459,12 @@ def parse_kik_pdm(
         "auto_na_checkpoints": [],
         "start_page": 0,
     }
+    if vision_data:
+        merge_vision_data_into_style_entry(style_entry, vision_data)
+        if vision_data.get("testing_requirements"):
+            testing_parts.append(vision_data["testing_requirements"])
+        if vision_data.get("packing_and_label_notes"):
+            packing_notes_parts.append(vision_data["packing_and_label_notes"])
 
     return {
         "document_type": doc_type,
@@ -1248,6 +1514,7 @@ def parse_woolworth_artwork(
     page_texts: List[str],
     pdf_bytes: bytes,
     filename: str,
+    use_gemini: bool = True,
 ) -> Dict[str, Any]:
     norm_pages = [normalize_pdf_text(p) for p in page_texts]
     full_text = "\n".join(norm_pages)
@@ -1494,6 +1761,23 @@ def parse_woolworth_artwork(
             }
         )
 
+    visual_pages = detect_visual_pages_needing_vision(pdf_bytes, page_texts) if pdf_bytes else []
+    if not visual_pages and pdf_bytes and len(page_texts) > 0:
+        # Artwork packs often contain visual print dimension/placement drawings on every page
+        visual_pages = [
+            {
+                "page_number": i + 1,
+                "reason": "Artwork & print dimension/placement sketch",
+                "image_count": 1,
+            }
+            for i in range(min(len(page_texts), 4))
+        ]
+    vision_data = (
+        enrich_visual_pages_with_gemini(pdf_bytes, visual_pages, "Woolworth Artwork Sheet")
+        if (use_gemini and visual_pages)
+        else None
+    )
+
     style_entry = {
         "style_code": order_no,
         "pdm_number": sketch_ref or order_no,
@@ -1528,6 +1812,8 @@ def parse_woolworth_artwork(
         "colorways_strike_off": colorways_strike_off,
         "start_page": 0,
     }
+    if vision_data:
+        merge_vision_data_into_style_entry(style_entry, vision_data)
 
     return {
         "document_type": "artwork_pack",
@@ -1573,12 +1859,15 @@ def parse_woolworth_artwork(
         },
         "triggered_optional_checkpoints": triggered_opt,
         "auto_na_checkpoints": auto_na_checkpoints,
-        "testing_requirements": "",
-        "packing_and_label_notes": f"Artwork ref {sketch_ref}; Pantone TCX exact match required.",
+        "testing_requirements": (vision_data.get("testing_requirements", "") if vision_data else ""),
+        "packing_and_label_notes": (
+            f"Artwork ref {sketch_ref}; Pantone TCX exact match required."
+            + (f" | {vision_data['packing_and_label_notes']}" if (vision_data and vision_data.get("packing_and_label_notes")) else "")
+        ),
         "size_spec_chart": [],
         "penalty_warnings": penalty_warnings,
-        "visual_pages_detected": [],
-        "vision_enrichment_status": "not_needed",
+        "visual_pages_detected": visual_pages,
+        "vision_enrichment_status": "completed" if vision_data else ("ready_needs_api_key" if visual_pages else "not_needed"),
         "extraction_engine": "deterministic_woolworth_artwork_v1",
         "confidence": 0.96,
     }
@@ -1809,42 +2098,45 @@ def parse_waveplm_tech_pack(
                 "trims_details": {"status": "pending" if is_sketch_only else "recd", "note": f"{len(trims_bom)} trims/snaps/art items" if trims_bom else "Awaited"},
             }
 
-            styles_parsed.append(
-                {
-                    "style_code": code,
-                    "pdm_number": code,
-                    "style_name": display_name,
-                    "garment_category": desc_val,
-                    "season": season_val,
-                    "department": ref_val or (cust_m.group(1).strip() if cust_m else "Baby"),
-                    "wgr": "",
-                    "licensor": "",
-                    "license_name": ref_val,
-                    "fob_price": 0.0,
-                    "sample_size": base_size,
-                    "photo_size": "",
-                    "document_type": "tech_pack",
-                    "is_rfq": is_sketch_only,
-                    "spec_status": "sketch_only" if is_sketch_only else "complete",
-                    "fabric_description": fabric_desc,
-                    "colors": [],
-                    "sizes": sizes,
-                    "total_pieces": 0,
-                    "total_value": 0.0,
-                    "shipment_date": None,
-                    "inputs_readiness": inputs_readiness,
-                    "components": components,
-                    "trims_bom": trims_bom,
-                    "compliance_checklist": compliance,
-                    "artwork_specs": [{"combo": code, "print_type": h} for h in art_highlights],
-                    "revision_comments": rev_comments,
-                    "triggered_optional_checkpoints": st_triggered,
-                    "auto_na_checkpoints": [],
-                    "start_page": grp["start_page"],
-                    "buyer_merchandiser": merch_m.group(1).strip() if merch_m else "",
-                    "buyer_designer": des_m.group(1).strip() if des_m else "",
-                }
-            )
+            style_dict = {
+                "style_code": code,
+                "pdm_number": code,
+                "style_name": display_name,
+                "garment_category": desc_val,
+                "season": season_val,
+                "department": ref_val or (cust_m.group(1).strip() if cust_m else "Baby"),
+                "wgr": "",
+                "licensor": "",
+                "license_name": ref_val,
+                "fob_price": 0.0,
+                "sample_size": base_size,
+                "photo_size": "",
+                "document_type": "tech_pack",
+                "is_rfq": is_sketch_only,
+                "spec_status": "sketch_only" if is_sketch_only else "complete",
+                "fabric_description": fabric_desc,
+                "colors": [],
+                "sizes": sizes,
+                "total_pieces": 0,
+                "total_value": 0.0,
+                "shipment_date": None,
+                "inputs_readiness": inputs_readiness,
+                "components": components,
+                "trims_bom": trims_bom,
+                "compliance_checklist": compliance,
+                "artwork_specs": [{"combo": code, "print_type": h} for h in art_highlights],
+                "revision_comments": rev_comments,
+                "triggered_optional_checkpoints": st_triggered,
+                "auto_na_checkpoints": [],
+                "start_page": grp["start_page"],
+                "buyer_merchandiser": merch_m.group(1).strip() if merch_m else "",
+                "buyer_designer": des_m.group(1).strip() if des_m else "",
+            }
+            if vision_data:
+                p_start = int(grp["start_page"]) + 1
+                p_end = p_start + max(1, len(grp.get("pages") or [])) - 1
+                merge_vision_data_into_style_entry(style_dict, vision_data, page_range=(p_start, p_end))
+            styles_parsed.append(style_dict)
     finally:
         if doc is not None:
             doc.close()
@@ -2221,6 +2513,8 @@ def parse_lpp_sinsay_tech_pack(
         "colorways_strike_off": colorways_strike_off,
         "start_page": 0,
     }
+    if vision_data:
+        merge_vision_data_into_style_entry(style_entry, vision_data)
 
     return {
         "document_type": "tech_pack",
@@ -2287,7 +2581,7 @@ def extract_known_tech_pack(
     if family == "kik_pdm":
         return parse_kik_pdm(page_texts, pdf_bytes, filename, use_gemini=use_gemini)
     if family == "woolworth_art":
-        return parse_woolworth_artwork(page_texts, pdf_bytes, filename)
+        return parse_woolworth_artwork(page_texts, pdf_bytes, filename, use_gemini=use_gemini)
     if family == "waveplm":
         return parse_waveplm_tech_pack(page_texts, pdf_bytes, filename, use_gemini=use_gemini)
     if family == "lpp_sinsay_tp":

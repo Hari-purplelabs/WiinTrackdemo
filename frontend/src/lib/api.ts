@@ -246,6 +246,15 @@ export const api = {
       `/api/orders/${poId}/split-assignments`,
       { method: "POST", body: JSON.stringify(payload) }
     ),
+  runVisionOcr: (poId: number) =>
+    req<{
+      enriched: boolean;
+      model_used: string;
+      pages_analyzed: number[];
+      counts: { prints: number; stitch: number; trims: number; compliance: number };
+      message: string;
+      order: PurchaseOrderItem;
+    }>(`/api/orders/${poId}/vision-enrich`, { method: "POST" }),
   deletePo: (poId: number, permanent = false) =>
     req<{ deleted: boolean; permanent?: boolean; po_id: number; can_restore: boolean }>(
       `/api/orders/${poId}${permanent ? "?permanent=true" : ""}`,
@@ -385,6 +394,11 @@ export const api = {
     req<AppSettingsData>("/api/settings", { method: "PATCH", body: JSON.stringify(payload) }),
   testImap: (payload: { imap_host: string; imap_port: number; email_username: string; email_password: string }) =>
     req<{ connected: boolean; message: string }>("/api/settings/test-imap", { method: "POST", body: JSON.stringify(payload) }),
+  testGemini: (payload: { api_key?: string; model?: string }) =>
+    req<{ ok: boolean; model: string; reply?: string; message: string }>("/api/settings/test-gemini", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   pollInbox: () => req<{ polled: boolean; message: string }>("/api/settings/poll-inbox", { method: "POST" }),
   syncSheets: () =>
     req<{ excel_synced: boolean; google_sheets_synced: boolean; rows_exported: number; message: string }>("/api/exports/sync-sheets", {

@@ -14,7 +14,9 @@ import {
   Lock,
   Plus,
   RotateCcw,
+  Ruler,
   ScanLine,
+  Sparkles,
   Split,
   Trash2,
   Users,
@@ -163,6 +165,27 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
   const [customReqPhoto, setCustomReqPhoto] = useState(true);
   const [customIsSample, setCustomIsSample] = useState(false);
   const [addingCustomStage, setAddingCustomStage] = useState(false);
+  const [visionScanningPoId, setVisionScanningPoId] = useState<number | null>(null);
+
+  const handleRunVisionOcr = async (po: PurchaseOrderItem) => {
+    setVisionScanningPoId(po.id);
+    setBanner(null);
+    try {
+      const res = await api.runVisionOcr(po.id);
+      setBanner({
+        kind: "ok",
+        text: `${res.message} — open the styles or check extracted visual specs below.`,
+      });
+      onRefresh();
+    } catch (e) {
+      setBanner({
+        kind: "err",
+        text: String(e).replace(/^ApiError:\s*|^Error:\s*/i, ""),
+      });
+    } finally {
+      setVisionScanningPoId(null);
+    }
+  };
 
   // Password-protected PDF modal
   const [lockedFile, setLockedFile] = useState<File | null>(null);
@@ -913,7 +936,28 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
 
                   <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                     <div className="rounded-xl border border-[#E6E2D8] bg-[#FAF9F5]/60 p-4 text-xs">
-                      <div className="mb-2 font-semibold text-[#141413]">Math Cross-Checks</div>
+                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-[#141413]">Math Cross-Checks</span>
+                        {activePo.has_stored_pdf &&
+                          (activePo.vision_enrichment_status === "ready_needs_api_key" ||
+                            (activePo.visual_pages_detected?.length ?? 0) > 0 ||
+                            activePo.document_type === "tech_pack" ||
+                            activePo.document_type === "artwork_pack") && (
+                            <button
+                              type="button"
+                              disabled={visionScanningPoId === activePo.id}
+                              onClick={() => handleRunVisionOcr(activePo)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-[#DC5F30]/35 bg-[#FFF3EC] px-2.5 py-1 text-[11px] font-semibold text-[#C25427] transition hover:bg-[#DC5F30] hover:text-white disabled:opacity-50"
+                            >
+                              <Sparkles className="h-3 w-3" />
+                              {visionScanningPoId === activePo.id
+                                ? "Scanning visual pages..."
+                                : activePo.vision_enrichment_status === "completed"
+                                ? "Re-Scan with Gemini Vision"
+                                : "Scan Visual Pages (Gemini Vision)"}
+                            </button>
+                          )}
+                      </div>
                       <div className="space-y-1.5 text-[#57534E]">
                         {activePo.math_checks.map((c, i) => (
                           <div key={i} className="flex items-start gap-2">
@@ -942,6 +986,58 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                       </div>
                     </div>
                   </div>
+
+                  {/* Gemini Vision Extracted Print Measurements & Placement Preview */}
+                  {(activePo.vision_specs_preview || []).length > 0 && (
+                    <div className="rounded-2xl border border-[#DFD7CA] bg-[#FAF8F4] p-4 text-xs">
+                      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-semibold text-[#161514]">
+                          <Sparkles className="h-3.5 w-3.5 text-[#DC5F30]" />
+                          Gemini Vision OCR — Print Measurements &amp; Placements ({activePo.vision_specs_preview?.length})
+                        </span>
+                        <span className="rounded-full bg-[#EDF3EE] px-2.5 py-0.5 text-[10px] font-semibold text-[#3F6951]">
+                          Extracted from visual spec pages
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                        {(activePo.vision_specs_preview || []).map((vp, idx) => (
+                          <div key={idx} className="rounded-xl border border-[#ECEAE4] bg-white p-3">
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="font-semibold text-[#161514]">{vp.placement || vp.combo || `Print ${idx + 1}`}</span>
+                              {vp.page_number && (
+                                <span className="rounded bg-[#F6F5F2] px-1.5 py-0.5 text-[10px] font-medium text-[#64615B]">
+                                  p.{vp.page_number}
+                                </span>
+                              )}
+                            </div>
+                            {vp.print_type && <div className="mt-0.5 font-medium text-[#DC5F30]">{vp.print_type}</div>}
+                            <div className="mt-1.5 flex flex-wrap gap-1.5">
+                              {vp.dimensions && (
+                                <span className="inline-flex items-center gap-1 rounded-md bg-[#FFF3EC] px-2 py-0.5 text-[10px] font-semibold text-[#C25427]">
+                                  <Ruler className="h-2.5 w-2.5" /> {vp.dimensions}
+                                </span>
+                              )}
+                              {vp.placement_measurements && (
+                                <span className="rounded-md bg-[#EDF3EE] px-2 py-0.5 text-[10px] font-semibold text-[#2F5941]">
+                                  Placement: {vp.placement_measurements}
+                                </span>
+                              )}
+                            </div>
+                            {(vp.print_colors || []).length > 0 && (
+                              <div className="mt-1.5 flex flex-wrap gap-1">
+                                {(vp.print_colors || []).map((pc, i) => (
+                                  <span key={i} className="rounded-full bg-[#F6F5F2] px-2 py-0.5 text-[10px] text-[#5B5852]">
+                                    {pc.color_name}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            {vp.notes && <p className="mt-1 text-[11px] text-[#64615B]">{vp.notes}</p>}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* SECTION 2: TEAM ASSIGNMENT (Single OR Multi-Merchandiser Style Split!) */}

@@ -250,3 +250,8 @@ class ImapTestRequest(BaseModel):
     imap_port: int = 993
     email_username: str
     email_password: str
+
+
+class GeminiTestRequest(BaseModel):
+    api_key: Optional[str] = None
+    model: Optional[str] = None
