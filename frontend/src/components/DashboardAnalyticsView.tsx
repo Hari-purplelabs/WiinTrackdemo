@@ -1,0 +1,1047 @@
+"use client";
+
+import React, { useMemo, useState } from "react";
+import {
+  AlertCircle,
+  ArrowUpRight,
+  Bell,
+  Building2,
+  Calendar,
+  CheckCircle2,
+  Clock,
+  Download,
+  GitBranch,
+  Inbox,
+  Layers,
+  Palette,
+  RefreshCw,
+  TrendingUp,
+  Upload,
+  Wallet,
+} from "lucide-react";
+import type { AnalyticsData, StyleItem } from "@/lib/types";
+import { api, mediaUrl } from "@/lib/api";
+import { formatInrCompact, formatMoney } from "@/lib/currency";
+
+interface Props {
+  data: AnalyticsData;
+  styles: StyleItem[];
+  ownerId: number;
+  onOpenStyle: (styleId: number) => void;
+  onOpenPerson: (userId: number) => void;
+  onGoToTab: (tab: string, stylesFilter?: "all" | "late" | "on_time") => void;
+  onRefresh: () => void;
+}
+
+function MiniSparkline({ points, color }: { points: number[]; color: string }) {
+  const max = Math.max(...points, 1);
+  const min = Math.min(...points, 0);
+  const span = Math.max(max - min, 1);
+  const w = 66;
+  const h = 24;
+  const coords = points.map((v, i) => ({
+    x: (i / Math.max(points.length - 1, 1)) * (w - 4) + 2,
+    y: h - 3 - ((v - min) / span) * (h - 6),
+  }));
+  let d = `M ${coords[0].x} ${coords[0].y}`;
+  for (let i = 1; i < coords.length; i++) {
+    const prev = coords[i - 1];
+    const curr = coords[i];
+    const cx = (prev.x + curr.x) / 2;
+    d += ` C ${cx} ${prev.y}, ${cx} ${curr.y}, ${curr.x} ${curr.y}`;
+  }
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} className="h-6 w-[66px] overflow-visible">
+      <path d={d} fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function SegmentedGauge({ pct, onClick }: { pct: number; onClick: () => void }) {
+  const totalTicks = 24;
+  const filledTicks = Math.round((Math.max(0, Math.min(100, pct)) / 100) * totalTicks);
+  const activeColor = pct >= 80 ? "#5D896F" : pct >= 65 ? "#D4673A" : "#B35752";
+  const cx = 100;
+  const cy = 94;
+  const rInner = 58;
+  const rOuter = 74;
+
+  return (
+    <div className="flex flex-col items-center">
+      <div className="relative h-[116px] w-[200px]">
+        <svg viewBox="0 0 200 112" className="h-full w-full">
+          {Array.from({ length: totalTicks }).map((_, idx) => {
+            const angleDeg = 180 + (idx / (totalTicks - 1)) * 180;
+            const rad = (angleDeg * Math.PI) / 180;
+            const x1 = cx + rInner * Math.cos(rad);
+            const y1 = cy + rInner * Math.sin(rad);
+            const x2 = cx + rOuter * Math.cos(rad);
+            const y2 = cy + rOuter * Math.sin(rad);
+            const filled = idx < filledTicks;
+            return (
+              <line
+                key={idx}
+                x1={x1}
+                y1={y1}
+                x2={x2}
+                y2={y2}
+                stroke={filled ? activeColor : "#EAE7E0"}
+                strokeWidth="4.5"
+                strokeLinecap="round"
+              />
+            );
+          })}
+        </svg>
+        <div className="absolute inset-x-0 bottom-2 flex flex-col items-center">
+          <span className="text-[28px] font-bold leading-none tracking-tight text-[#161514] tabular-nums">
+            {pct}%
+          </span>
+          <span className="mt-1 text-[11px] text-[#8C8880]">
+            {pct >= 85 ? "Above 85% target" : "Target: 85% on-time"}
+          </span>
+        </div>
+      </div>
+
+      <button
+        type="button"
+        onClick={onClick}
+        className="mt-3 w-full rounded-xl border border-[#ECEAE4] bg-[#FAF9F6] py-2 text-xs font-semibold text-[#5B5852] transition hover:border-[#DC5F30]/40 hover:bg-[#FFF3EC] hover:text-[#D45628]"
+      >
+        View team insights
+      </button>
+    </div>
+  );
+}
+
+function buildSmoothPath(pts: Array<{ x: number; y: number }>): string {
+  if (!pts.length) return "";
+  if (pts.length === 1) return `M ${pts[0].x} ${pts[0].y}`;
+  let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+  for (let i = 1; i < pts.length; i++) {
+    const p0 = pts[i - 1];
+    const p1 = pts[i];
+    const cpX = (p0.x + p1.x) / 2;
+    d += ` C ${cpX.toFixed(1)} ${p0.y.toFixed(1)}, ${cpX.toFixed(1)} ${p1.y.toFixed(1)}, ${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`;
+  }
+  return d;
+}
+
+function initials(name: string): string {
+  return name
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() || "")
+    .join("");
+}
+
+export default function DashboardAnalyticsView({
+  data,
+  styles,
+  ownerId,
+  onOpenStyle,
+  onOpenPerson,
+  onGoToTab,
+  onRefresh,
+}: Props) {
+  const [notice, setNotice] = useState("");
+  const [activeMonthIdx, setActiveMonthIdx] = useState<number | null>(null);
+  const [sweeping, setSweeping] = useState(false);
+
+  const {
+    summary,
+    schedule_health,
+    upcoming_deadlines = [],
+    stage_bottlenecks = [],
+    vendor_workload = [],
+    by_buyer,
+    monthly_shipments,
+    team_performance,
+    top_delays,
+    push_off_users,
+    scheduler,
+  } = data;
+
+  const totalHealth = Math.max(
+    schedule_health.on_time + schedule_health.late + schedule_health.attention + schedule_health.waiting,
+    1
+  );
+  const onTrackPct = Math.round(((schedule_health.on_time + schedule_health.waiting) / totalHealth) * 100);
+  const teamAvgOnTime = useMemo(() => {
+    if (!team_performance.length) return onTrackPct;
+    return Math.round(
+      team_performance.reduce((acc, u) => acc + u.on_time_rate_pct, 0) / team_performance.length
+    );
+  }, [team_performance, onTrackPct]);
+
+  // Smooth Bezier Runway Curve Geometry (moved to compact bottom overview row)
+  const runwaySeries = useMemo(() => {
+    if (monthly_shipments.length >= 2) return monthly_shipments;
+    if (monthly_shipments.length === 1) {
+      const m = monthly_shipments[0];
+      return [
+        { ...m, month_key: "prev", label: "Prior", pieces: Math.round(m.pieces * 0.72), value_inr: m.value_inr * 0.7 },
+        m,
+      ];
+    }
+    return [
+      { month_key: "m1", label: "Dec", pieces: 18000, value_inr: 12000000, by_currency: {} },
+      { month_key: "m2", label: "Jan", pieces: 32000, value_inr: 24000000, by_currency: {} },
+    ];
+  }, [monthly_shipments]);
+
+  const chartW = 620;
+  const chartH = 178;
+  const padL = 16;
+  const padR = 16;
+  const padT = 20;
+  const padB = 26;
+  const maxVal = Math.max(...runwaySeries.map((m) => m.value_inr), 1);
+  const maxPcs = Math.max(...runwaySeries.map((m) => m.pieces), 1);
+
+  const valuePts = runwaySeries.map((m, i) => ({
+    x: padL + (i / Math.max(runwaySeries.length - 1, 1)) * (chartW - padL - padR),
+    y: padT + (1 - m.value_inr / (maxVal * 1.12)) * (chartH - padT - padB),
+  }));
+  const pcsPts = runwaySeries.map((m, i) => ({
+    x: padL + (i / Math.max(runwaySeries.length - 1, 1)) * (chartW - padL - padR),
+    y: padT + (1 - m.pieces / (maxPcs * 1.28)) * (chartH - padT - padB),
+  }));
+  const valuePath = buildSmoothPath(valuePts);
+  const pcsPath = buildSmoothPath(pcsPts);
+  const areaPath =
+    valuePts.length > 0
+      ? `${valuePath} L ${valuePts[valuePts.length - 1].x.toFixed(1)} ${chartH - padB} L ${valuePts[0].x.toFixed(1)} ${chartH - padB} Z`
+      : "";
+
+  const peakMonthIdx = runwaySeries.reduce(
+    (best, curr, idx) => (curr.value_inr > runwaySeries[best].value_inr ? idx : best),
+    0
+  );
+  const focusedMonthIdx = activeMonthIdx !== null ? activeMonthIdx : peakMonthIdx;
+  const focusedMonth = runwaySeries[focusedMonthIdx];
+  const focusedPt = valuePts[focusedMonthIdx] || { x: 100, y: 60 };
+
+  const currencyEntries = Object.entries(summary.totals_by_currency || {});
+  const featuredDeadline = upcoming_deadlines[0] || null;
+  const secondaryDeadlines = upcoming_deadlines.slice(1, 4);
+  const needsAttentionCount = summary.needs_attention_styles ?? summary.late_styles + summary.attention_styles;
+
+  const maxBottleneckCount = Math.max(...stage_bottlenecks.map((b) => b.active_count), 1);
+  const maxVendorCount = Math.max(...vendor_workload.map((v) => v.active_steps), 1);
+
+  const todayDisplay = new Date().toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+
+  return (
+    <div className="space-y-6">
+      {/* Top Executive Title & Action Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-[26px] font-semibold tracking-[-0.025em] text-[#161514]">
+            Merchandising Overview
+          </h1>
+          <p className="mt-0.5 text-xs text-[#8C8880]">
+            Pre-production tracking from PO &amp; PDM intake through Test Sample sent
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span className="inline-flex items-center gap-2 rounded-xl border border-[#ECEAE4] bg-white/80 px-3.5 py-2 text-xs font-medium text-[#5B5852] backdrop-blur-md">
+            <Calendar className="h-3.5 w-3.5 text-[#DC5F30]" />
+            {todayDisplay}
+            {scheduler && (
+              <>
+                <span className="text-[#DAD6CE]">·</span>
+                <span className="inline-flex items-center gap-1 text-[11px] text-[#3F6951]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#6E997E]" />
+                  Live
+                </span>
+              </>
+            )}
+          </span>
+
+          <a
+            href={api.excelDownloadUrl()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#ECEAE4] bg-white/85 px-3.5 py-2 text-xs font-semibold text-[#161514] backdrop-blur-md transition hover:border-[#DC5F30]/50 hover:text-[#DC5F30]"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Export Report
+          </a>
+
+          <button
+            type="button"
+            onClick={() => onGoToTab("new_pos")}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-b from-[#EE7845] to-[#CE5224] px-4 py-2 text-xs font-semibold text-white shadow-[0_4px_14px_rgba(220,95,48,0.28)] transition hover:brightness-105"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            {summary.pending_pos > 0 ? `Verify ${summary.pending_pos} New POs` : "Upload PO / PDM"}
+          </button>
+        </div>
+      </div>
+
+      {notice && (
+        <div className="flex items-center justify-between rounded-2xl border border-[#F5D5C5] bg-[#FFF3EC] px-4 py-3 text-xs font-semibold text-[#C84E21]">
+          <span>{notice}</span>
+          <button type="button" onClick={() => setNotice("")} className="text-[11px] underline">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Quiet Watchdog Strip (only if Push Off or Rejected Shades) */}
+      {(push_off_users.length > 0 || (summary.rejected_shades_count || 0) > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#E7CBC8] bg-[#FBF2F1] px-4 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-[#8D3E39]">
+            {push_off_users.length > 0 && (
+              <span className="inline-flex items-center gap-1.5">
+                <Bell className="h-3.5 w-3.5 shrink-0" />
+                <strong>Push off:</strong> {push_off_users.map((u) => u.name).join(", ")} (WhatsApp &amp; IVR active)
+              </span>
+            )}
+            {(summary.rejected_shades_count || 0) > 0 && (
+              <span className="inline-flex items-center gap-1.5">
+                <Palette className="h-3.5 w-3.5 shrink-0" />
+                <strong>{summary.rejected_shades_count} colorway shade(s)</strong> in Round 2 re-dip
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => onGoToTab("alert_history")}
+            className="font-semibold text-[#9E4742] hover:underline"
+          >
+            Alert History →
+          </button>
+        </div>
+      )}
+
+      {/* ROW 1: 4 Merchandising-First Sparkline KPI Cards */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <KpiSparkCard
+          testId="kpi-active-styles"
+          label="Active Styles"
+          value={String(summary.active_styles)}
+          badge={`${onTrackPct}% on track`}
+          badgeTone="green"
+          sub={`${summary.cleared_styles || 0} handoff ready`}
+          icon={<Layers className="h-4 w-4 text-[#DC5F30]" />}
+          iconBg="bg-[#FFF3EC]"
+          sparkPoints={[11, 14, 13, 16, 15, 18, summary.active_styles]}
+          sparkColor="#DC5F30"
+          onClick={() => onGoToTab("styles", "all")}
+        />
+
+        <KpiSparkCard
+          testId="kpi-needs-attention"
+          label="Needs Attention"
+          value={String(needsAttentionCount)}
+          badge={`${summary.late_styles} overdue`}
+          badgeTone={needsAttentionCount > 0 ? "red" : "green"}
+          sub={`${summary.attention_styles} due / plan`}
+          icon={<AlertCircle className="h-4 w-4 text-[#A64D48]" />}
+          iconBg="bg-[#FBF1F0]"
+          sparkPoints={[7, 6, 8, 5, 6, 4, Math.max(needsAttentionCount, 1)]}
+          sparkColor={needsAttentionCount > 0 ? "#B55B56" : "#6E997E"}
+          onClick={() => onGoToTab("styles", "late")}
+        />
+
+        <KpiSparkCard
+          testId="kpi-pos-to-verify"
+          label="POs & PDMs to Verify"
+          value={String(summary.pending_pos)}
+          badge={summary.pending_pos > 0 ? "Action needed" : "All clear"}
+          badgeTone={summary.pending_pos > 0 ? "orange" : "green"}
+          sub={summary.pending_pieces ? `${summary.pending_pieces.toLocaleString()} pcs waiting` : "Queue empty"}
+          icon={<Inbox className="h-4 w-4 text-[#B45309]" />}
+          iconBg="bg-[#FFF6EB]"
+          sparkPoints={[2, 4, 3, 5, 4, 3, Math.max(summary.pending_pos, 1)]}
+          sparkColor="#D97706"
+          onClick={() => onGoToTab("new_pos")}
+        />
+
+        <KpiSparkCard
+          testId="kpi-order-book"
+          label="Confirmed Order Book"
+          value={formatInrCompact(summary.total_value_inr)}
+          badge={`${summary.total_orders} POs`}
+          badgeTone="green"
+          sub={`${summary.total_pieces.toLocaleString()} pcs${summary.rfq_inquiries_count ? ` · ${summary.rfq_inquiries_count} RfQ` : ""}`}
+          icon={<Wallet className="h-4 w-4 text-[#4B755D]" />}
+          iconBg="bg-[#EDF3EE]"
+          sparkPoints={[42, 48, 45, 58, 62, 71, 78]}
+          sparkColor="#6E997E"
+          onClick={() => onGoToTab("order_book")}
+        />
+      </div>
+
+      {/* ROW 2 (TOP CENTERPIECE): Active Styles Merchandising Table (8 cols) + Urgent Deadlines & On-Time Gauge (4 cols) */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        {/* Left 8 cols: Active Styles — Front and Center! */}
+        <section className="wt-card flex flex-col justify-between overflow-hidden p-6 lg:col-span-8">
+          <div>
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-[18px] font-semibold tracking-[-0.02em] text-[#161514]">Active Styles</h2>
+                <p className="text-xs text-[#8C8880]">
+                  Priority-sorted merchandising styles running right now — click any row for steps, proof photos &amp; comments
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onGoToTab("styles", "all")}
+                className="inline-flex items-center gap-1 rounded-xl border border-[#ECEAE4] bg-white/85 px-3 py-1.5 text-xs font-semibold text-[#DC5F30] transition hover:border-[#DC5F30]/50"
+              >
+                View all ({summary.active_styles}) <ArrowUpRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full table-fixed text-left text-xs">
+                <colgroup>
+                  <col className="w-[39%]" />
+                  <col className="w-[19%]" />
+                  <col className="w-[15%]" />
+                  <col className="w-[12%]" />
+                  <col className="w-[15%]" />
+                </colgroup>
+                <thead>
+                  <tr className="border-b border-[#F2F0EB] text-[10px] font-semibold uppercase tracking-wider text-[#9A968E]">
+                    <th className="pb-3 pr-2">Style &amp; Merchandiser</th>
+                    <th className="pb-3 px-2">Buyer</th>
+                    <th className="pb-3 px-2">Progress</th>
+                    <th className="pb-3 px-2 text-right">Pieces</th>
+                    <th className="pb-3 pl-2 text-right">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#F4F2ED]">
+                  {styles.slice(0, 8).map((st) => {
+                    const pct = st.progress_percent || 0;
+                    const barColor =
+                      st.schedule_state === "late"
+                        ? "bg-[#B8635E]"
+                        : st.merchandising_handoff_ready
+                        ? "bg-[#6E997E]"
+                        : "bg-gradient-to-r from-[#E68A5E] to-[#D4673A]";
+                    const shortState = st.schedule_summary
+                      .replace(/\bdays?\s+late\b/i, "d late")
+                      .replace(/\bhours?\s+late\b/i, "h late");
+                    const badge =
+                      st.planning_complete === false
+                        ? { label: "Plan Dates", cls: "bg-[#FFF4EE] text-[#C25427]", dot: "bg-[#D4673A]" }
+                        : st.merchandising_handoff_ready
+                        ? { label: "Handoff", cls: "bg-[#EDF3EE] text-[#3F6951]", dot: "bg-[#6E997E]" }
+                        : st.schedule_state === "late"
+                        ? { label: shortState, cls: "bg-[#FBF1F0] text-[#9E4742]", dot: "bg-[#B55B56]" }
+                        : st.schedule_state === "attention"
+                        ? { label: "Due <24h", cls: "bg-[#FFF4EE] text-[#C25427]", dot: "bg-[#D4673A]" }
+                        : st.schedule_state === "waiting"
+                        ? { label: "Waiting", cls: "bg-[#FBF6EC] text-[#8E642A]", dot: "bg-[#C28D47]" }
+                        : { label: "On Track", cls: "bg-[#EDF3EE] text-[#3F6951]", dot: "bg-[#6E997E]" };
+
+                    return (
+                      <tr
+                        key={st.id}
+                        onClick={() => onOpenStyle(st.id)}
+                        className="group cursor-pointer transition hover:bg-white/75"
+                      >
+                        <td className="py-3 pr-2">
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            {st.thumbnail_url ? (
+                              <div className="wt-garment-frame flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl p-1">
+                                <img
+                                  src={mediaUrl(st.thumbnail_url)}
+                                  alt={st.style_name}
+                                  className="h-full w-full object-contain"
+                                />
+                              </div>
+                            ) : (
+                              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#FFF3EC] text-[11px] font-bold text-[#DC5F30]">
+                                {st.style_code.slice(0, 2)}
+                              </span>
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate font-semibold text-[#161514] group-hover:text-[#DC5F30]">
+                                {st.style_name}
+                              </div>
+                              <div className="truncate text-[11px] text-[#8C8880]">
+                                {st.current_step_label} · {st.effective_merchandiser_name || "Unassigned"}
+                                {st.assigned_manager_name ? ` (${st.assigned_manager_name.split(" ")[0]})` : ""}
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="truncate px-2 font-medium text-[#5B5852]" title={st.buyer_name}>
+                          {st.buyer_name}
+                        </td>
+                        <td className="px-2">
+                          <div className="flex items-center gap-2">
+                            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#EFECE6]">
+                              <div className={`h-full rounded-full ${barColor}`} style={{ width: `${Math.max(8, pct)}%` }} />
+                            </div>
+                            <span className="shrink-0 text-[11px] font-semibold text-[#5B5852] tabular-nums">{pct}%</span>
+                          </div>
+                        </td>
+                        <td className="whitespace-nowrap px-2 text-right font-semibold text-[#161514] tabular-nums">
+                          {st.total_pieces > 0 ? st.total_pieces.toLocaleString() : "TBD"}
+                        </td>
+                        <td className="whitespace-nowrap py-3 pl-2 text-right">
+                          <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${badge.cls}`}>
+                            <span className={`h-1.5 w-1.5 rounded-full ${badge.dot}`} />
+                            {badge.label}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        {/* Right 4 cols: Upcoming & Overdue Deadlines + Team On-Time Rate */}
+        <div className="flex flex-col gap-5 lg:col-span-4">
+          <section className="wt-card p-5">
+            <div className="mb-3.5 flex items-center justify-between">
+              <h2 className="text-[15px] font-semibold text-[#161514]">Actionable Deadlines</h2>
+              <button
+                type="button"
+                onClick={() => onGoToTab("styles", "late")}
+                className="text-xs font-medium text-[#8C8880] hover:text-[#DC5F30]"
+              >
+                View all ↗
+              </button>
+            </div>
+
+            {!featuredDeadline ? (
+              <div className="flex items-center gap-2 rounded-2xl bg-[#EDF3EE] p-4 text-xs font-medium text-[#3F6951]">
+                <CheckCircle2 className="h-4 w-4" /> All active milestones are comfortably on schedule.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {/* Featured Urgent Action Card */}
+                <div className="rounded-[18px] bg-gradient-to-br from-[#E29C79] via-[#D4835E] to-[#C2653E] p-4 text-white shadow-[0_8px_22px_rgba(194,101,62,0.22)]">
+                  <div className="flex items-start justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onOpenStyle(featuredDeadline.style_id)}
+                      className="min-w-0 text-left"
+                    >
+                      <div className="truncate text-[13px] font-semibold text-white">
+                        {featuredDeadline.stage_label} · {featuredDeadline.buyer_name}
+                      </div>
+                      <div className="mt-0.5 truncate text-[11px] text-white/85">
+                        {featuredDeadline.style_name} · {featuredDeadline.person_name}
+                      </div>
+                    </button>
+                    <span className="shrink-0 rounded-full bg-white/20 px-2 py-0.5 text-[10px] font-semibold backdrop-blur-xs">
+                      {featuredDeadline.timing_label}
+                    </span>
+                  </div>
+                  <div className="mt-3 flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-black/15 px-2.5 py-1 text-[10px] font-medium">
+                      <Clock className="h-3 w-3" /> Planned {featuredDeadline.target_date}
+                    </span>
+                    {featuredDeadline.is_late ? (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await api.askReasonNudge(featuredDeadline.checkpoint_id, ownerId);
+                          setNotice(`Asked ${res.recipient} for the delay reason on ${featuredDeadline.stage_label}.`);
+                          onRefresh();
+                        }}
+                        className="rounded-full bg-white px-3 py-1 text-[11px] font-semibold text-[#C25427] shadow-xs transition hover:bg-[#FFF3EC]"
+                      >
+                        Ask Reason
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onOpenStyle(featuredDeadline.style_id)}
+                        className="rounded-full bg-white/95 px-3 py-1 text-[11px] font-semibold text-[#161514]"
+                      >
+                        Open →
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {secondaryDeadlines.map((dl) => (
+                  <button
+                    key={dl.checkpoint_id}
+                    type="button"
+                    onClick={() => onOpenStyle(dl.style_id)}
+                    className="flex w-full items-center justify-between gap-2 rounded-2xl border border-[#F1EFEA] bg-[#FAF9F6]/85 px-3.5 py-2.5 text-left transition hover:border-[#DC5F30]/40 hover:bg-white"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-semibold text-[#161514]">
+                        {dl.stage_label} · {dl.buyer_name}
+                      </div>
+                      <div className="mt-0.5 truncate text-[11px] text-[#8C8880]">
+                        {dl.person_name} · Planned {dl.target_date}
+                      </div>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                        dl.is_late ? "bg-[#FBF1F0] text-[#9E4742]" : "bg-[#FFF4EE] text-[#C25427]"
+                      }`}
+                    >
+                      {dl.timing_label}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="wt-card p-5" data-testid="kpi-on-track">
+            <div className="mb-1 flex items-center justify-between">
+              <div className="text-[13px] font-semibold text-[#161514]">Team On-Time Rate</div>
+              <span className="text-[11px] font-medium text-[#3F6951]">
+                {summary.on_time_styles + summary.waiting_styles} on track
+              </span>
+            </div>
+            <SegmentedGauge pct={teamAvgOnTime} onClick={() => onGoToTab("team")} />
+          </section>
+        </div>
+      </div>
+
+      {/* ROW 3 (REPLACES DEADLINE PULSE & HR-STYLE GANTT): Stage Bottlenecks + Outside Vendor Workload */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        {/* Left 6 cols: Merchandising Stage Bottlenecks */}
+        <section className="wt-card p-6 lg:col-span-6">
+          <div className="mb-4 flex items-center justify-between gap-2">
+            <div>
+              <h2 className="flex items-center gap-2 text-[16px] font-semibold tracking-[-0.015em] text-[#161514]">
+                <GitBranch className="h-4 w-4 text-[#DC5F30]" />
+                Merchandising Stage Bottlenecks
+              </h2>
+              <p className="mt-0.5 text-xs text-[#8C8880]">
+                Where active styles are currently waiting across sampling, fabric prep &amp; lab testing
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onGoToTab("styles", "late")}
+              className="text-xs font-semibold text-[#DC5F30] hover:underline"
+            >
+              Inspect →
+            </button>
+          </div>
+
+          {stage_bottlenecks.length === 0 ? (
+            <div className="rounded-2xl bg-[#FAF9F6] p-6 text-center text-xs text-[#8C8880]">
+              No active stage bottlenecks right now.
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {stage_bottlenecks.slice(0, 6).map((sb) => {
+                const widthPct = Math.max(12, Math.round((sb.active_count / maxBottleneckCount) * 100));
+                const latePct = sb.active_count > 0 ? Math.round((sb.late_count / sb.active_count) * 100) : 0;
+                return (
+                  <button
+                    key={sb.stage_key}
+                    type="button"
+                    onClick={() => onGoToTab("styles", sb.late_count > 0 ? "late" : "all")}
+                    className="group block w-full rounded-2xl border border-[#F2F0EB] bg-white/70 p-3.5 text-left transition hover:border-[#E5CFC2] hover:bg-white"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-[#161514] group-hover:text-[#DC5F30]">
+                        {sb.stage_label}
+                      </span>
+                      <div className="flex items-center gap-2 tabular-nums">
+                        <span className="text-[11px] font-medium text-[#5B5852]">
+                          {sb.active_count} active
+                        </span>
+                        {sb.late_count > 0 ? (
+                          <span className="rounded-full bg-[#FBF1F0] px-2 py-0.5 text-[10px] font-semibold text-[#9E4742]">
+                            {sb.late_count} overdue
+                          </span>
+                        ) : (
+                          <span className="rounded-full bg-[#EDF3EE] px-2 py-0.5 text-[10px] font-semibold text-[#3F6951]">
+                            On track
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[#EFECE6]">
+                      <div
+                        className="flex h-full overflow-hidden rounded-full"
+                        style={{ width: `${widthPct}%` }}
+                      >
+                        {sb.late_count > 0 && (
+                          <div className="h-full bg-[#B8635E]" style={{ width: `${latePct}%` }} />
+                        )}
+                        <div
+                          className="h-full flex-1 bg-[#7FA48D]"
+                          style={{ width: `${100 - latePct}%` }}
+                        />
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Right 6 cols: Outside Vendor Workload (Tiruppur Job-Work Units) */}
+        <section className="wt-card p-6 lg:col-span-6">
+          <div className="mb-4 flex items-center justify-between gap-2">
+            <div>
+              <h2 className="flex items-center gap-2 text-[16px] font-semibold tracking-[-0.015em] text-[#161514]">
+                <Building2 className="h-4 w-4 text-[#DC5F30]" />
+                Tiruppur Outside Vendor Load
+              </h2>
+              <p className="mt-0.5 text-xs text-[#8C8880]">
+                Dyeing, printing, knitting, label &amp; testing units holding active merchandising steps
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onGoToTab("vendors")}
+              className="text-xs font-semibold text-[#DC5F30] hover:underline"
+            >
+              Vendors →
+            </button>
+          </div>
+
+          {vendor_workload.length === 0 ? (
+            <div className="rounded-2xl bg-[#FAF9F6] p-6 text-center text-xs text-[#8C8880]">
+              No active outside vendor jobs currently assigned.
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {vendor_workload.slice(0, 6).map((vw) => {
+                const widthPct = Math.max(14, Math.round((vw.active_steps / maxVendorCount) * 100));
+                return (
+                  <button
+                    key={vw.vendor_name}
+                    type="button"
+                    onClick={() => onGoToTab("vendors")}
+                    className="group block w-full rounded-2xl border border-[#F2F0EB] bg-white/70 p-3.5 text-left transition hover:border-[#E5CFC2] hover:bg-white"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="truncate font-semibold text-[#161514] group-hover:text-[#DC5F30]">
+                        {vw.vendor_name}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-2 tabular-nums">
+                        <span className="text-[11px] font-medium text-[#5B5852]">
+                          {vw.active_steps} {vw.active_steps === 1 ? "job" : "jobs"}
+                        </span>
+                        {vw.late_steps > 0 ? (
+                          <span className="rounded-full bg-[#FBF1F0] px-2 py-0.5 text-[10px] font-semibold text-[#9E4742]">
+                            {vw.late_steps} late
+                          </span>
+                        ) : (
+                          <span className="rounded-full bg-[#EDF3EE] px-2 py-0.5 text-[10px] font-semibold text-[#3F6951]">
+                            Clear
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[#EFECE6]">
+                      <div
+                        className={`h-full rounded-full ${
+                          vw.late_steps > 0 ? "bg-[#C77E5C]" : "bg-[#7FA48D]"
+                        }`}
+                        style={{ width: `${widthPct}%` }}
+                      />
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* ROW 4 (SECONDARY BOTTOM SUMMARY): Shipment Runway & Export Value (8 cols) + Merchandisers Team Grid (4 cols) */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        <section className="wt-card flex flex-col justify-between p-6 lg:col-span-8">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <div className="text-[13px] font-semibold text-[#5B5852]">Shipment Runway &amp; Export Value</div>
+              <div className="mt-1.5 flex flex-wrap items-baseline gap-2.5">
+                <span className="text-[28px] font-bold leading-none tracking-[-0.03em] text-[#161514] tabular-nums">
+                  {formatInrCompact(summary.total_value_inr)}
+                </span>
+                <span className="inline-flex items-center gap-1 rounded-full bg-[#EDF3EE] px-2.5 py-0.5 text-[11px] font-semibold text-[#3F6951]">
+                  <TrendingUp className="h-3 w-3" />
+                  {summary.on_time_styles + summary.waiting_styles} of {summary.active_styles} healthy
+                </span>
+                <span className="text-xs text-[#8C8880]">across {by_buyer.length} active buyers</span>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-4 text-[11px] font-medium text-[#8C8880]">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-full bg-[#DC5F30]" />
+                INR Value
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-full bg-[#C9C5BC]" />
+                Piece Volume
+              </span>
+            </div>
+          </div>
+
+          <div className="relative mt-4">
+            <svg viewBox={`0 0 ${chartW} ${chartH}`} className="h-[185px] w-full overflow-visible">
+              <defs>
+                <linearGradient id="wtRunwayFill" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="#DC5F30" stopOpacity="0.20" />
+                  <stop offset="75%" stopColor="#F0804B" stopOpacity="0.04" />
+                  <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
+                </linearGradient>
+              </defs>
+
+              {[0.2, 0.5, 0.8].map((frac, idx) => {
+                const y = padT + frac * (chartH - padT - padB);
+                return (
+                  <line
+                    key={idx}
+                    x1={padL}
+                    x2={chartW - padR}
+                    y1={y}
+                    y2={y}
+                    stroke="#F1EFEA"
+                    strokeDasharray="3 4"
+                    strokeWidth="1"
+                  />
+                );
+              })}
+
+              <path
+                d={pcsPath}
+                fill="none"
+                stroke="#CBC6BC"
+                strokeWidth="1.8"
+                strokeDasharray="3 4"
+                strokeLinecap="round"
+              />
+              <path d={areaPath} fill="url(#wtRunwayFill)" />
+              <path d={valuePath} fill="none" stroke="#DC5F30" strokeWidth="2.4" strokeLinecap="round" />
+
+              <line
+                x1={focusedPt.x}
+                x2={focusedPt.x}
+                y1={focusedPt.y}
+                y2={chartH - padB}
+                stroke="#DC5F30"
+                strokeOpacity="0.35"
+                strokeDasharray="3 3"
+              />
+
+              {valuePts.map((pt, idx) => {
+                const isFocused = idx === focusedMonthIdx;
+                return (
+                  <g
+                    key={runwaySeries[idx].month_key}
+                    className="cursor-pointer"
+                    onMouseEnter={() => setActiveMonthIdx(idx)}
+                    onClick={() => setActiveMonthIdx(idx)}
+                  >
+                    <circle cx={pt.x} cy={pt.y} r="14" fill="transparent" />
+                    <circle
+                      cx={pt.x}
+                      cy={pt.y}
+                      r={isFocused ? 5.5 : 3}
+                      fill={isFocused ? "#DC5F30" : "#FFFFFF"}
+                      stroke="#DC5F30"
+                      strokeWidth={isFocused ? 3 : 2}
+                    />
+                    <text
+                      x={pt.x}
+                      y={chartH - 6}
+                      textAnchor="middle"
+                      className={`text-[11px] ${isFocused ? "fill-[#161514] font-semibold" : "fill-[#9A968E]"}`}
+                    >
+                      {runwaySeries[idx].label}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+
+            {focusedMonth && (
+              <div
+                className="wt-glass-pill pointer-events-none absolute top-1 rounded-2xl px-3.5 py-2 transition-all"
+                style={{
+                  left: `clamp(8px, calc(${(focusedPt.x / chartW) * 100}% - 68px), calc(100% - 175px))`,
+                }}
+              >
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8C8880]">
+                  {focusedMonth.label} Shipments
+                </div>
+                <div className="mt-1 flex items-center gap-2 text-xs font-bold text-[#161514] tabular-nums">
+                  <span className="h-2 w-2 rounded-full bg-[#DC5F30]" />
+                  {formatInrCompact(focusedMonth.value_inr)}
+                </div>
+                <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[#5B5852] tabular-nums">
+                  <span className="h-2 w-2 rounded-full bg-[#C9C5BC]" />
+                  {focusedMonth.pieces.toLocaleString()} pcs
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="mt-4 grid grid-cols-3 gap-4 border-t border-[#F2F0EB] pt-4">
+            {currencyEntries.slice(0, 3).map(([curr, amt], idx) => {
+              const dotColors = ["bg-[#DC5F30]", "bg-[#6E997E]", "bg-[#8B6F99]"];
+              return (
+                <button
+                  key={curr}
+                  type="button"
+                  onClick={() => onGoToTab("order_book")}
+                  className="group text-left"
+                >
+                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#8C8880]">
+                    <span className={`h-2 w-2 rounded-full ${dotColors[idx % dotColors.length]}`} />
+                    {curr} Confirmed
+                  </div>
+                  <div className="mt-1 text-base font-bold tracking-tight text-[#161514] tabular-nums group-hover:text-[#DC5F30] sm:text-lg">
+                    {formatMoney(amt, curr)}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Right 4 cols: Merchandisers 2x2 Grid + Escalation Engine */}
+        <section className="wt-card flex flex-col justify-between p-5 lg:col-span-4">
+          <div>
+            <div className="mb-3.5 flex items-center justify-between">
+              <h2 className="text-[15px] font-semibold text-[#161514]">Merchandisers</h2>
+              <button
+                type="button"
+                onClick={() => onGoToTab("team")}
+                className="text-xs font-medium text-[#8C8880] hover:text-[#DC5F30]"
+              >
+                All ({team_performance.length}) ↗
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              {team_performance.slice(0, 4).map((p) => (
+                <button
+                  key={p.user_id}
+                  type="button"
+                  onClick={() => onOpenPerson(p.user_id)}
+                  className="flex flex-col items-center rounded-2xl border border-[#F1EFEA] bg-[#FAF9F6]/85 p-3 text-center transition hover:border-[#DC5F30]/45 hover:bg-white"
+                >
+                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-gradient-to-br from-[#F3C8B0] to-[#DC5F30] text-xs font-bold text-white shadow-xs">
+                    {initials(p.name)}
+                  </div>
+                  <div className="mt-2 w-full truncate text-xs font-semibold text-[#161514]">{p.name}</div>
+                  <div className="text-[10px] text-[#8C8880]">{p.active_styles} active styles</div>
+                  <span
+                    className={`mt-2 rounded-full px-2.5 py-0.5 text-[10px] font-semibold tabular-nums ${
+                      p.on_time_rate_pct < 80
+                        ? "bg-[#FBF1F0] text-[#9E4742]"
+                        : "bg-[#EDF3EE] text-[#3F6951]"
+                    }`}
+                  >
+                    {p.on_time_rate_pct}% on time
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="mt-4 flex items-center justify-between gap-3 rounded-2xl border border-[#F1EFEA] bg-[#FAF9F6]/85 px-3.5 py-2.5">
+            <div className="flex items-center gap-2.5">
+              <span className="wt-warm-orb h-7 w-7 shrink-0 rounded-full" />
+              <div className="text-[11px] leading-tight">
+                <div className="font-semibold text-[#161514]">Escalation Engine</div>
+                <div className="text-[#8C8880]">{top_delays.length} delayed steps watched</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={sweeping}
+              onClick={async () => {
+                setSweeping(true);
+                try {
+                  const res = await api.runEscalationSweep();
+                  setNotice(`Escalation sweep completed — ${res.triggered} timely alert(s) triggered.`);
+                  onRefresh();
+                } finally {
+                  setSweeping(false);
+                }
+              }}
+              className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#161514] shadow-xs ring-1 ring-[#ECEAE4] transition hover:text-[#DC5F30]"
+            >
+              <RefreshCw className={`h-3 w-3 text-[#DC5F30] ${sweeping ? "animate-spin" : ""}`} />
+              Check now
+            </button>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}
+
+function KpiSparkCard({
+  testId,
+  label,
+  value,
+  badge,
+  badgeTone,
+  sub,
+  icon,
+  iconBg,
+  sparkPoints,
+  sparkColor,
+  onClick,
+}: {
+  testId: string;
+  label: string;
+  value: string;
+  badge: string;
+  badgeTone: "green" | "red" | "orange";
+  sub: string;
+  icon: React.ReactNode;
+  iconBg: string;
+  sparkPoints: number[];
+  sparkColor: string;
+  onClick: () => void;
+}) {
+  const badgeCls =
+    badgeTone === "red"
+      ? "bg-[#FBF1F0] text-[#9E4742]"
+      : badgeTone === "orange"
+      ? "bg-[#FFF4EE] text-[#C25427]"
+      : "bg-[#EDF3EE] text-[#3F6951]";
+
+  return (
+    <button
+      type="button"
+      data-testid={testId}
+      onClick={onClick}
+      className="wt-card wt-card-hover group flex w-full flex-col justify-between p-5 text-left"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[13px] font-medium text-[#64615B] group-hover:text-[#161514]">{label}</span>
+        <span className={`flex h-8 w-8 items-center justify-center rounded-xl ${iconBg}`}>{icon}</span>
+      </div>
+
+      <div className="mt-3 text-[30px] font-bold leading-none tracking-[-0.03em] text-[#161514] tabular-nums">
+        {value}
+      </div>
+
+      <div className="mt-4 flex items-end justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span className={`rounded-full px-2 py-0.5 font-semibold tabular-nums ${badgeCls}`}>{badge}</span>
+          <span className="text-[#8C8880]">{sub}</span>
+        </div>
+        <MiniSparkline points={sparkPoints} color={sparkColor} />
+      </div>
+    </button>
+  );
+}

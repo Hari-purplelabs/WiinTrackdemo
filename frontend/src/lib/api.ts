@@ -1,0 +1,350 @@
+import type {
+  AnalyticsData,
+  AppSettingsData,
+  AuthUser,
+  CheckpointCommentItem,
+  CheckpointItem,
+  ColorwayItem,
+  NotificationLogItem,
+  OrderBookRow,
+  PersonPerformanceData,
+  PurchaseOrderItem,
+  StaffWorkspaceData,
+  StyleItem,
+  UserItem,
+  VendorItem,
+} from "./types";
+
+export const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+
+const TOKEN_KEY = "wintrack_auth_token_v3";
+
+export function getAuthToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem(TOKEN_KEY);
+}
+
+export function setAuthToken(token: string | null): void {
+  if (typeof window === "undefined") return;
+  if (token) {
+    localStorage.setItem(TOKEN_KEY, token);
+  } else {
+    localStorage.removeItem(TOKEN_KEY);
+  }
+}
+
+export function mediaUrl(path: string): string {
+  if (!path) return "";
+  if (path.startsWith("http://") || path.startsWith("https://")) return path;
+  return `${API_BASE}${path}`;
+}
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+export function setUnauthorizedHandler(fn: (() => void) | null) {
+  unauthorizedHandler = fn;
+}
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getAuthToken();
+  const headers: Record<string, string> = {
+    ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...((init?.headers as Record<string, string>) || {}),
+  };
+
+  const res = await fetch(`${API_BASE}${path}`, { ...init, headers });
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    let code: string | undefined;
+    try {
+      const err = await res.json();
+      if (err && typeof err.detail === "object" && err.detail !== null) {
+        message = err.detail.message || JSON.stringify(err.detail);
+        code = err.detail.code;
+      } else if (err?.detail) {
+        message = String(err.detail);
+      }
+    } catch {
+      // ignore
+    }
+    if (res.status === 401 && !path.startsWith("/api/auth/login")) {
+      setAuthToken(null);
+      unauthorizedHandler?.();
+    }
+    throw new ApiError(message, res.status, code);
+  }
+  return res.json();
+}
+
+function downloadWithToken(path: string): string {
+  const tok = getAuthToken();
+  return `${API_BASE}${path}${tok ? `?token=${encodeURIComponent(tok)}` : ""}`;
+}
+
+export const api = {
+  // Auth & RBAC
+  login: (email: string, password: string) =>
+    req<{ access_token: string; token_type: string; user: AuthUser }>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email, password }),
+    }),
+  getMe: () => req<{ user: AuthUser }>("/api/auth/me"),
+  getAccountsHint: () =>
+    req<{ accounts: Array<{ id: number; name: string; email: string; role: "owner" | "manager" | "merchandiser" }> }>(
+      "/api/auth/accounts-hint"
+    ),
+
+  // Styles (Paginated!)
+  listStyles: (params?: { sort_by?: string; sort_dir?: string; status?: string; q?: string; page?: number; page_size?: number }) => {
+    const sp = new URLSearchParams();
+    if (params?.sort_by) sp.set("sort_by", params.sort_by);
+    if (params?.sort_dir) sp.set("sort_dir", params.sort_dir);
+    if (params?.status) sp.set("status", params.status);
+    if (params?.q) sp.set("q", params.q);
+    if (params?.page) sp.set("page", String(params.page));
+    if (params?.page_size) sp.set("page_size", String(params.page_size));
+    return req<{ styles: StyleItem[]; total: number; page: number; page_size: number; total_pages: number }>(
+      `/api/styles?${sp.toString()}`
+    );
+  },
+  getStyle: (styleId: number) => req<StyleItem>(`/api/styles/${styleId}`),
+  updateStyle: (
+    styleId: number,
+    payload: {
+      pinned?: boolean;
+      status?: string;
+      assigned_manager_id?: number | null;
+      assigned_merchandiser_id?: number | null;
+      fabric_description?: string;
+      shipment_date?: string;
+      actor_id?: number;
+      note?: string;
+    }
+  ) => req<StyleItem>(`/api/styles/${styleId}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  updateStyleInputs: (styleId: number, inputs_readiness: Record<string, { status: string; note: string }>) =>
+    req<StyleItem>(`/api/styles/${styleId}/inputs`, { method: "PATCH", body: JSON.stringify({ inputs_readiness }) }),
+  suggestStylePlanDates: (styleId: number) =>
+    req<{
+      style_id: number;
+      order_date: string | null;
+      shipment_date: string | null;
+      suggested_dates: Record<string, string>;
+      note: string;
+    }>(`/api/styles/${styleId}/suggest-dates`),
+  saveStylePlanDates: (
+    styleId: number,
+    payload: { dates: Record<string, string | null>; na_stage_keys?: string[]; note?: string }
+  ) =>
+    req<StyleItem>(`/api/styles/${styleId}/plan-dates`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  uploadStyleThumbnail: (styleId: number, file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return req<{ thumbnail_url: string }>(`/api/styles/${styleId}/thumbnail`, { method: "POST", body: fd });
+  },
+  uploadStyleTechPack: (styleId: number, file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return req<{ ok: boolean; tech_pack_filename: string; tech_pack_url: string; extracted: { fabric_description: string; colors: string[]; notes: string } }>(
+      `/api/styles/${styleId}/tech-pack`,
+      { method: "POST", body: fd }
+    );
+  },
+
+  // Analytics, Staff Workspace & Order Book
+  getAnalytics: () => req<AnalyticsData>("/api/dashboard/analytics"),
+  getStaffWorkspace: (userId: number) => req<StaffWorkspaceData>(`/api/dashboard/staff/${userId}`),
+  getOrderBook: (sortBy = "delivery_date", sortDir = "asc", q = "") => {
+    const sp = new URLSearchParams({ sort_by: sortBy, sort_dir: sortDir });
+    if (q) sp.set("q", q);
+    return req<{
+      orders: OrderBookRow[];
+      totals: { orders: number; styles: number; pieces: number; by_currency: Record<string, number>; total_inr: number; fx_rates: Record<string, number> };
+    }>(`/api/orders/book?${sp.toString()}`);
+  },
+
+  // New POs, Verification, Encrypted PDF, Excel PO, Soft-Delete & Restore
+  listOrders: (status?: string) => req<{ orders: PurchaseOrderItem[] }>(`/api/orders${status ? `?status=${status}` : ""}`),
+  uploadPo: (file: File, emailSubject = "", emailBody = "", pdfPassword = "") => {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("email_subject", emailSubject);
+    fd.append("email_body", emailBody);
+    if (pdfPassword) fd.append("pdf_password", pdfPassword);
+    return req<{ order: PurchaseOrderItem; is_revision: boolean; pdf_repaired: boolean; is_scanned_pdf: boolean; needs_ocr: boolean }>(
+      "/api/orders/upload",
+      { method: "POST", body: fd }
+    );
+  },
+  verifyPo: (
+    poId: number,
+    payload: {
+      assigned_manager_id?: number | null;
+      assigned_merchandiser_id?: number | null;
+      fabric_description?: string;
+      earliest_shipment_date?: string | null;
+      total_pieces?: number;
+      total_value?: number;
+      currency?: string;
+      enabled_checkpoint_keys?: string[];
+      checkpoint_target_dates?: Record<string, string | null>;
+      verified_by_id?: number;
+    }
+  ) => req<PurchaseOrderItem>(`/api/orders/${poId}/verify`, { method: "POST", body: JSON.stringify(payload) }),
+  deletePo: (poId: number) => req<{ deleted: boolean; po_id: number; can_restore: boolean }>(`/api/orders/${poId}`, { method: "DELETE" }),
+  addCustomPoStage: (
+    poId: number,
+    payload: {
+      stage_label: string;
+      after_stage_key: string;
+      target_date?: string | null;
+      requires_photo?: boolean;
+      is_sample_stage?: boolean;
+    }
+  ) =>
+    req<{ stage_key: string; order: PurchaseOrderItem }>(`/api/orders/${poId}/custom-stage`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  removeCustomPoStage: (poId: number, stageKey: string) =>
+    req<{ removed: boolean; order: PurchaseOrderItem }>(`/api/orders/${poId}/custom-stage/${encodeURIComponent(stageKey)}`, {
+      method: "DELETE",
+    }),
+  restorePo: (poId: number) => req<{ restored: boolean; po_id: number }>(`/api/orders/${poId}/restore`, { method: "POST" }),
+  acknowledgeRevision: (poId: number, revId: number, role: "merchandiser" | "manager") =>
+    req<{ acknowledged: boolean }>(`/api/orders/${poId}/revisions/${revId}/acknowledge?role=${role}`, { method: "POST" }),
+
+  // Checkpoints, Multi-Vendor & Per-Colorway Shade Matrix
+  updateCheckpoint: (
+    cpId: number,
+    payload: {
+      status?: string;
+      target_date?: string | null;
+      sent_date?: string | null;
+      is_enabled?: boolean;
+      vendor_id?: number | null;
+      clock_mode?: "internal" | "external";
+      external_party?: string;
+      courier_awb?: string;
+      remarks?: string;
+      actor_id?: number;
+    }
+  ) => req<CheckpointItem>(`/api/checkpoints/${cpId}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  uploadCheckpointPhoto: (
+    cpId: number,
+    file: File,
+    opts: {
+      caption?: string;
+      photo_type?: string;
+      courier_awb?: string;
+      capture_source?: string;
+      uploaded_by_id?: number;
+      mark_status?: string;
+    }
+  ) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("caption", opts.caption || "");
+    fd.append("photo_type", opts.photo_type || "dc_photo");
+    fd.append("courier_awb", opts.courier_awb || "");
+    fd.append("capture_source", opts.capture_source || "live_camera");
+    fd.append("uploaded_by_id", String(opts.uploaded_by_id || 0));
+    fd.append("mark_status", opts.mark_status || "");
+    return req<CheckpointItem>(`/api/checkpoints/${cpId}/photos`, { method: "POST", body: fd });
+  },
+  attachCheckpointVendor: (cpId: number, payload: { vendor_id: number; process_label: string; dc_number?: string; notes?: string }) =>
+    req<CheckpointItem>(`/api/checkpoints/${cpId}/vendors`, { method: "POST", body: JSON.stringify(payload) }),
+  removeCheckpointVendor: (cpId: number, cvId: number) =>
+    req<{ removed: boolean }>(`/api/checkpoints/${cpId}/vendors/${cvId}`, { method: "DELETE" }),
+  addColorway: (cpId: number, payload: { color_name: string; pantone_code?: string; notes?: string }) =>
+    req<ColorwayItem>(`/api/checkpoints/${cpId}/colorways`, { method: "POST", body: JSON.stringify(payload) }),
+  updateColorway: (colorwayId: number, payload: { status?: "pending" | "submitted" | "approved" | "rejected"; pantone_code?: string; notes?: string }) =>
+    req<ColorwayItem>(`/api/checkpoints/colorways/${colorwayId}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  submitDelayReason: (cpId: number, payload: { delay_reason_category: string; delay_reason_note: string; revised_eta?: string; actor_id?: number }) =>
+    req<CheckpointItem>(`/api/checkpoints/${cpId}/delay-reason`, { method: "POST", body: JSON.stringify(payload) }),
+  rejectCheckpoint: (cpId: number, payload: { reason: string; new_target_date?: string; actor_id?: number }) =>
+    req<CheckpointItem>(`/api/checkpoints/${cpId}/reject`, { method: "POST", body: JSON.stringify(payload) }),
+  listCheckpointComments: (cpId: number) =>
+    req<{ comments: CheckpointCommentItem[] }>(`/api/checkpoints/${cpId}/comments`),
+  addCheckpointComment: (cpId: number, body: string) =>
+    req<CheckpointCommentItem>(`/api/checkpoints/${cpId}/comments`, {
+      method: "POST",
+      body: JSON.stringify({ body }),
+    }),
+
+  // Team & Person Performance
+  listTeam: (includeInactive = false) => req<{ users: UserItem[] }>(`/api/team?include_inactive=${includeInactive}`),
+  getPersonPerformance: (userId: number) => req<PersonPerformanceData>(`/api/team/${userId}/performance`),
+  hireMember: (payload: { name: string; email: string; password?: string; phone: string; whatsapp_number: string; role: string; manager_id?: number | null; platform: string }) =>
+    req<UserItem>("/api/team", { method: "POST", body: JSON.stringify(payload) }),
+  updateMember: (userId: number, payload: Partial<UserItem>) =>
+    req<UserItem>(`/api/team/${userId}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  setLeaveCover: (userId: number, payload: { on_leave_until?: string | null; cover_user_id?: number | null }) =>
+    req<UserItem>(`/api/team/${userId}/leave-cover`, { method: "POST", body: JSON.stringify(payload) }),
+
+  // Outside Vendors
+  listVendors: (category?: string, q?: string, sortBy = "distance", sortDir = "asc") => {
+    const sp = new URLSearchParams({ sort_by: sortBy, sort_dir: sortDir });
+    if (category && category !== "All") sp.set("category", category);
+    if (q) sp.set("q", q);
+    return req<{ vendors: VendorItem[] }>(`/api/vendors?${sp.toString()}`);
+  },
+  createVendor: (payload: {
+    name: string;
+    category: string;
+    contact_person: string;
+    phone: string;
+    address: string;
+    city: string;
+    distance_km?: number;
+    avg_turnaround_days?: number;
+    google_maps_url?: string;
+    notes?: string;
+  }) => req<VendorItem>("/api/vendors", { method: "POST", body: JSON.stringify(payload) }),
+  updateVendor: (vendorId: number, payload: Partial<VendorItem>) =>
+    req<VendorItem>(`/api/vendors/${vendorId}`, { method: "PATCH", body: JSON.stringify(payload) }),
+
+  // Alert History
+  listNotifications: (channel?: string, recipientId?: number) => {
+    const sp = new URLSearchParams();
+    if (channel) sp.set("channel", channel);
+    if (recipientId) sp.set("recipient_id", String(recipientId));
+    return req<{ logs: NotificationLogItem[] }>(`/api/notifications?${sp.toString()}`);
+  },
+  askReasonNudge: (cpId: number, ownerId?: number, customMessage = "") =>
+    req<{ sent: boolean; recipient: string }>(`/api/notifications/ask-reason/${cpId}`, {
+      method: "POST",
+      body: JSON.stringify({ owner_id: ownerId, custom_message: customMessage }),
+    }),
+  acknowledgeNotification: (logId: number) =>
+    req<{ acknowledged: boolean }>(`/api/notifications/${logId}/acknowledge`, { method: "POST" }),
+  runEscalationSweep: () => req<{ triggered: number; events: unknown[] }>("/api/notifications/run-sweep", { method: "POST" }),
+
+  // Settings & Exports
+  getSettings: () => req<AppSettingsData>("/api/settings"),
+  updateSettings: (payload: Partial<AppSettingsData>) =>
+    req<AppSettingsData>("/api/settings", { method: "PATCH", body: JSON.stringify(payload) }),
+  testImap: (payload: { imap_host: string; imap_port: number; email_username: string; email_password: string }) =>
+    req<{ connected: boolean; message: string }>("/api/settings/test-imap", { method: "POST", body: JSON.stringify(payload) }),
+  pollInbox: () => req<{ polled: boolean; message: string }>("/api/settings/poll-inbox", { method: "POST" }),
+  syncSheets: () =>
+    req<{ excel_synced: boolean; google_sheets_synced: boolean; rows_exported: number; message: string }>("/api/exports/sync-sheets", {
+      method: "POST",
+    }),
+  excelDownloadUrl: () => downloadWithToken("/api/exports/excel"),
+  csvDownloadUrl: () => downloadWithToken("/api/exports/csv"),
+  alertHistoryCsvUrl: () => downloadWithToken("/api/exports/alert-history.csv"),
+  staffScorecardCsvUrl: (userId: number) => downloadWithToken(`/api/exports/staff-report/${userId}.csv`),
+};

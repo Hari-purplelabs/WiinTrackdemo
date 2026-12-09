@@ -1,0 +1,697 @@
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
+from sqlalchemy.orm import Session, selectinload
+
+from app.database import get_db
+from app.models import (
+    AppSettings,
+    Checkpoint,
+    CheckpointHistory,
+    PORevision,
+    PurchaseOrder,
+    Style,
+    User,
+    Vendor,
+)
+from app.routers.styles import serialize_style_checkpoint
+from app.schemas import AddCustomStageRequest, ReassignPORequest, VerifyPORequest
+from app.services.auth import get_current_user, require_manager_or_owner, require_owner
+from app.services.currency import aggregate_currencies, get_fx_rates, to_inr
+from app.services.escalation_engine import (
+    notify_order_assigned,
+    notify_style_reassigned,
+    resolve_effective_assignee_from_map,
+)
+from app.services.pdf_repair import (
+    InvalidPdfDocumentError,
+    PdfPasswordInvalidError,
+    PdfPasswordRequiredError,
+)
+from app.services.po_extractor import UnsupportedDocumentError, extract_po_document
+from app.services.po_factory import create_or_revise_po_from_extraction
+from app.services.sheet_sync import export_excel_in_background
+from app.services.storage import save_uploaded_pdf
+
+router = APIRouter(prefix="/api/orders", tags=["orders"])
+
+
+def serialize_po(
+    po: PurchaseOrder,
+    db: Session,
+    users_map: Optional[Dict[int, User]] = None,
+    vendors_map: Optional[Dict[int, Vendor]] = None,
+) -> Dict[str, Any]:
+    if users_map is None:
+        users_map = {u.id: u for u in db.query(User).all()}
+    if vendors_map is None:
+        vendors_map = {v.id: v for v in db.query(Vendor).all()}
+
+    now = datetime.now(timezone.utc)
+    eff_merch, orig_merch = resolve_effective_assignee_from_map(users_map, po.assigned_merchandiser_id, now)
+    cps = [serialize_style_checkpoint(c, users_map, vendors_map, include_details=True, now=now) for c in po.checkpoints]
+    enabled_cps = [c for c in cps if c["is_enabled"]]
+    completed_cnt = sum(1 for c in enabled_cps if c["status"] == "approved")
+    overdue_cps = [c for c in enabled_cps if c["is_overdue"]]
+    missing_date_cnt = sum(1 for c in enabled_cps if c["missing_date"])
+    silent_risk_cnt = sum(1 for c in enabled_cps if c["is_silent_risk"])
+    max_lag = max((c["lag_hours"] for c in overdue_cps), default=0.0)
+
+    days_to_ship = None
+    if po.earliest_shipment_date:
+        try:
+            ship_dt = datetime.strptime(po.earliest_shipment_date[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            days_to_ship = (ship_dt - now).days
+        except ValueError:
+            pass
+
+    active_styles = [s for s in po.styles if s.deleted_at is None]
+    try:
+        raw_ext = json.loads(po.raw_extracted_json or "{}")
+    except Exception:
+        raw_ext = {}
+
+    return {
+        "id": po.id,
+        "buyer_name": po.buyer_name,
+        "brand_name": po.brand_name,
+        "po_number": po.po_number,
+        "revision_number": po.revision_number,
+        "status": po.status,
+        "document_type": getattr(po, "document_type", "commercial_po") or "commercial_po",
+        "is_rfq": bool(getattr(po, "is_rfq", False)),
+        "order_phase": getattr(po, "order_phase", "") or "",
+        "visual_pages_detected": raw_ext.get("visual_pages_detected") or [],
+        "vision_enrichment_status": raw_ext.get("vision_enrichment_status", "not_needed"),
+        "deleted_at": po.deleted_at.isoformat() if po.deleted_at else None,
+        "order_date": po.order_date,
+        "earliest_shipment_date": po.earliest_shipment_date,
+        "latest_shipment_date": po.latest_shipment_date,
+        "days_to_ship": days_to_ship,
+        "currency": po.currency,
+        "payment_terms": po.payment_terms,
+        "agent_name": po.agent_name,
+        "port_of_loading": po.port_of_loading,
+        "forwarder": po.forwarder,
+        "style_code": po.style_code,
+        "style_name": po.style_name,
+        "styles_count": len(active_styles) or 1,
+        "style_ids": [s.id for s in active_styles],
+        "season": po.season,
+        "hs_code": po.hs_code,
+        "fabric_description": po.fabric_description,
+        "colors": json.loads(po.colors_json or "[]"),
+        "sizes": json.loads(po.sizes_json or "[]"),
+        "total_pieces": po.total_pieces,
+        "total_value": po.total_value,
+        "complexity_weight": po.complexity_weight,
+        "testing_requirements": po.testing_requirements,
+        "packing_and_label_notes": po.packing_and_label_notes,
+        "size_spec_chart": json.loads(po.size_spec_chart_json or "[]"),
+        "penalty_warnings": json.loads(po.penalty_warnings_json or "[]"),
+        "pdf_repair": json.loads(po.pdf_repair_json or "{}"),
+        "is_scanned_pdf": bool(po.is_scanned_pdf),
+        "needs_ocr": bool(po.needs_ocr),
+        "math_checks": json.loads(po.math_checks_json or "[]"),
+        "all_math_passed": po.all_math_passed,
+        "extraction_engine": po.extraction_engine,
+        "confidence": po.confidence,
+        "source_filename": po.source_filename,
+        "email_subject": po.email_subject,
+        "email_body_excerpt": po.email_body_excerpt,
+        "assigned_manager_id": po.assigned_manager_id,
+        "assigned_manager_name": users_map[po.assigned_manager_id].name if po.assigned_manager_id in users_map else None,
+        "assigned_merchandiser_id": po.assigned_merchandiser_id,
+        "assigned_merchandiser_name": users_map[po.assigned_merchandiser_id].name if po.assigned_merchandiser_id in users_map else None,
+        "effective_merchandiser_id": eff_merch.id if eff_merch else None,
+        "effective_merchandiser_name": eff_merch.name if eff_merch else None,
+        "is_covered_on_leave": orig_merch is not None,
+        "verified_at": po.verified_at.isoformat() if po.verified_at else None,
+        "progress_percent": round((completed_cnt / len(enabled_cps)) * 100) if enabled_cps else 0,
+        "completed_checkpoints": completed_cnt,
+        "total_enabled_checkpoints": len(enabled_cps),
+        "overdue_count": len(overdue_cps),
+        "max_lag_hours": max_lag,
+        "missing_date_count": missing_date_cnt,
+        "silent_risk_count": silent_risk_cnt,
+        "sub_pos": [
+            {
+                "id": sp.id,
+                "sub_po_number": sp.sub_po_number,
+                "destination": sp.destination,
+                "shipment_date": sp.shipment_date,
+                "incoterms": sp.incoterms,
+                "forwarder": sp.forwarder,
+                "article_no": sp.article_no,
+                "cartons": sp.cartons,
+                "pcs_per_carton": sp.pcs_per_carton,
+                "total_pieces": sp.total_pieces,
+                "gross_value": sp.gross_value,
+                "net_value": sp.net_value,
+                "unit_price": sp.unit_price,
+                "size_breakup": json.loads(sp.size_breakup_json or "{}"),
+                "notes": sp.notes,
+            }
+            for sp in po.sub_pos
+        ],
+        "checkpoints": cps,
+        "revisions": [
+            {
+                "id": r.id,
+                "from_revision": r.from_revision,
+                "to_revision": r.to_revision,
+                "diffs": json.loads(r.diffs_json or "[]"),
+                "source_filename": r.source_filename,
+                "acknowledged_by_merchandiser": r.acknowledged_by_merchandiser,
+                "acknowledged_by_manager": r.acknowledged_by_manager,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in po.revisions
+        ],
+    }
+
+
+@router.get("/book")
+def order_book(
+    sort_by: str = "delivery_date",
+    sort_dir: str = "asc",
+    q: Optional[str] = None,
+    include_deleted: bool = False,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Order Book with honest multi-currency breakdown (USD / EUR / GBP + INR normalized equivalent)."""
+    cfg = db.query(AppSettings).first()
+    rates = get_fx_rates(cfg)
+    users_map = {u.id: u for u in db.query(User).all()}
+
+    po_q = db.query(PurchaseOrder).options(selectinload(PurchaseOrder.styles), selectinload(PurchaseOrder.sub_pos))
+    if not include_deleted:
+        po_q = po_q.filter(PurchaseOrder.deleted_at.is_(None))
+    orders = po_q.all()
+
+    rows = []
+    for po in orders:
+        styles_list = [
+            {"id": s.id, "style_code": s.style_code, "style_name": s.style_name, "pieces": s.total_pieces}
+            for s in po.styles
+            if s.deleted_at is None
+        ]
+        val_inr = to_inr(po.total_value or 0.0, po.currency, rates)
+        rows.append(
+            {
+                "id": po.id,
+                "buyer_name": po.buyer_name,
+                "brand_name": po.brand_name,
+                "po_number": po.po_number,
+                "status": po.status,
+                "document_type": getattr(po, "document_type", "commercial_po") or "commercial_po",
+                "is_rfq": bool(getattr(po, "is_rfq", False)),
+                "order_phase": getattr(po, "order_phase", "") or "",
+                "deleted_at": po.deleted_at.isoformat() if po.deleted_at else None,
+                "inward_date": po.order_date,
+                "delivery_date": po.earliest_shipment_date,
+                "latest_delivery_date": po.latest_shipment_date,
+                "styles_count": len(styles_list) or 1,
+                "styles": styles_list,
+                "sub_pos_count": len(po.sub_pos),
+                "total_pieces": po.total_pieces,
+                "total_value": round(po.total_value or 0.0, 2),
+                "currency": po.currency or "USD",
+                "value_inr": val_inr,
+                "port_of_loading": po.port_of_loading,
+                "payment_terms": po.payment_terms,
+                "manager_name": users_map[po.assigned_manager_id].name if po.assigned_manager_id in users_map else "Unassigned",
+                "merchandiser_name": users_map[po.assigned_merchandiser_id].name if po.assigned_merchandiser_id in users_map else "Unassigned",
+            }
+        )
+
+    if q:
+        ql = q.strip().lower()
+        rows = [
+            r
+            for r in rows
+            if ql in r["buyer_name"].lower()
+            or ql in r["po_number"].lower()
+            or ql in r["merchandiser_name"].lower()
+            or any(ql in s["style_name"].lower() for s in r["styles"])
+        ]
+
+    rev = sort_dir.lower() == "desc"
+    key_map = {
+        "pieces": lambda r: r["total_pieces"],
+        "value": lambda r: r["value_inr"],  # Compare normalized INR accurately across currencies!
+        "delivery_date": lambda r: r["delivery_date"] or "9999-12-31",
+        "inward_date": lambda r: r["inward_date"] or "0000-01-01",
+        "styles_count": lambda r: r["styles_count"],
+        "buyer": lambda r: r["buyer_name"].lower(),
+    }
+    rows.sort(key=key_map.get(sort_by, key_map["delivery_date"]), reverse=rev)
+
+    confirmed_rows = [r for r in rows if not r.get("is_rfq")]
+    rfq_rows = [r for r in rows if r.get("is_rfq")]
+    curr_agg = aggregate_currencies(((r["currency"], r["total_value"]) for r in confirmed_rows), rates)
+
+    return {
+        "orders": rows,
+        "totals": {
+            "orders": len(confirmed_rows),
+            "styles": sum(r["styles_count"] for r in confirmed_rows),
+            "pieces": sum(r["total_pieces"] for r in confirmed_rows),
+            "rfq_orders": len(rfq_rows),
+            "rfq_pieces": sum(r["total_pieces"] for r in rfq_rows),
+            "by_currency": curr_agg["by_currency"],
+            "total_inr": curr_agg["total_inr"],
+            "fx_rates": curr_agg["fx_rates"],
+        },
+    }
+
+
+@router.get("")
+def list_orders(
+    status: Optional[str] = None,
+    q: Optional[str] = None,
+    merchandiser_id: Optional[int] = None,
+    manager_id: Optional[int] = None,
+    include_deleted: bool = False,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    query = db.query(PurchaseOrder).options(
+        selectinload(PurchaseOrder.styles),
+        selectinload(PurchaseOrder.sub_pos),
+        selectinload(PurchaseOrder.revisions),
+        selectinload(PurchaseOrder.checkpoints).selectinload(Checkpoint.photos),
+        selectinload(PurchaseOrder.checkpoints).selectinload(Checkpoint.history),
+        selectinload(PurchaseOrder.checkpoints).selectinload(Checkpoint.extra_vendors),
+        selectinload(PurchaseOrder.checkpoints).selectinload(Checkpoint.colorways),
+    )
+    if not include_deleted:
+        query = query.filter(PurchaseOrder.deleted_at.is_(None))
+    if status:
+        query = query.filter(PurchaseOrder.status == status)
+    if merchandiser_id:
+        query = query.filter(PurchaseOrder.assigned_merchandiser_id == merchandiser_id)
+    if manager_id:
+        query = query.filter(PurchaseOrder.assigned_manager_id == manager_id)
+    orders = query.order_by(PurchaseOrder.earliest_shipment_date.asc(), PurchaseOrder.id.desc()).all()
+    users_map = {u.id: u for u in db.query(User).all()}
+    vendors_map = {v.id: v for v in db.query(Vendor).all()}
+    serialized = [serialize_po(po, db, users_map, vendors_map) for po in orders]
+
+    if q:
+        ql = q.strip().lower()
+        serialized = [
+            o
+            for o in serialized
+            if ql in o["buyer_name"].lower()
+            or ql in o["po_number"].lower()
+            or ql in o["style_name"].lower()
+            or ql in o["style_code"].lower()
+            or ql in (o["assigned_merchandiser_name"] or "").lower()
+        ]
+    return {"orders": serialized}
+
+
+@router.get("/{po_id}")
+def get_order(
+    po_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    po = db.query(PurchaseOrder).filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None)).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="Purchase Order not found")
+    return serialize_po(po, db)
+
+
+@router.post("/upload")
+async def upload_and_extract_po(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    email_subject: str = Form(""),
+    email_body: str = Form(""),
+    pdf_password: Optional[str] = Form(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+
+    try:
+        clean_bytes, extracted = extract_po_document(
+            raw_bytes,
+            file.filename or "po.pdf",
+            email_subject,
+            email_body,
+            pdf_password=pdf_password,
+        )
+    except PdfPasswordRequiredError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "PDF_PASSWORD_REQUIRED", "message": str(exc)},
+        )
+    except PdfPasswordInvalidError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "PDF_PASSWORD_INVALID", "message": str(exc)},
+        )
+    except (InvalidPdfDocumentError, UnsupportedDocumentError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "UNSUPPORTED_DOCUMENT", "message": str(exc)},
+        )
+
+    stored_path, _ = save_uploaded_pdf(clean_bytes, file.filename or "po.pdf")
+    prev_ids = {p.id for p in db.query(PurchaseOrder.id).all()}
+    po, revision = create_or_revise_po_from_extraction(
+        db,
+        extracted,
+        stored_path,
+        email_subject=email_subject,
+        email_body=email_body,
+        clean_pdf_bytes=clean_bytes,
+    )
+    linked_existing = (po.id in prev_ids) and (revision is None)
+    background_tasks.add_task(export_excel_in_background)
+    return {
+        "order": serialize_po(po, db),
+        "is_revision": revision is not None,
+        "linked_existing_order": linked_existing,
+        "revision_id": revision.id if revision else None,
+        "document_type": extracted.get("document_type", "commercial_po"),
+        "is_rfq": bool(extracted.get("is_rfq", False)),
+        "styles_extracted": len(extracted.get("styles") or []) or 1,
+        "visual_pages_detected": extracted.get("visual_pages_detected") or [],
+        "vision_enrichment_status": extracted.get("vision_enrichment_status", "not_needed"),
+        "pdf_repaired": extracted["pdf_repair"]["was_repaired"],
+        "is_scanned_pdf": extracted.get("is_scanned_pdf", False),
+        "needs_ocr": extracted.get("needs_ocr", False),
+    }
+
+
+@router.post("/{po_id}/verify")
+def verify_and_activate_po(
+    po_id: int,
+    payload: VerifyPORequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_owner),
+):
+    po = db.query(PurchaseOrder).filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None)).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="Purchase Order not found")
+
+    if payload.assigned_manager_id is not None:
+        po.assigned_manager_id = payload.assigned_manager_id
+    if payload.assigned_merchandiser_id is not None:
+        po.assigned_merchandiser_id = payload.assigned_merchandiser_id
+    if payload.fabric_description is not None:
+        po.fabric_description = payload.fabric_description
+    if payload.earliest_shipment_date is not None:
+        po.earliest_shipment_date = payload.earliest_shipment_date
+    if payload.total_pieces is not None:
+        po.total_pieces = payload.total_pieces
+    if payload.total_value is not None:
+        po.total_value = payload.total_value
+    if payload.currency is not None:
+        po.currency = payload.currency.upper()
+
+    for st in po.styles:
+        st.status = "active"
+        if payload.assigned_manager_id is not None:
+            st.assigned_manager_id = payload.assigned_manager_id
+        if payload.assigned_merchandiser_id is not None:
+            st.assigned_merchandiser_id = payload.assigned_merchandiser_id
+        if payload.fabric_description is not None:
+            st.fabric_description = payload.fabric_description
+        if payload.earliest_shipment_date is not None and not st.shipment_date:
+            st.shipment_date = payload.earliest_shipment_date
+        if len(po.styles) == 1:
+            if payload.total_pieces is not None:
+                st.total_pieces = payload.total_pieces
+            if payload.total_value is not None:
+                st.total_value = payload.total_value
+
+    for cp in po.checkpoints:
+        if payload.enabled_checkpoint_keys is not None and cp.is_optional:
+            cp.is_enabled = cp.stage_key in payload.enabled_checkpoint_keys
+        if cp.stage_key in payload.checkpoint_target_dates:
+            val = payload.checkpoint_target_dates[cp.stage_key]
+            cp.target_date = val.strip() if isinstance(val, str) and val.strip() else None
+
+    po.status = "active"
+    po.needs_ocr = False
+    po.verified_by_id = current_user.id
+    po.verified_at = datetime.now(timezone.utc)
+    db.flush()
+    notify_order_assigned(db, po, current_user)
+    db.commit()
+    db.refresh(po)
+    background_tasks.add_task(export_excel_in_background)
+    return serialize_po(po, db)
+
+
+@router.post("/{po_id}/custom-stage")
+def add_custom_stage_to_po(
+    po_id: int,
+    payload: AddCustomStageRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_owner),
+):
+    """
+    Inserts a custom merchandising stage (with optional planned date) at a chosen position
+    (e.g. right after Step 7 -> becomes Step 8!) across the PO and every child Style.
+    """
+    po = (
+        db.query(PurchaseOrder)
+        .options(selectinload(PurchaseOrder.styles).selectinload(Style.checkpoints), selectinload(PurchaseOrder.checkpoints))
+        .filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None))
+        .first()
+    )
+    if not po:
+        raise HTTPException(status_code=404, detail="Purchase Order not found")
+
+    label = payload.stage_label.strip()
+    if not label:
+        raise HTTPException(status_code=422, detail="Custom stage name is required.")
+
+    cleaned_date = (payload.target_date or "").strip()[:10] or None
+    if cleaned_date:
+        try:
+            td = datetime.strptime(cleaned_date, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Planned date must be in YYYY-MM-DD format.")
+        if po.earliest_shipment_date:
+            try:
+                sd = datetime.strptime(po.earliest_shipment_date[:10], "%Y-%m-%d")
+                if td > sd:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Planned date ({cleaned_date}) is after the Handover date ({po.earliest_shipment_date[:10]}).",
+                    )
+            except ValueError:
+                pass
+
+    slug = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")[:28] or "stage"
+    stage_key = f"custom_{slug}_{uuid.uuid4().hex[:4]}"
+    after_key = (payload.after_stage_key or "po_received").strip()
+
+    # Insert into every child Style's checkpoint chain (and PO-level checkpoints if any style_id is None)
+    style_groups: list[tuple[Optional[int], list[Checkpoint]]] = []
+    for st in po.styles:
+        style_groups.append((st.id, sorted(st.checkpoints, key=lambda c: c.sort_order)))
+    po_only = [c for c in po.checkpoints if c.style_id is None]
+    if po_only:
+        style_groups.append((None, sorted(po_only, key=lambda c: c.sort_order)))
+
+    for style_id, cps in style_groups:
+        anchor = next((c for c in cps if c.stage_key == after_key), None)
+        if not anchor and cps:
+            anchor = cps[0]
+        insert_order = (anchor.sort_order + 1) if anchor else len(cps)
+        track = (anchor.track if anchor and anchor.track != "intake" else "initial_sampling")
+        dep_key = anchor.stage_key if anchor else "po_received"
+
+        # Shift all subsequent checkpoints forward by +1 so the custom stage occupies the exact chosen slot!
+        for c in cps:
+            if c.sort_order >= insert_order:
+                c.sort_order += 1
+
+        new_cp = Checkpoint(
+            po_id=po.id,
+            style_id=style_id,
+            stage_key=stage_key,
+            stage_label=label,
+            sort_order=insert_order,
+            track=track,
+            depends_on_json=json.dumps([dep_key]),
+            is_optional=True,
+            is_enabled=True,
+            trigger_reason=f"Custom stage added after {anchor.stage_label if anchor else 'PO Intake'}",
+            supports_rejection_loop=payload.supports_rejection_loop,
+            requires_photo=payload.requires_photo,
+            is_sample_stage=payload.is_sample_stage,
+            suggested_vendor_category="",
+            status="not_started",
+            target_date=cleaned_date,
+        )
+        db.add(new_cp)
+
+        # If inserted before PP Sample (inside Phase 2), let PP Sample also depend on this custom stage!
+        if track in ("initial_sampling", "fabric_prep"):
+            pp = next((c for c in cps if c.stage_key == "pp_sample"), None)
+            if pp:
+                try:
+                    deps = json.loads(pp.depends_on_json or "[]")
+                except Exception:
+                    deps = []
+                if stage_key not in deps:
+                    deps.append(stage_key)
+                    pp.depends_on_json = json.dumps(deps)
+
+    db.commit()
+    db.refresh(po)
+    background_tasks.add_task(export_excel_in_background)
+    return {"stage_key": stage_key, "order": serialize_po(po, db)}
+
+
+@router.delete("/{po_id}/custom-stage/{stage_key}")
+def remove_custom_stage_from_po(
+    po_id: int,
+    stage_key: str,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_owner),
+):
+    if not stage_key.startswith("custom_"):
+        raise HTTPException(status_code=400, detail="Only custom stages can be deleted.")
+    po = db.query(PurchaseOrder).filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None)).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="Purchase Order not found")
+    # Clean dependency references on sibling checkpoints before deleting
+    for cp in db.query(Checkpoint).filter(Checkpoint.po_id == po.id).all():
+        if cp.stage_key == stage_key:
+            db.delete(cp)
+        else:
+            try:
+                deps = json.loads(cp.depends_on_json or "[]")
+            except Exception:
+                deps = []
+            if stage_key in deps:
+                cp.depends_on_json = json.dumps([d for d in deps if d != stage_key])
+    db.commit()
+    db.refresh(po)
+    background_tasks.add_task(export_excel_in_background)
+    return {"removed": True, "order": serialize_po(po, db)}
+
+
+@router.delete("/{po_id}")
+def soft_delete_po(
+    po_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_owner),
+):
+    """Owner-only soft-delete with clean undo/restore capability."""
+    po = db.query(PurchaseOrder).filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None)).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="Purchase Order not found")
+    now = datetime.now(timezone.utc)
+    po.deleted_at = now
+    for st in po.styles:
+        st.deleted_at = now
+    db.commit()
+    background_tasks.add_task(export_excel_in_background)
+    return {"deleted": True, "po_id": po.id, "can_restore": True}
+
+
+@router.post("/{po_id}/restore")
+def restore_po(
+    po_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_owner),
+):
+    po = db.query(PurchaseOrder).filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_not(None)).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="Deleted Purchase Order not found")
+    po.deleted_at = None
+    for st in po.styles:
+        st.deleted_at = None
+    db.commit()
+    background_tasks.add_task(export_excel_in_background)
+    return {"restored": True, "po_id": po.id}
+
+
+@router.post("/{po_id}/reassign")
+def reassign_po(
+    po_id: int,
+    payload: ReassignPORequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_owner),
+):
+    po = db.query(PurchaseOrder).filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None)).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="Purchase Order not found")
+
+    old_merch = po.assigned_merchandiser_id
+    if payload.assigned_manager_id is not None:
+        po.assigned_manager_id = payload.assigned_manager_id
+    if payload.assigned_merchandiser_id is not None:
+        po.assigned_merchandiser_id = payload.assigned_merchandiser_id
+
+    for st in po.styles:
+        if payload.assigned_manager_id is not None:
+            st.assigned_manager_id = payload.assigned_manager_id
+        if payload.assigned_merchandiser_id is not None:
+            st.assigned_merchandiser_id = payload.assigned_merchandiser_id
+
+    first_cp = po.checkpoints[0] if po.checkpoints else None
+    if first_cp:
+        db.add(
+            CheckpointHistory(
+                checkpoint_id=first_cp.id,
+                po_id=po.id,
+                actor_id=current_user.id,
+                action_type="reassigned",
+                note=payload.note or f"Reassigned merchandiser #{old_merch} -> #{po.assigned_merchandiser_id}",
+            )
+        )
+    if payload.assigned_merchandiser_id is not None and payload.assigned_merchandiser_id != old_merch:
+        for st in po.styles:
+            if st.deleted_at is None:
+                notify_style_reassigned(db, st, payload.assigned_merchandiser_id, current_user, payload.note or "")
+    db.commit()
+    db.refresh(po)
+    background_tasks.add_task(export_excel_in_background)
+    return serialize_po(po, db)
+
+
+@router.post("/{po_id}/revisions/{rev_id}/acknowledge")
+def acknowledge_revision(
+    po_id: int,
+    rev_id: int,
+    role: str = "merchandiser",
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    rev = db.query(PORevision).filter(PORevision.id == rev_id, PORevision.po_id == po_id).first()
+    if not rev:
+        raise HTTPException(status_code=404, detail="Revision not found")
+    if role == "manager" or current_user.role in ("manager", "owner"):
+        rev.acknowledged_by_manager = True
+    else:
+        rev.acknowledged_by_merchandiser = True
+    rev.acknowledged_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"acknowledged": True, "revision_id": rev.id}

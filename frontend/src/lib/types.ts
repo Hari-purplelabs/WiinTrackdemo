@@ -1,0 +1,660 @@
+export interface AuthUser {
+  id: number;
+  name: string;
+  email: string;
+  phone: string;
+  role: "owner" | "manager" | "merchandiser";
+  manager_id: number | null;
+  platform: string;
+  push_permission_status: string;
+}
+
+export interface VendorBrief {
+  id: number;
+  name: string;
+  category: string;
+  contact_person: string;
+  phone: string;
+  address: string;
+  city: string;
+  distance_km?: number;
+  avg_turnaround_days?: number;
+  google_maps_url: string;
+}
+
+export interface VendorItem extends VendorBrief {
+  whatsapp_number: string;
+  distance_km: number;
+  avg_turnaround_days: number;
+  past_orders_count: number;
+  past_orders: Array<{ buyer: string; po_number: string; style_name: string; date: string }>;
+  active_styles: Array<{ style_id: number; buyer_name: string; style_name: string; po_number: string }>;
+  notes: string;
+  active: boolean;
+}
+
+export interface UserItem {
+  id: number;
+  name: string;
+  email: string;
+  phone: string;
+  whatsapp_number: string;
+  role: "owner" | "manager" | "merchandiser";
+  manager_id: number | null;
+  manager_name: string | null;
+  active: boolean;
+  platform: string;
+  push_permission_status: string;
+  battery_saver_warning: boolean;
+  last_heartbeat_at: string | null;
+  on_leave: boolean;
+  on_leave_until: string | null;
+  cover_user_id: number | null;
+  cover_user_name: string | null;
+  active_orders_count: number;
+  active_styles_count: number;
+  overdue_count: number;
+  weighted_load: number;
+  on_time_rate_pct: number;
+}
+
+export interface TimelineStepMini {
+  id: number;
+  step_no: number;
+  stage_key: string;
+  stage_label: string;
+  track?: string;
+  step_state?: "completed" | "current" | "locked";
+  status: string;
+  target_date: string | null;
+  completed_at?: string | null;
+  lag_hours?: number;
+  timing_label: string;
+  color: "green" | "red" | "orange" | "amber" | "neutral";
+  is_current: boolean;
+  photo_count: number;
+  vendor_name: string | null;
+}
+
+export interface ExtraVendorItem {
+  id: number;
+  vendor_id: number;
+  process_label: string;
+  dc_number: string;
+  notes: string;
+  vendor: VendorBrief | null;
+}
+
+export interface ColorwayItem {
+  id: number;
+  color_name: string;
+  pantone_code: string;
+  round_number: number;
+  status: "pending" | "submitted" | "approved" | "rejected";
+  notes: string;
+  photo_url?: string;
+  updated_at?: string | null;
+}
+
+export interface CheckpointPhotoItem {
+  id: number;
+  public_url: string;
+  original_filename: string;
+  capture_source: string;
+  photo_type?: string;
+  caption: string;
+  courier_awb: string;
+  revision_round: number;
+  uploaded_by_name: string;
+  uploaded_at: string | null;
+}
+
+export interface CheckpointHistoryItem {
+  id: number;
+  action_type: string;
+  old_status: string;
+  new_status: string;
+  revision_round: number;
+  note: string;
+  actor_name: string;
+  cover_for_name: string | null;
+  created_at: string | null;
+}
+
+export interface CheckpointCommentItem {
+  id: number;
+  checkpoint_id: number;
+  body: string;
+  author_id: number;
+  author_name: string;
+  author_role: "owner" | "manager" | "merchandiser" | string;
+  author_role_label: string;
+  created_at: string | null;
+}
+
+export interface InputReadinessItem {
+  status: "recd" | "pending" | "test_copy" | "na" | string;
+  note: string;
+}
+
+export interface StyleInputsReadiness {
+  po: InputReadinessItem;
+  pdm: InputReadinessItem;
+  artwork: InputReadinessItem;
+  main_label: InputReadinessItem;
+  trims_details: InputReadinessItem;
+}
+
+export interface CheckpointItem {
+  id: number;
+  po_id: number;
+  style_id?: number | null;
+  stage_key: string;
+  stage_label: string;
+  sort_order: number;
+  track?: string;
+  depends_on?: string[];
+  is_optional: boolean;
+  is_enabled: boolean;
+  trigger_reason: string;
+  supports_rejection_loop: boolean;
+  requires_photo: boolean;
+  is_sample_stage?: boolean;
+  suggested_vendor_category?: string;
+  vendor_id?: number | null;
+  vendor?: VendorBrief | null;
+  extra_vendors?: ExtraVendorItem[];
+  colorways?: ColorwayItem[];
+  status: string;
+  clock_mode: "internal" | "external";
+  external_party: string;
+  target_date: string | null;
+  sent_at?: string | null;
+  missing_date: boolean;
+  lag_hours: number;
+  timing_label: string;
+  timeline_color: "green" | "red" | "orange" | "amber" | "neutral";
+  step_state?: "completed" | "current" | "locked";
+  locked_reason?: string;
+  blocking_stages?: string[];
+  is_overdue: boolean;
+  is_silent_risk: boolean;
+  started_at: string | null;
+  completed_at: string | null;
+  completed_by_name: string | null;
+  revision_round: number;
+  courier_awb: string;
+  remarks: string;
+  delay_reason_category: string;
+  delay_reason_note: string;
+  revised_eta: string | null;
+  owner_asked_reason_at: string | null;
+  photo_count: number;
+  comment_count?: number;
+  photos: CheckpointPhotoItem[];
+  history: CheckpointHistoryItem[];
+  comments?: CheckpointCommentItem[];
+}
+
+export interface StyleItem {
+  id: number;
+  po_id: number;
+  buyer_name: string;
+  brand_name: string;
+  po_number: string;
+  revision_number: string;
+  order_date: string | null;
+  shipment_date: string | null;
+  days_to_ship: number | null;
+  currency: string;
+  style_code: string;
+  style_name: string;
+  season?: string;
+  pdm_number?: string;
+  department?: string;
+  wgr?: string;
+  licensor?: string;
+  license_name?: string;
+  fob_price?: number;
+  document_type?: string;
+  is_rfq?: boolean;
+  spec_status?: "complete" | "sketch_only" | "artwork_only" | "rfq" | string;
+  sample_size?: string;
+  photo_size?: string;
+  components?: Array<{
+    component_name: string;
+    sap_article_no?: string;
+    pdm_key?: string;
+    tech_code?: string;
+    fabric?: string;
+    secondary_fabrics?: string[];
+    dye_methods?: string[];
+    wash?: string;
+    prints_and_art?: string[];
+    trims_and_labels?: string[];
+    color_spec?: string;
+    is_aop?: boolean;
+  }>;
+  trims_bom?: Array<{
+    code?: string;
+    category?: string;
+    description: string;
+    position?: string;
+    notes?: string;
+  }>;
+  compliance_checklist?: Array<{
+    code?: string;
+    title: string;
+    detail?: string;
+    severity?: string;
+  }>;
+  artwork_specs?: Array<{
+    combo?: string;
+    body_color?: string;
+    body_pantone?: string;
+    print_type?: string;
+    print_colors?: Array<{ color_name: string; pantone_code?: string; role?: string }>;
+    embellishment?: string;
+    notes?: string;
+  }>;
+  revision_comments?: string[];
+  inputs_readiness?: StyleInputsReadiness;
+  pending_inputs_count?: number;
+  merchandising_handoff_ready?: boolean;
+  fabric_description: string;
+  colors: string[];
+  sizes: string[];
+  total_pieces: number;
+  total_value: number;
+  status: string;
+  pinned: boolean;
+  thumbnail_url: string;
+  tech_pack_filename?: string;
+  tech_pack_url?: string;
+  tech_pack_notes?: string;
+  assigned_manager_id: number | null;
+  assigned_manager_name: string | null;
+  assigned_merchandiser_id: number | null;
+  assigned_merchandiser_name: string | null;
+  effective_merchandiser_id: number | null;
+  effective_merchandiser_name: string | null;
+  effective_merchandiser_phone?: string;
+  effective_merchandiser_whatsapp?: string;
+  effective_merchandiser_email?: string;
+  is_covered_on_leave: boolean;
+  progress_percent: number;
+  completed_steps: number;
+  total_steps: number;
+  active_parallel_count?: number;
+  current_step_index: number;
+  current_step_label: string;
+  current_step_id: number | null;
+  planning_complete?: boolean;
+  needs_planning?: boolean;
+  missing_plan_stages?: Array<{ id: number; stage_key: string; stage_label: string; track: string }>;
+  schedule_state: "on_time" | "late" | "attention" | "waiting";
+  schedule_summary: string;
+  max_lag_hours: number;
+  overdue_count: number;
+  missing_dates_count: number;
+  timeline_steps: TimelineStepMini[];
+  checkpoints?: CheckpointItem[];
+  payment_terms?: string;
+  agent_name?: string;
+  port_of_loading?: string;
+  forwarder?: string;
+  hs_code?: string;
+  testing_requirements?: string;
+  packing_and_label_notes?: string;
+  size_spec_chart?: Record<string, string>[];
+  penalty_warnings?: { severity: string; title: string; clause: string }[];
+  pdf_repair?: { was_repaired?: boolean; actions_taken?: string[] };
+  sub_pos?: Array<{
+    id: number;
+    sub_po_number: string;
+    destination: string;
+    shipment_date: string | null;
+    incoterms: string;
+    forwarder: string;
+    cartons: number;
+    total_pieces: number;
+    net_value: number;
+    notes: string;
+  }>;
+  revisions?: Array<{
+    id: number;
+    from_revision: string;
+    to_revision: string;
+    diffs: { field: string; label: string; old_value: unknown; new_value: unknown; severity: string }[];
+    source_filename: string;
+    acknowledged_by_merchandiser: boolean;
+    created_at: string | null;
+  }>;
+}
+
+export interface PurchaseOrderItem {
+  id: number;
+  buyer_name: string;
+  brand_name: string;
+  po_number: string;
+  revision_number: string;
+  status: string;
+  document_type?: string;
+  is_rfq?: boolean;
+  order_phase?: string;
+  visual_pages_detected?: Array<{ page_number: number; reason: string }>;
+  vision_enrichment_status?: string;
+  order_date: string | null;
+  earliest_shipment_date: string | null;
+  latest_shipment_date: string | null;
+  currency: string;
+  style_code: string;
+  style_name: string;
+  styles_count: number;
+  style_ids: number[];
+  fabric_description: string;
+  colors: string[];
+  sizes: string[];
+  total_pieces: number;
+  total_value: number;
+  is_scanned_pdf?: boolean;
+  needs_ocr?: boolean;
+  penalty_warnings: { severity: string; title: string; clause: string }[];
+  pdf_repair: { was_repaired?: boolean; actions_taken?: string[] };
+  math_checks: { name: string; passed: boolean; detail: string }[];
+  all_math_passed: boolean;
+  extraction_engine: string;
+  source_filename: string;
+  assigned_manager_id: number | null;
+  assigned_manager_name: string | null;
+  assigned_merchandiser_id: number | null;
+  assigned_merchandiser_name: string | null;
+  sub_pos: Array<{
+    id: number;
+    sub_po_number: string;
+    destination: string;
+    shipment_date: string | null;
+    total_pieces: number;
+    net_value: number;
+    notes: string;
+  }>;
+  checkpoints: CheckpointItem[];
+}
+
+export interface OrderBookRow {
+  id: number;
+  buyer_name: string;
+  brand_name: string;
+  po_number: string;
+  status: string;
+  document_type?: string;
+  is_rfq?: boolean;
+  order_phase?: string;
+  inward_date: string | null;
+  delivery_date: string | null;
+  latest_delivery_date: string | null;
+  styles_count: number;
+  styles: Array<{ id: number; style_code: string; style_name: string; pieces: number }>;
+  sub_pos_count: number;
+  total_pieces: number;
+  total_value: number;
+  currency: string;
+  value_inr: number;
+  port_of_loading: string;
+  payment_terms: string;
+  manager_name: string;
+  merchandiser_name: string;
+}
+
+export interface SchedulerStatus {
+  running: boolean;
+  interval_seconds: number;
+  ticks_completed: number;
+  last_tick_at: string | null;
+  last_sweep_triggered: number;
+  last_inbox_checked_at: string | null;
+  last_morning_brief_date: string | null;
+  last_error: string | null;
+}
+
+export interface UpcomingDeadlineItem {
+  style_id: number;
+  checkpoint_id: number;
+  buyer_name: string;
+  style_name: string;
+  stage_label: string;
+  target_date: string;
+  timing_label: string;
+  urgency: "overdue" | "today" | "next_3_days" | "this_week";
+  hours_until: number;
+  person_name: string;
+  vendor_name?: string | null;
+  is_late: boolean;
+}
+
+export interface AnalyticsData {
+  summary: {
+    active_styles: number;
+    cleared_styles?: number;
+    total_orders: number;
+    rfq_inquiries_count?: number;
+    rfq_pieces?: number;
+    pending_pos: number;
+    pending_pieces?: number;
+    total_pieces: number;
+    totals_by_currency: Record<string, number>;
+    total_value_inr: number;
+    at_risk_by_currency: Record<string, number>;
+    at_risk_value_inr: number;
+    fx_rates: Record<string, number>;
+    on_time_styles: number;
+    late_styles: number;
+    attention_styles: number;
+    waiting_styles: number;
+    needs_attention_styles?: number;
+    rejected_shades_count?: number;
+    missing_dates_styles?: number;
+    vendors_count: number;
+  };
+  schedule_health: { on_time: number; late: number; attention: number; waiting: number };
+  upcoming_deadlines?: UpcomingDeadlineItem[];
+  stage_bottlenecks?: Array<{ stage_key: string; stage_label: string; active_count: number; late_count: number }>;
+  vendor_workload?: Array<{ vendor_name: string; active_steps: number; late_steps: number }>;
+  by_buyer: Array<{
+    buyer_name: string;
+    orders: number;
+    styles: number;
+    pieces: number;
+    value_inr: number;
+    by_currency: Record<string, number>;
+  }>;
+  monthly_shipments: Array<{
+    month_key: string;
+    label: string;
+    pieces: number;
+    value_inr: number;
+    by_currency: Record<string, number>;
+  }>;
+  team_performance: Array<{
+    user_id: number;
+    name: string;
+    active_styles: number;
+    timely_count: number;
+    late_past: number;
+    overdue_now: number;
+    on_time_rate_pct: number;
+    push_ok: boolean;
+  }>;
+  top_delays: Array<{
+    style_id: number;
+    po_id: number;
+    checkpoint_id: number;
+    buyer_name: string;
+    style_name: string;
+    stage_label: string;
+    timing_label: string;
+    person_name: string;
+    value: number;
+    currency: string;
+  }>;
+  push_off_users: Array<{ user_id: number; name: string; role: string; platform: string }>;
+  scheduler?: SchedulerStatus;
+}
+
+export interface PersonPerformanceData {
+  user: {
+    id: number;
+    name: string;
+    email: string;
+    phone: string;
+    role: string;
+    manager_name: string | null;
+    platform: string;
+    push_permission_status: string;
+    on_leave: boolean;
+    cover_user_name: string | null;
+  };
+  summary: {
+    orders_count: number;
+    active_orders_count: number;
+    styles_count: number;
+    active_styles_count: number;
+    completed_early: number;
+    completed_on_time: number;
+    timely_actions: number;
+    completed_late_past: number;
+    currently_overdue: number;
+    on_time_rate_pct: number;
+  };
+  trend: Array<{ month: string; early: number; on_time: number; late: number }>;
+  buyers: Array<{
+    buyer_name: string;
+    styles_count: number;
+    total_pieces: number;
+    total_value: number;
+    currency?: string;
+    styles: StyleItem[];
+  }>;
+  styles: StyleItem[];
+  direct_reports: Array<{ id: number; name: string; push_permission_status: string }>;
+}
+
+export interface NotificationLogItem {
+  id: number;
+  po_id: number | null;
+  style_id?: number | null;
+  style_name?: string | null;
+  po_number: string | null;
+  buyer_name: string | null;
+  checkpoint_id: number | null;
+  recipient_id: number;
+  recipient_name: string;
+  recipient_role: string;
+  channel: "app_push" | "whatsapp" | "email" | "voice_call";
+  escalation_level: number;
+  event_type: string;
+  title: string;
+  message_body: string;
+  delivery_status: string;
+  delivery_mode?: string;
+  provider_message_id: string;
+  sent_at: string | null;
+  delivered_at: string | null;
+  read_at: string | null;
+  acknowledged_at: string | null;
+  call_duration_seconds: number | null;
+  keypad_confirmed: boolean;
+  device_info: string;
+}
+
+export interface AppSettingsData {
+  company_name: string;
+  company_domain: string;
+  app_push_hours: number;
+  whatsapp_reminder_hours: number;
+  overdue_wa_email_hours: number;
+  voice_call_hours: number;
+  silent_risk_warning_hours: number;
+  external_followup_hours: number;
+  owner_instant_critical: boolean;
+  owner_notify_on_completion: boolean;
+  owner_digest_times: string;
+  morning_brief_time: string;
+  mandatory_photo_checkpoints: boolean;
+  live_camera_only: boolean;
+  scheduler_enabled?: boolean;
+  fx_usd_inr?: number;
+  fx_eur_inr?: number;
+  fx_gbp_inr?: number;
+  custom_checkpoints: Array<{ key: string; label: string; supports_rejection_loop: boolean; requires_photo: boolean; default_enabled: boolean }>;
+  vendor_categories: string[];
+  integrations: Record<string, string | number | boolean>;
+  scheduler?: SchedulerStatus;
+}
+
+export interface StaffTaskCard {
+  style_id: number;
+  po_id: number;
+  buyer_name: string;
+  po_number: string;
+  style_name: string;
+  thumbnail_url: string;
+  total_pieces: number;
+  shipment_date: string | null;
+  is_covered_on_leave: boolean;
+  original_merchandiser_name: string | null;
+  step_index: number;
+  total_steps: number;
+  checkpoint: CheckpointItem;
+}
+
+export interface StaffPlanningTask {
+  style_id: number;
+  po_id: number;
+  buyer_name: string;
+  po_number: string;
+  style_name: string;
+  thumbnail_url: string;
+  total_pieces: number;
+  shipment_date: string | null;
+  is_covered_on_leave: boolean;
+  original_merchandiser_name: string | null;
+  missing_count: number;
+  total_steps: number;
+}
+
+export interface StaffWorkspaceData {
+  user: {
+    id: number;
+    name: string;
+    role: string;
+    email: string;
+    phone: string;
+    platform: string;
+    push_permission_status: string;
+    on_time_rate_pct: number;
+    completed_early: number;
+    completed_on_time: number;
+    completed_late_past: number;
+  } | null;
+  planning_tasks?: StaffPlanningTask[];
+  behind_tasks: StaffTaskCard[];
+  active_tasks: StaffTaskCard[];
+  waiting_tasks: StaffTaskCard[];
+  recent_completed: StaffTaskCard[];
+  my_styles: StyleItem[];
+  my_alerts: Array<{
+    id: number;
+    po_id: number | null;
+    style_id?: number | null;
+    checkpoint_id: number | null;
+    channel: string;
+    event_type: string;
+    title: string;
+    message_body: string;
+    delivery_status: string;
+    delivery_mode?: string;
+    sent_at: string | null;
+    acknowledged_at: string | null;
+  }>;
+}

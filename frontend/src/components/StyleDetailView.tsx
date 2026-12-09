@@ -1,0 +1,2129 @@
+"use client";
+
+import React, { useEffect, useState } from "react";
+import {
+  ArrowLeft,
+  CalendarClock,
+  Camera,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  FileText,
+  FileUp,
+  Lock,
+  MapPin,
+  Maximize2,
+  MessageCircle,
+  MessageSquare,
+  Mic,
+  Navigation,
+  Palette,
+  Phone,
+  Pin,
+  Plus,
+  RotateCcw,
+  Send,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
+import type { AppSettingsData, CheckpointItem, ColorwayItem, StyleItem, VendorItem } from "@/lib/types";
+import { api, mediaUrl } from "@/lib/api";
+import { formatMoney, formatUnitPrice } from "@/lib/currency";
+import { startVoiceDictation } from "@/lib/native";
+import TimelineBar from "@/components/TimelineBar";
+
+interface Props {
+  styleId: number;
+  actorId: number;
+  canManage?: boolean;
+  vendors: VendorItem[];
+  settings: AppSettingsData | null;
+  backLabel?: string;
+  onBack: () => void;
+  onRefreshParent: () => void;
+}
+
+const DELAY_REASONS = [
+  "Yarn Mill Delay",
+  "Dyeing Shade Re-dip",
+  "Printing / Embroidery Backlog",
+  "Testing Lab Queue",
+  "Buyer Spec / Artwork Change",
+  "Trims & Labels Delay",
+  "Internal Backlog",
+  "Other",
+];
+
+function formatDateNice(iso: string | null): string {
+  if (!iso) return "Not set";
+  try {
+    return new Date(iso.slice(0, 10) + "T00:00:00").toLocaleDateString("en-GB", {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+    });
+  } catch {
+    return iso;
+  }
+}
+
+function formatCommentTime(iso: string | null): string {
+  if (!iso) return "";
+  try {
+    const dt = new Date(/(?:Z|[+-]\d{2}:?\d{2})$/.test(iso) ? iso : `${iso}Z`);
+    return (
+      dt.toLocaleString("en-GB", {
+        timeZone: "Asia/Kolkata",
+        day: "numeric",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      }) + " IST"
+    );
+  } catch {
+    return iso;
+  }
+}
+
+function cleanPhoneDigits(raw?: string): string {
+  return (raw || "").replace(/[^0-9]/g, "");
+}
+
+export default function StyleDetailView({
+  styleId,
+  actorId,
+  canManage = true,
+  vendors,
+  settings,
+  backLabel = "Back to Styles",
+  onBack,
+  onRefreshParent,
+}: Props) {
+  const [style, setStyle] = useState<StyleItem | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [completedSectionOpen, setCompletedSectionOpen] = useState(false);
+  const [expandedDoneId, setExpandedDoneId] = useState<number | null>(null);
+  const [activePanel, setActivePanel] = useState<{ cpId: number; kind: "photo" | "delay" | "reject" | "note" | "add_vendor" } | null>(null);
+  const [showOrderDetails, setShowOrderDetails] = useState(false);
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [uploadingTechPack, setUploadingTechPack] = useState(false);
+
+  // Step 0.5 Planned Dates Gate / Batch Date Planner state
+  const [plannerOpen, setPlannerOpen] = useState(false);
+  const [planDraft, setPlanDraft] = useState<Record<string, string>>({});
+  const [planNaKeys, setPlanNaKeys] = useState<string[]>([]);
+  const [suggestingPlan, setSuggestingPlan] = useState(false);
+  const [savingPlan, setSavingPlan] = useState(false);
+
+  // Floating Quick-Contact Message Popover
+  const [msgPopoverOpen, setMsgPopoverOpen] = useState(false);
+  const [directMsg, setDirectMsg] = useState("");
+  const [sendingMsg, setSendingMsg] = useState(false);
+
+  // Buyer Input Readiness quick-note editor
+  const [editingInputKey, setEditingInputKey] = useState<string | null>(null);
+  const [inputNoteDraft, setInputNoteDraft] = useState("");
+
+  // Form states
+  const [photoType, setPhotoType] = useState("dc_photo");
+  const [photoCaption, setPhotoCaption] = useState("");
+  const [photoAwb, setPhotoAwb] = useState("");
+  const [delayCat, setDelayCat] = useState(DELAY_REASONS[0]);
+  const [delayNote, setDelayNote] = useState("");
+  const [delayEta, setDelayEta] = useState("");
+  const [rejectReason, setRejectReason] = useState("");
+  const [rejectDate, setRejectDate] = useState("");
+  const [remarkText, setRemarkText] = useState("");
+  const [voiceLang, setVoiceLang] = useState<"en-IN" | "ta-IN">("en-IN");
+
+  // Extra vendor attach state
+  const [extraVendorId, setExtraVendorId] = useState<string>("");
+  const [extraProcessLabel, setExtraProcessLabel] = useState("");
+  const [extraDcNumber, setExtraDcNumber] = useState("");
+
+  // Add colorway state
+  const [newColorName, setNewColorName] = useState("");
+  const [newPantone, setNewPantone] = useState("");
+
+  // Open collaborative comments per step (CEO / Manager / Merchandiser)
+  const [commentDrafts, setCommentDrafts] = useState<Record<number, string>>({});
+  const [postingCommentId, setPostingCommentId] = useState<number | null>(null);
+  const [openCommentsIds, setOpenCommentsIds] = useState<Record<number, boolean>>({});
+
+  const load = async () => {
+    try {
+      const data = await api.getStyle(styleId);
+      setStyle(data);
+      const initDraft: Record<string, string> = {};
+      const initNa: string[] = [];
+      for (const c of data.checkpoints || []) {
+        if (!c.is_enabled || c.stage_key === "po_received") continue;
+        initDraft[c.stage_key] = c.target_date ? c.target_date.slice(0, 10) : "";
+        if (c.status === "not_applicable") initNa.push(c.stage_key);
+      }
+      setPlanDraft(initDraft);
+      setPlanNaKeys(initNa);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    setLoading(true);
+    load();
+  }, [styleId]);
+
+  const flash = (kind: "ok" | "err", text: string) => {
+    setNotice({ kind, text });
+    setTimeout(() => setNotice(null), 5000);
+  };
+
+  if (loading || !style) {
+    return <div className="py-20 text-center text-sm text-[#6B6860]">Loading style...</div>;
+  }
+
+  const enabledSteps = (style.checkpoints || []).filter((c) => c.is_enabled);
+  const completedSteps = enabledSteps.filter((c) => c.step_state === "completed");
+  const currentSteps = enabledSteps.filter((c) => c.step_state === "current");
+  const lockedSteps = enabledSteps.filter((c) => c.step_state === "locked");
+  const primaryCurrent = currentSteps[0] || null;
+
+  const staffName = style.effective_merchandiser_name || "Unassigned";
+  const staffPhone = style.effective_merchandiser_phone || "";
+  const staffWaDigits = cleanPhoneDigits(style.effective_merchandiser_whatsapp || staffPhone);
+  const waText = encodeURIComponent(
+    `Hi ${staffName.split(" ")[0]}, quick check on ${style.buyer_name} — ${style.style_name} (PO ${style.po_number}), currently at ${
+      primaryCurrent ? primaryCurrent.stage_label : "final review"
+    }.`
+  );
+
+  const handleThumbReplace = async (file: File | null) => {
+    if (!file) return;
+    await api.uploadStyleThumbnail(style.id, file);
+    flash("ok", "Style photo updated.");
+    await load();
+    onRefreshParent();
+  };
+
+  const handleTechPackUpload = async (file: File | null) => {
+    if (!file) return;
+    setUploadingTechPack(true);
+    try {
+      const res = await api.uploadStyleTechPack(style.id, file);
+      flash("ok", `Tech Pack '${res.tech_pack_filename}' attached & specs merged.`);
+      await load();
+      onRefreshParent();
+    } catch (e) {
+      flash("err", String(e).replace(/^ApiError:\s*|^Error:\s*/i, ""));
+    } finally {
+      setUploadingTechPack(false);
+    }
+  };
+
+  const handlePin = async () => {
+    await api.updateStyle(style.id, { pinned: !style.pinned });
+    await load();
+    onRefreshParent();
+  };
+
+  const handleDateChange = async (cp: CheckpointItem, val: string) => {
+    try {
+      await api.updateCheckpoint(cp.id, { target_date: val || null, actor_id: actorId });
+      flash("ok", `Updated planned date for ${cp.stage_label}.`);
+      await load();
+      onRefreshParent();
+    } catch (e) {
+      flash("err", String(e).replace(/^ApiError:\s*|^Error:\s*/i, ""));
+    }
+  };
+
+  const handleMarkSampleSent = async (cp: CheckpointItem) => {
+    try {
+      await api.updateCheckpoint(cp.id, {
+        status: "waiting_external",
+        clock_mode: "external",
+        external_party: cp.stage_key === "testing_sample" ? cp.vendor?.name || "Testing Lab" : style.licensor || style.buyer_name,
+        actor_id: actorId,
+      });
+      flash("ok", `${cp.stage_label} marked SENT — now waiting on buyer/lab approval.`);
+      await load();
+      onRefreshParent();
+    } catch (e) {
+      flash("err", String(e).replace(/^ApiError:\s*|^Error:\s*/i, ""));
+    }
+  };
+
+  const handleMarkAwDetails = async (cp: CheckpointItem) => {
+    await api.updateCheckpoint(cp.id, {
+      status: cp.status === "awaiting_details" ? "in_progress" : "awaiting_details",
+      clock_mode: cp.status === "awaiting_details" ? "internal" : "external",
+      external_party: cp.status === "awaiting_details" ? "" : `${style.licensor || style.buyer_name} (A/W Details)`,
+      actor_id: actorId,
+    });
+    flash("ok", cp.status === "awaiting_details" ? "Resumed internal schedule." : `${cp.stage_label} marked A/W Details (internal clock paused).`);
+    await load();
+    onRefreshParent();
+  };
+
+  const handleMarkNotApplicable = async (cp: CheckpointItem) => {
+    await api.updateCheckpoint(cp.id, {
+      status: "not_applicable",
+      remarks: cp.remarks || "Marked N/A for this style.",
+      actor_id: actorId,
+    });
+    flash("ok", `${cp.stage_label} marked N/A (downstream gates unblocked).`);
+    await load();
+    onRefreshParent();
+  };
+
+  const handleCycleInputStatus = async (key: "po" | "pdm" | "artwork" | "main_label" | "trims_details") => {
+    const curr = style.inputs_readiness?.[key] || { status: "recd", note: "" };
+    const order = key === "po" ? ["recd", "pending", "test_copy"] : ["recd", "pending", "na"];
+    const nextStatus = order[(order.indexOf(curr.status) + 1) % order.length];
+    await api.updateStyleInputs(style.id, { [key]: { status: nextStatus, note: curr.note } });
+    flash("ok", `Updated ${key.replace("_", " ").toUpperCase()} status to ${nextStatus.replace("_", " ").toUpperCase()}.`);
+    await load();
+    onRefreshParent();
+  };
+
+  const handleSaveInputNote = async (key: string) => {
+    const curr = (style.inputs_readiness as Record<string, { status: string; note: string }> | undefined)?.[key] || { status: "pending", note: "" };
+    await api.updateStyleInputs(style.id, { [key]: { status: curr.status, note: inputNoteDraft.trim() } });
+    setEditingInputKey(null);
+    setInputNoteDraft("");
+    flash("ok", "Saved buyer input note.");
+    await load();
+  };
+
+  const handleHandoffProduction = async () => {
+    await api.updateStyle(style.id, { status: "cleared_for_mass_prod", actor_id: actorId, note: "Test sample sent — handed off to Mass Production." });
+    flash("ok", "Style handed off to Mass Production!");
+    await load();
+    onRefreshParent();
+  };
+
+  const handleVendorChange = async (cp: CheckpointItem, vendorIdStr: string) => {
+    const vid = vendorIdStr ? Number(vendorIdStr) : 0;
+    await api.updateCheckpoint(cp.id, { vendor_id: vid, actor_id: actorId });
+    flash("ok", vid ? `Assigned vendor to ${cp.stage_label}.` : `Cleared vendor for ${cp.stage_label}.`);
+    await load();
+    onRefreshParent();
+  };
+
+  const handleCompleteStep = async (cp: CheckpointItem) => {
+    try {
+      await api.updateCheckpoint(cp.id, { status: "approved", actor_id: actorId });
+      setActivePanel(null);
+      flash("ok", `${cp.stage_label} completed.`);
+      await load();
+      onRefreshParent();
+    } catch (e) {
+      flash("err", String(e).replace(/^ApiError:\s*|^Error:\s*/i, ""));
+      setActivePanel({ cpId: cp.id, kind: "photo" });
+    }
+  };
+
+  const handlePhotoUpload = async (cp: CheckpointItem, file: File | null, markStatus: "" | "waiting_external" | "approved") => {
+    if (!file) return;
+    try {
+      await api.uploadCheckpointPhoto(cp.id, file, {
+        photo_type: markStatus === "waiting_external" ? "courier_slip" : photoType,
+        caption: photoCaption || `${cp.stage_label} — ${markStatus === "waiting_external" ? "sent proof" : photoType.replace("_", " ")}`,
+        courier_awb: photoAwb,
+        capture_source: "live_camera",
+        uploaded_by_id: actorId,
+        mark_status: markStatus,
+      });
+      setPhotoCaption("");
+      setPhotoAwb("");
+      setActivePanel(null);
+      flash(
+        "ok",
+        markStatus === "waiting_external"
+          ? `Proof saved & ${cp.stage_label} marked SENT to buyer/lab.`
+          : markStatus === "approved"
+          ? `Proof photo saved and ${cp.stage_label} approved.`
+          : `Proof photo saved to ${cp.stage_label}.`
+      );
+      await load();
+      onRefreshParent();
+    } catch (e) {
+      flash("err", String(e).replace(/^ApiError:\s*|^Error:\s*/i, ""));
+    }
+  };
+
+  const handleColorwayStatus = async (cw: ColorwayItem, status: "approved" | "rejected" | "submitted") => {
+    await api.updateColorway(cw.id, { status });
+    flash("ok", `${cw.color_name} marked ${status}${status === "rejected" ? ` (Round ${cw.round_number + 1})` : ""}.`);
+    await load();
+  };
+
+  const handleToggleExternalWait = async (cp: CheckpointItem) => {
+    const next = cp.clock_mode === "external" ? "internal" : "external";
+    await api.updateCheckpoint(cp.id, {
+      clock_mode: next,
+      external_party: next === "external" ? cp.vendor?.name || style.buyer_name : "",
+      status: next === "external" ? "waiting_external" : "in_progress",
+      actor_id: actorId,
+    });
+    flash("ok", next === "external" ? "Marked as waiting on buyer / lab." : "Resumed internal schedule.");
+    await load();
+    onRefreshParent();
+  };
+
+  const handleSendDirectMessage = async () => {
+    if (!primaryCurrent) return;
+    setSendingMsg(true);
+    try {
+      const res = await api.askReasonNudge(
+        primaryCurrent.id,
+        actorId,
+        directMsg.trim() || `Please share an immediate status update on ${style.buyer_name} — ${primaryCurrent.stage_label}.`
+      );
+      setDirectMsg("");
+      setMsgPopoverOpen(false);
+      flash("ok", `Message sent to ${res.recipient} via App Push & WhatsApp.`);
+      await load();
+    } catch (e) {
+      flash("err", String(e).replace(/^ApiError:\s*|^Error:\s*/i, ""));
+    } finally {
+      setSendingMsg(false);
+    }
+  };
+
+  const handleSuggestPlanDates = async () => {
+    setSuggestingPlan(true);
+    try {
+      const res = await api.suggestStylePlanDates(style.id);
+      setPlanDraft((prev) => ({ ...prev, ...res.suggested_dates }));
+      flash("ok", "Suggested chronological dates loaded from Handover — review and click Save to unlock Step 1.");
+    } catch (e) {
+      flash("err", String(e).replace(/^ApiError:\s*|^Error:\s*/i, ""));
+    } finally {
+      setSuggestingPlan(false);
+    }
+  };
+
+  const handleSavePlanDates = async () => {
+    const enabledPlanStages = enabledSteps.filter(
+      (c) => c.stage_key !== "po_received" && c.status !== "approved" && c.status !== "awaiting_details"
+    );
+    const missing = enabledPlanStages.filter(
+      (c) => !planNaKeys.includes(c.stage_key) && !(planDraft[c.stage_key] || "").trim()
+    );
+    if (missing.length > 0 && style.planning_complete === false) {
+      flash("err", `Please set planned dates for all milestones (${missing.map((m) => m.stage_label).slice(0, 3).join(", ")}${missing.length > 3 ? "…" : ""}) or use Auto-Suggest.`);
+      return;
+    }
+    setSavingPlan(true);
+    try {
+      const updated = await api.saveStylePlanDates(style.id, {
+        dates: planDraft,
+        na_stage_keys: planNaKeys,
+      });
+      setStyle(updated);
+      setPlannerOpen(false);
+      flash("ok", "Planned milestone dates saved — Step 1 parallel tracks unlocked!");
+      onRefreshParent();
+    } catch (e) {
+      flash("err", String(e).replace(/^ApiError:\s*|^Error:\s*/i, ""));
+    } finally {
+      setSavingPlan(false);
+    }
+  };
+
+  const scrollToStep = (cpId: number) => {
+    const clicked = enabledSteps.find((c) => c.id === cpId);
+    if (clicked && clicked.step_state === "completed") {
+      setCompletedSectionOpen(true);
+      setExpandedDoneId(cpId);
+      setTimeout(() => {
+        const el = document.getElementById(`step-card-${cpId}`);
+        if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 60);
+      return;
+    }
+    if (style.planning_complete === false && clicked && clicked.step_state === "locked") {
+      const gate = document.getElementById("planned-dates-gate");
+      if (gate) {
+        gate.scrollIntoView({ behavior: "smooth", block: "center" });
+        return;
+      }
+    }
+    const el = document.getElementById(`step-card-${cpId}`);
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+
+  const handlePostComment = async (cp: CheckpointItem) => {
+    const text = (commentDrafts[cp.id] || "").trim();
+    if (!text) return;
+    setPostingCommentId(cp.id);
+    try {
+      await api.addCheckpointComment(cp.id, text);
+      setCommentDrafts((p) => ({ ...p, [cp.id]: "" }));
+      await load();
+    } catch (e) {
+      flash("err", String(e).replace(/^ApiError:\s*|^Error:\s*/i, ""));
+    } finally {
+      setPostingCommentId(null);
+    }
+  };
+
+  const renderStepComments = (cp: CheckpointItem, alwaysOpen = false) => {
+    const comments = cp.comments || [];
+    const isOpen = alwaysOpen || Boolean(openCommentsIds[cp.id]);
+    if (!isOpen) return null;
+
+    return (
+      <div className="mt-4 rounded-2xl border border-[#ECEAE4] bg-[#FAF9F6]/85 p-3.5 text-xs">
+        <div className="mb-2.5 flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#5B5852]">
+            <MessageSquare className="h-3.5 w-3.5 text-[#D4673A]" />
+            Step Comments ({comments.length})
+          </span>
+          <span className="text-[10px] text-[#8C8880]">Visible to CEO, Manager &amp; Merchandiser</span>
+        </div>
+
+        {comments.length > 0 ? (
+          <div className="mb-3 space-y-2">
+            {comments.map((cm) => {
+              const roleBadge =
+                cm.author_role === "owner"
+                  ? "bg-[#FFF4EE] text-[#C25427]"
+                  : cm.author_role === "manager"
+                  ? "bg-[#EFECE6] text-[#4A4742]"
+                  : "bg-[#EDF3EE] text-[#3F6951]";
+              return (
+                <div key={cm.id} className="rounded-xl border border-[#EFECE6] bg-white/95 px-3 py-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-[#161514]">{cm.author_name}</span>
+                      <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${roleBadge}`}>
+                        {cm.author_role_label}
+                      </span>
+                    </div>
+                    <span className="text-[10px] text-[#8C8880] tabular-nums">{formatCommentTime(cm.created_at)}</span>
+                  </div>
+                  <p className="mt-1 leading-relaxed text-[#474540]">{cm.body}</p>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="mb-2.5 text-[11px] text-[#8C8880]">No comments yet on {cp.stage_label}.</p>
+        )}
+
+        <div className="flex items-center gap-2">
+          <input
+            value={commentDrafts[cp.id] || ""}
+            onChange={(e) => setCommentDrafts((p) => ({ ...p, [cp.id]: e.target.value }))}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                handlePostComment(cp);
+              }
+            }}
+            placeholder={`Add a comment on ${cp.stage_label}...`}
+            className="flex-1 rounded-xl border border-[#E5E2DA] bg-white px-3 py-2 text-xs text-[#161514] outline-none focus:border-[#D4673A]"
+          />
+          <button
+            type="button"
+            disabled={postingCommentId === cp.id || !(commentDrafts[cp.id] || "").trim()}
+            onClick={() => handlePostComment(cp)}
+            className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-[#1E1D1B] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[#32302D] disabled:opacity-40"
+          >
+            <Send className="h-3 w-3" />
+            {postingCommentId === cp.id ? "Posting..." : "Post"}
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderVendorPicker = (cp: CheckpointItem, compact = false) => {
+    const matching = vendors.filter(
+      (v) => cp.suggested_vendor_category && v.category.toLowerCase() === cp.suggested_vendor_category.toLowerCase()
+    );
+    const others = vendors.filter((v) => !matching.some((m) => m.id === v.id));
+    const extras = cp.extra_vendors || [];
+
+    return (
+      <div className={compact ? "text-[11px]" : "space-y-2.5 rounded-xl bg-[#FAF9F5] px-4 py-3 text-xs"}>
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <MapPin className="h-3.5 w-3.5 shrink-0 text-[#C96442]" />
+            {!compact && <span className="font-medium text-[#6B6860]">Primary Vendor:</span>}
+            <select
+              value={cp.vendor_id || ""}
+              onChange={(e) => handleVendorChange(cp, e.target.value)}
+              className="rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1 text-xs font-medium text-[#141413] outline-none focus:border-[#C96442]"
+            >
+              <option value="">{compact ? "Plan vendor..." : "In-house / Pick vendor..."}</option>
+              {matching.length > 0 && (
+                <optgroup label={`Recommended (${cp.suggested_vendor_category})`}>
+                  {matching.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.name} ({v.distance_km} km · {v.avg_turnaround_days}d)
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              <optgroup label="All Vendors">
+                {others.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    [{v.category}] {v.name} ({v.distance_km} km)
+                  </option>
+                ))}
+              </optgroup>
+            </select>
+            {!compact && cp.vendor && (
+              <span className="text-[#6B6860]">
+                {cp.vendor.address} · {cp.vendor.distance_km} km
+              </span>
+            )}
+          </div>
+
+          {!compact && (
+            <div className="flex items-center gap-2">
+              {cp.vendor && (
+                <>
+                  <a
+                    href={cp.vendor.google_maps_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#C96442] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#B55333]"
+                  >
+                    <Navigation className="h-3.5 w-3.5" />
+                    Navigate
+                  </a>
+                  {cp.vendor.phone && (
+                    <a
+                      href={`tel:${cp.vendor.phone}`}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#141413] hover:border-[#C96442]"
+                    >
+                      <Phone className="h-3.5 w-3.5 text-[#C96442]" />
+                      Call
+                    </a>
+                  )}
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  setActivePanel(
+                    activePanel?.cpId === cp.id && activePanel.kind === "add_vendor"
+                      ? null
+                      : { cpId: cp.id, kind: "add_vendor" }
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#57534E] hover:border-[#C96442] hover:text-[#C96442]"
+              >
+                <Plus className="h-3.5 w-3.5" /> Add Process Vendor
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Multi-vendor rows (e.g. Print + Embroidery + Washing on same step!) */}
+        {!compact && extras.length > 0 && (
+          <div className="space-y-1.5 border-t border-[#ECE8DE] pt-2.5">
+            {extras.map((ev) => (
+              <div key={ev.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E6E2D8] bg-white px-3 py-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded bg-[#FBF1EC] px-2 py-0.5 text-[10px] font-semibold text-[#C96442]">
+                    {ev.process_label}
+                  </span>
+                  <span className="font-semibold text-[#141413]">{ev.vendor?.name}</span>
+                  {ev.dc_number && <span className="text-[#6B6860]">· DC {ev.dc_number}</span>}
+                </div>
+                <div className="flex items-center gap-2">
+                  {ev.vendor && (
+                    <a
+                      href={ev.vendor.google_maps_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-[11px] font-semibold text-[#C96442] hover:underline"
+                    >
+                      Navigate
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await api.removeCheckpointVendor(cp.id, ev.id);
+                      await load();
+                    }}
+                    className="text-[#A39E95] hover:text-[#B91C1C]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Inline Add Extra Vendor Form */}
+        {!compact && activePanel?.cpId === cp.id && activePanel.kind === "add_vendor" && (
+          <div className="grid grid-cols-1 gap-2 rounded-lg border border-[#EAD4C8] bg-white p-3 sm:grid-cols-4">
+            <select
+              value={extraVendorId}
+              onChange={(e) => setExtraVendorId(e.target.value)}
+              className="rounded-lg border border-[#E6E2D8] px-2.5 py-1.5 text-xs font-medium"
+            >
+              <option value="">Select outside partner...</option>
+              {vendors.map((v) => (
+                <option key={v.id} value={v.id}>
+                  [{v.category}] {v.name}
+                </option>
+              ))}
+            </select>
+            <input
+              value={extraProcessLabel}
+              onChange={(e) => setExtraProcessLabel(e.target.value)}
+              placeholder="Process (e.g. 3D Embroidery)"
+              className="rounded-lg border border-[#E6E2D8] px-2.5 py-1.5 text-xs"
+            />
+            <input
+              value={extraDcNumber}
+              onChange={(e) => setExtraDcNumber(e.target.value)}
+              placeholder="DC # (optional)"
+              className="rounded-lg border border-[#E6E2D8] px-2.5 py-1.5 text-xs"
+            />
+            <button
+              type="button"
+              onClick={async () => {
+                if (!extraVendorId) return;
+                await api.attachCheckpointVendor(cp.id, {
+                  vendor_id: Number(extraVendorId),
+                  process_label: extraProcessLabel || "Process Partner",
+                  dc_number: extraDcNumber,
+                });
+                setExtraVendorId("");
+                setExtraProcessLabel("");
+                setExtraDcNumber("");
+                setActivePanel(null);
+                flash("ok", "Additional process vendor attached.");
+                await load();
+              }}
+              className="rounded-lg bg-[#C96442] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#B55333]"
+            >
+              Attach Partner
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-6 pb-24">
+      {/* Top Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <button
+          onClick={onBack}
+          className="inline-flex items-center gap-1.5 text-sm font-medium text-[#57534E] transition hover:text-[#C96442]"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          {backLabel}
+        </button>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setPlannerOpen((p) => !p)}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+              style.planning_complete === false || plannerOpen
+                ? "border-[#E9CFC2] bg-[#FFF4EE] text-[#C25427]"
+                : "border-[#E6E2D8] bg-white/85 text-[#161514] hover:border-[#D4673A]"
+            }`}
+          >
+            <CalendarClock className="h-3.5 w-3.5 text-[#D4673A]" />
+            {style.planning_complete === false ? "Setup Planned Dates" : plannerOpen ? "Hide Date Planner" : "Edit Planned Dates"}
+          </button>
+          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[#E6E2D8] bg-white/85 px-3 py-1.5 text-xs font-semibold text-[#161514] transition hover:border-[#D4673A]">
+            <FileUp className="h-3.5 w-3.5 text-[#D4673A]" />
+            {uploadingTechPack ? "Uploading..." : style.tech_pack_filename ? "Update Tech Pack" : "Attach Tech Pack"}
+            <input type="file" accept=".pdf,image/*" className="hidden" onChange={(e) => handleTechPackUpload(e.target.files?.[0] || null)} />
+          </label>
+          {canManage && (
+            <button
+              type="button"
+              onClick={handlePin}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                style.pinned
+                  ? "border-[#EAD4C8] bg-[#FFF4EE] text-[#C25427]"
+                  : "border-[#E6E2D8] bg-white/85 text-[#57534E] hover:border-[#141413]/30"
+              }`}
+            >
+              <Pin className="h-3.5 w-3.5" />
+              {style.pinned ? "Pinned" : "Pin to top"}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {notice && (
+        <div
+          className={`rounded-xl border px-4 py-3 text-sm font-medium ${
+            notice.kind === "ok"
+              ? "border-[#C6DBCC] bg-[#EDF3EE] text-[#3F6951]"
+              : "border-[#E7C7C4] bg-[#FBF1F0] text-[#9E4742]"
+          }`}
+        >
+          {notice.text}
+        </div>
+      )}
+
+      {/* Executive Style Header + Studio Garment Showcase + Calm Milestone Track */}
+      <section className="wt-card p-6">
+        <div className="flex flex-col gap-5 sm:flex-row sm:items-center">
+          <div className="flex shrink-0 flex-col items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => style.thumbnail_url && setLightboxUrl(mediaUrl(style.thumbnail_url))}
+              title="Click to zoom into garment flat"
+              className="wt-garment-frame group relative flex h-28 w-28 items-center justify-center overflow-hidden rounded-2xl p-2 transition hover:border-[#E2BFA9] sm:h-32 sm:w-32"
+            >
+              {style.thumbnail_url ? (
+                <img
+                  src={mediaUrl(style.thumbnail_url)}
+                  alt={style.style_name}
+                  className="h-full w-full object-contain transition duration-200 group-hover:scale-[1.03]"
+                />
+              ) : (
+                <span className="text-[11px] font-medium text-[#9A968E]">No flat</span>
+              )}
+              {style.thumbnail_url && (
+                <span className="wt-glass-pill pointer-events-none absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold text-[#161514] opacity-0 transition group-hover:opacity-100">
+                  <Maximize2 className="h-2.5 w-2.5 text-[#D4673A]" /> Zoom
+                </span>
+              )}
+            </button>
+            <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-[#8C8880] transition hover:text-[#D4673A]">
+              <Camera className="h-3 w-3" /> Change photo
+              <input type="file" accept="image/*" className="hidden" onChange={(e) => handleThumbReplace(e.target.files?.[0] || null)} />
+            </label>
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="font-bold uppercase tracking-wider text-[#DC5F30]">{style.buyer_name}</span>
+              <span className="text-[#D4D0C8]">·</span>
+              <span className="font-medium text-[#64615B]">PO {style.po_number}</span>
+              <span className="text-[#D4D0C8]">·</span>
+              <span className="font-medium text-[#64615B]">PDM {style.pdm_number || style.style_code}</span>
+              {style.is_rfq && (
+                <span className="rounded-full bg-[#F4F3EF] px-2.5 py-0.5 text-[11px] font-semibold text-[#5B5852]">
+                  RfQ Inquiry
+                </span>
+              )}
+              {style.spec_status === "sketch_only" && (
+                <span className="rounded-full bg-[#FFF6EB] px-2.5 py-0.5 text-[11px] font-semibold text-[#B45309]">
+                  Sketch Only · BOM Pending
+                </span>
+              )}
+              {style.season && (
+                <span className="rounded-full bg-[#F6F5F2] px-2.5 py-0.5 text-[11px] font-semibold text-[#5B5852]">
+                  {style.season}
+                </span>
+              )}
+              {style.wgr && (
+                <span className="rounded-full bg-[#F6F5F2] px-2.5 py-0.5 text-[11px] font-medium text-[#5B5852]">
+                  WGR {style.wgr}
+                </span>
+              )}
+              {style.sample_size && (
+                <span className="rounded-full bg-[#FFF3EC] px-2.5 py-0.5 text-[11px] font-semibold text-[#D45628]">
+                  Sample Size: {style.sample_size}
+                </span>
+              )}
+              {style.photo_size && (
+                <span className="rounded-full bg-[#F6F5F2] px-2.5 py-0.5 text-[11px] font-semibold text-[#5B5852]">
+                  Photo Size: {style.photo_size}
+                </span>
+              )}
+              {(style.licensor || style.license_name) && (
+                <span className="rounded-full bg-[#FFF3EC] px-2.5 py-0.5 text-[11px] font-semibold text-[#DC5F30]">
+                  {[style.licensor, style.license_name].filter(Boolean).join(" · ")}
+                </span>
+              )}
+              {style.tech_pack_url && (
+                <a
+                  href={mediaUrl(style.tech_pack_url)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 rounded-full bg-[#FFF3EC] px-2.5 py-0.5 text-[11px] font-semibold text-[#DC5F30] hover:underline"
+                >
+                  <FileText className="h-3 w-3" /> {style.tech_pack_filename}
+                </a>
+              )}
+            </div>
+            <h1 className="mt-1.5 text-2xl font-semibold tracking-[-0.025em] text-[#161514] sm:text-[28px]">
+              {style.style_name}
+            </h1>
+            <div className="mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-sm text-[#64615B] tabular-nums">
+              <span><strong className="font-semibold text-[#161514]">{style.total_pieces.toLocaleString()}</strong> pcs</span>
+              <span>
+                <strong className="font-semibold text-[#161514]">{formatMoney(style.total_value, style.currency)}</strong>{" "}
+                {style.currency}
+                {style.fob_price ? <span className="text-xs text-[#8C8880]"> (FOB {formatUnitPrice(style.fob_price, style.currency)})</span> : null}
+              </span>
+              <span>Handover <strong className="font-semibold text-[#161514]">{formatDateNice(style.shipment_date)}</strong></span>
+              <span>
+                Merchandiser: <strong className="font-semibold text-[#161514]">{staffName}</strong>
+              </span>
+              {style.assigned_manager_name && (
+                <span>
+                  Manager: <strong className="font-semibold text-[#4A4742]">{style.assigned_manager_name}</strong>
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="shrink-0 sm:text-right">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold ${
+                style.planning_complete === false
+                  ? "bg-[#FFF4EE] text-[#C25427] ring-1 ring-[#F0D5C5]"
+                  : style.schedule_state === "late"
+                  ? "bg-[#FBF1F0] text-[#9E4742] ring-1 ring-[#E8C8C5]"
+                  : style.schedule_state === "attention"
+                  ? "bg-[#FFF4EE] text-[#C25427] ring-1 ring-[#F0D5C5]"
+                  : style.schedule_state === "waiting"
+                  ? "bg-[#FBF6EC] text-[#8E642A] ring-1 ring-[#E7D3AD]"
+                  : "bg-[#EDF3EE] text-[#3F6951] ring-1 ring-[#CADCCB]"
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  style.planning_complete === false
+                    ? "bg-[#D4673A]"
+                    : style.schedule_state === "late"
+                    ? "bg-[#B55B56]"
+                    : style.schedule_state === "attention"
+                    ? "bg-[#D4673A]"
+                    : style.schedule_state === "waiting"
+                    ? "bg-[#C28D47]"
+                    : "bg-[#6E997E]"
+                }`}
+              />
+              {style.schedule_summary}
+            </span>
+            <div className="mt-1.5 text-xs text-[#8C8880] tabular-nums">
+              {completedSteps.length} of {enabledSteps.length} done ·{" "}
+              {style.planning_complete === false
+                ? "Plan dates to unlock Step 1"
+                : `${currentSteps.length} active track${currentSteps.length === 1 ? "" : "s"}`}
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-6 border-t border-[#F2F0EB] pt-5">
+          <TimelineBar
+            steps={style.timeline_steps}
+            planningComplete={style.planning_complete !== false}
+            onSelectStep={scrollToStep}
+          />
+        </div>
+      </section>
+
+      {/* STEP 0.5 MANDATORY PLANNED DATES GATE / BATCH MILESTONE DATE PLANNER */}
+      {(style.planning_complete === false || plannerOpen) && (
+        <section
+          id="planned-dates-gate"
+          className="wt-card border border-[#EED8CC] bg-white/85 p-6 shadow-[0_12px_36px_rgba(200,90,46,0.06)]"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div>
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-[#FFF3EC] px-2.5 py-0.5 text-[11px] font-semibold text-[#C25427]">
+                <CalendarClock className="h-3.5 w-3.5" />
+                {style.planning_complete === false
+                  ? "Step 0.5 · Required Before Step 1 Starts"
+                  : "Milestone Date Schedule"}
+              </span>
+              <h2 className="mt-2 text-lg font-semibold tracking-[-0.015em] text-[#161514]">
+                {style.planning_complete === false
+                  ? "Setup Planned Milestone Dates"
+                  : "Edit Planned Milestone Dates"}
+              </h2>
+              <p className="mt-0.5 text-xs text-[#64615B]">
+                PO &amp; Tech Pack details are extracted. Confirm realistic target dates for each merchandising step (through Test Sample Sent, strictly before Handover {formatDateNice(style.shipment_date)}) before starting work on Step 1.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              disabled={suggestingPlan}
+              onClick={handleSuggestPlanDates}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#EED6C9] bg-[#FFF4EE] px-3.5 py-2 text-xs font-semibold text-[#C25427] transition hover:bg-[#FFE9DC] disabled:opacity-50"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              {suggestingPlan ? "Calculating..." : "Auto-Suggest Dates from Handover"}
+            </button>
+          </div>
+
+          <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {enabledSteps
+              .filter((c) => c.stage_key !== "po_received")
+              .map((cp, idx) => {
+                const isNa = planNaKeys.includes(cp.stage_key) || cp.status === "not_applicable";
+                const isDone = cp.status === "approved";
+                const isAw = cp.status === "awaiting_details";
+                const canToggleNa = (cp.stage_key === "lab_dip" || cp.stage_key === "strike_off" || cp.is_optional) && !isDone;
+                const trackName =
+                  cp.track === "initial_sampling"
+                    ? "Initial Sampling"
+                    : cp.track === "fabric_prep"
+                    ? "Bulk Fabric"
+                    : cp.track === "pp_approval"
+                    ? "Pre-Production"
+                    : "Final Samples";
+                return (
+                  <div
+                    key={cp.id}
+                    className={`rounded-2xl border p-3.5 transition ${
+                      isNa
+                        ? "border-[#ECEAE4] bg-[#F7F6F3]/80 opacity-75"
+                        : !(planDraft[cp.stage_key] || "").trim() && !isDone && !isAw
+                        ? "border-[#EED5C7] bg-[#FFFCFA]"
+                        : "border-[#ECEAE4] bg-white/90"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-[#8C8880]">
+                        Step {idx + 1} · {trackName}
+                      </span>
+                      {canToggleNa && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPlanNaKeys((prev) =>
+                              prev.includes(cp.stage_key)
+                                ? prev.filter((k) => k !== cp.stage_key)
+                                : [...prev, cp.stage_key]
+                            )
+                          }
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
+                            isNa
+                              ? "bg-[#1E1D1B] text-white"
+                              : "bg-[#F4F2EC] text-[#64615B] hover:bg-[#EAE7DF]"
+                          }`}
+                        >
+                          {isNa ? "Marked N/A" : "Mark N/A"}
+                        </button>
+                      )}
+                    </div>
+                    <div className="mt-1 text-xs font-semibold text-[#161514]">{cp.stage_label}</div>
+                    <div className="mt-2">
+                      {isNa ? (
+                        <div className="rounded-lg bg-[#F2F0EB] px-2.5 py-1.5 text-[11px] font-medium text-[#8C8880]">
+                          Not applicable for this style
+                        </div>
+                      ) : isAw ? (
+                        <div className="rounded-lg bg-[#FBF6EC] px-2.5 py-1.5 text-[11px] font-medium text-[#8E642A]">
+                          A/W Buyer Details (optional date)
+                        </div>
+                      ) : (
+                        <input
+                          type="date"
+                          value={planDraft[cp.stage_key] || ""}
+                          onChange={(e) => setPlanDraft((p) => ({ ...p, [cp.stage_key]: e.target.value }))}
+                          className="w-full rounded-lg border border-[#E5E2DA] bg-[#FAF9F6] px-2.5 py-1.5 text-xs font-medium text-[#161514] outline-none focus:border-[#D4673A] focus:bg-white"
+                        />
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+          </div>
+
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[#F1EFEA] pt-4">
+            <span className="text-[11px] text-[#8C8880]">
+              Dates are validated automatically against PO date &amp; Handover date ({formatDateNice(style.shipment_date)}).
+            </span>
+            <div className="flex items-center gap-2">
+              {style.planning_complete !== false && (
+                <button
+                  type="button"
+                  onClick={() => setPlannerOpen(false)}
+                  className="rounded-xl border border-[#ECEAE4] bg-white px-4 py-2 text-xs font-semibold text-[#64615B] hover:text-[#161514]"
+                >
+                  Close
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={savingPlan}
+                onClick={handleSavePlanDates}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#1E1D1B] px-5 py-2.5 text-xs font-semibold text-white transition hover:bg-[#32302D] disabled:opacity-50"
+              >
+                <Check className="h-3.5 w-3.5" />
+                {savingPlan
+                  ? "Saving..."
+                  : style.planning_complete === false
+                  ? "Save Planned Dates & Unlock Step 1"
+                  : "Save Updated Dates"}
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Buyer PLM Revision Comments Alert Banner */}
+      {(style.revision_comments || []).length > 0 && (
+        <section className="rounded-2xl border border-[#F5D5C5] bg-[#FFF3EC] px-5 py-3.5 text-xs text-[#9A3412]">
+          <div className="font-bold uppercase tracking-wider text-[#DC5F30]">Buyer Tech Pack Revision Note</div>
+          {(style.revision_comments || []).map((rc, i) => (
+            <p key={i} className="mt-1 font-medium text-[#161514]">{rc}</p>
+          ))}
+        </section>
+      )}
+
+      {/* Tech Pack Intelligence Card (Multi-Component Fabrics, Trims BOM, Pantone Artwork & Baby Safety Compliance) */}
+      {((style.components || []).length > 0 ||
+        (style.trims_bom || []).length > 0 ||
+        (style.artwork_specs || []).length > 0 ||
+        (style.compliance_checklist || []).length > 0) && (
+        <section className="wt-card p-5">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-[13px] font-semibold text-[#161514]">Tech Pack &amp; Compliance Specifications</h2>
+              <p className="text-[11px] text-[#8C8880]">
+                Extracted directly from buyer PDM / Tech Pack / Artwork sheets
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
+              {(style.components || []).length > 0 && (
+                <span className="rounded-full bg-[#F6F5F2] px-2.5 py-0.5 text-[#5B5852]">
+                  {style.components?.length} components
+                </span>
+              )}
+              {(style.trims_bom || []).length > 0 && (
+                <span className="rounded-full bg-[#F6F5F2] px-2.5 py-0.5 text-[#5B5852]">
+                  {style.trims_bom?.length} trims/labels
+                </span>
+              )}
+              {(style.compliance_checklist || []).length > 0 && (
+                <span className="rounded-full bg-[#FFF3EC] px-2.5 py-0.5 text-[#D45628]">
+                  {style.compliance_checklist?.length} compliance rules
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            {(style.components || []).length > 0 && (
+              <div className="rounded-2xl border border-[#F1EFEA] bg-[#FAF9F6] p-4">
+                <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#8C8880]">
+                  Components &amp; Fabrics
+                </div>
+                <div className="space-y-2 text-xs">
+                  {(style.components || []).map((c, idx) => (
+                    <div key={idx} className="rounded-xl bg-white p-3 ring-1 ring-[#ECEAE4]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[#161514]">{c.component_name}</span>
+                        {c.pdm_key && <span className="text-[10px] text-[#8C8880]">PDM {c.pdm_key}</span>}
+                      </div>
+                      {c.fabric && <div className="mt-1 text-[#5B5852]">{c.fabric}</div>}
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {(c.dye_methods || []).map((dm, i) => (
+                          <span key={i} className="rounded-full bg-[#FFF3EC] px-2 py-0.5 text-[10px] font-semibold text-[#D45628]">{dm}</span>
+                        ))}
+                        {c.wash && <span className="rounded-full bg-[#EDF3EE] px-2 py-0.5 text-[10px] font-semibold text-[#3F6951]">{c.wash}</span>}
+                        {c.color_spec && <span className="rounded-full bg-[#F6F5F2] px-2 py-0.5 text-[10px] font-medium text-[#5B5852]">{c.color_spec}</span>}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {(style.compliance_checklist || []).length > 0 && (
+              <div className="rounded-2xl border border-[#F1EFEA] bg-[#FAF9F6] p-4">
+                <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#8C8880]">
+                  Testing &amp; Safety Checklist
+                </div>
+                <div className="space-y-2 text-xs">
+                  {(style.compliance_checklist || []).map((cc, idx) => (
+                    <div key={idx} className="rounded-xl bg-white p-3 ring-1 ring-[#ECEAE4]">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                            cc.severity === "critical"
+                              ? "bg-[#FBF1F0] text-[#9E4742]"
+                              : "bg-[#FFF4EE] text-[#C25427]"
+                          }`}
+                        >
+                          {cc.code || "CHECK"}
+                        </span>
+                        <span className="font-semibold text-[#161514]">{cc.title}</span>
+                      </div>
+                      {cc.detail && <div className="mt-1 text-[11px] text-[#64615B]">{cc.detail}</div>}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {(style.artwork_specs || []).length > 0 && (
+              <div className="rounded-2xl border border-[#F1EFEA] bg-[#FAF9F6] p-4">
+                <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#8C8880]">
+                  Artwork &amp; Pantone TCX Combos
+                </div>
+                <div className="space-y-2 text-xs">
+                  {(style.artwork_specs || []).map((a, idx) => (
+                    <div key={idx} className="rounded-xl bg-white p-3 ring-1 ring-[#ECEAE4]">
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <span className="font-semibold text-[#161514]">{a.combo || `Combo ${idx + 1}`}</span>
+                        {a.body_color && (
+                          <span className="text-[11px] text-[#64615B]">
+                            Body: <strong>{a.body_color}</strong> {a.body_pantone || ""}
+                          </span>
+                        )}
+                      </div>
+                      {a.print_type && <div className="mt-1 text-[#DC5F30] font-medium">{a.print_type}</div>}
+                      {(a.print_colors || []).length > 0 && (
+                        <div className="mt-1.5 flex flex-wrap gap-1.5">
+                          {(a.print_colors || []).map((pc, i) => (
+                            <span key={i} className="rounded-full bg-[#F6F5F2] px-2 py-0.5 text-[10px] font-medium text-[#161514]">
+                              {pc.color_name} {pc.pantone_code || ""}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {(style.trims_bom || []).length > 0 && (
+              <div className="rounded-2xl border border-[#F1EFEA] bg-[#FAF9F6] p-4">
+                <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#8C8880]">
+                  Trims, Labels &amp; Packaging BOM
+                </div>
+                <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1 text-xs">
+                  {(style.trims_bom || []).map((t, idx) => (
+                    <div key={idx} className="flex items-start justify-between gap-2 rounded-xl bg-white px-3 py-2 ring-1 ring-[#ECEAE4]">
+                      <div className="min-w-0">
+                        <span className="font-semibold text-[#161514]">{t.description}</span>
+                        {t.notes && <span className="ml-1.5 text-[11px] text-[#8C8880]">· {t.notes}</span>}
+                      </div>
+                      {t.code && (
+                        <span className="shrink-0 rounded-md bg-[#F6F5F2] px-1.5 py-0.5 font-mono text-[10px] text-[#5B5852]">
+                          {t.code}
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Merchandising Handoff Banner when Test Sample is Sent -> Ready for Mass Production */}
+      {style.merchandising_handoff_ready && style.status !== "cleared_for_mass_prod" && (
+        <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#C6DBCC] bg-[#EDF3EE] px-5 py-4">
+          <div>
+            <div className="text-xs font-bold uppercase tracking-wider text-[#3F6951]">
+              Test Sample Sent · Merchandising Milestone Reached
+            </div>
+            <p className="mt-0.5 text-sm text-[#2F4F3D]">
+              All pre-production approvals through PP Sample &amp; Test Sample dispatch are complete. Ready to hand off to Mass Production.
+            </p>
+          </div>
+          {canManage && (
+            <button
+              type="button"
+              onClick={handleHandoffProduction}
+              className="rounded-xl bg-[#1E1D1B] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#32302D]"
+            >
+              Hand Off to Mass Production
+            </button>
+          )}
+        </section>
+      )}
+
+      {/* Pre-Start Buyer Input Readiness Checklist (PO · PDM · Artwork · Main Label · Trims Details) */}
+      {style.inputs_readiness && (
+        <section className="wt-card p-5">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-[#57534E]">
+                Buyer Inputs Readiness
+              </h2>
+              <p className="text-[11px] text-[#8A857C]">
+                Click any badge to update status (RECD / PENDING / TEST COPY) — work on Fit Sample & Yarn can start even while PO or Artwork is pending.
+              </p>
+            </div>
+            {(style.pending_inputs_count || 0) > 0 ? (
+              <span className="rounded-full bg-[#FBF6EC] px-2.5 py-0.5 text-xs font-semibold text-[#8E642A]">
+                {style.pending_inputs_count} input{style.pending_inputs_count === 1 ? "" : "s"} pending from buyer
+              </span>
+            ) : (
+              <span className="rounded-full bg-[#EDF3EE] px-2.5 py-0.5 text-xs font-semibold text-[#3F6951]">
+                All 5 buyer inputs received
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+            {(
+              [
+                ["po", "PO"],
+                ["pdm", "PDM (Tech Pack)"],
+                ["artwork", "Artwork"],
+                ["main_label", "Main Label"],
+                ["trims_details", "Trims Details"],
+              ] as const
+            ).map(([key, label]) => {
+              const item = style.inputs_readiness?.[key] || { status: "recd", note: "" };
+              const isRecd = item.status === "recd";
+              const isTest = item.status === "test_copy";
+              const isPending = item.status === "pending";
+              const badgeLabel = isRecd ? "RECD" : isTest ? "TEST COPY" : isPending ? "PENDING" : "N/A";
+              return (
+                <div key={key} className="rounded-xl border border-[#E6E2D8] bg-[#FAF9F5]/80 p-3">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-[11px] font-semibold text-[#57534E]">{label}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleCycleInputStatus(key)}
+                      title="Click to toggle status"
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-bold transition ${
+                        isRecd
+                          ? "bg-[#EDF3EE] text-[#3F6951]"
+                          : isPending
+                          ? "bg-[#FBF1F0] text-[#9E4742]"
+                          : isTest
+                          ? "bg-[#FBF6EC] text-[#8E642A]"
+                          : "bg-[#F4F2EC] text-[#6B6860]"
+                      }`}
+                    >
+                      {badgeLabel}
+                    </button>
+                  </div>
+                  {editingInputKey === key ? (
+                    <div className="mt-2 flex gap-1">
+                      <input
+                        value={inputNoteDraft}
+                        onChange={(e) => setInputNoteDraft(e.target.value)}
+                        placeholder="Add note..."
+                        className="w-full rounded border border-[#E6E2D8] bg-white px-2 py-1 text-[11px]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleSaveInputNote(key)}
+                        className="rounded bg-[#C96442] px-2 py-1 text-[10px] font-semibold text-white"
+                      >
+                        Save
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingInputKey(key);
+                        setInputNoteDraft(item.note || "");
+                      }}
+                      className="mt-1.5 block w-full truncate text-left text-[11px] text-[#6B6860] hover:text-[#C96442]"
+                      title={item.note || "Add note (e.g. WeTransfer expired)"}
+                    >
+                      {item.note || "+ Add note"}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* 1. ACTIVE / UNLOCKED PARALLEL TRACK STEPS */}
+      {currentSteps.length > 0 && (
+        <section className="space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-[#C96442]">
+              Active Steps ({currentSteps.length}) — Parallel Tracks Unlocked
+            </h2>
+            <span className="text-xs text-[#6B6860]">
+              Parallel factory tracks can run together; downstream gates unlock once dependencies pass.
+            </span>
+          </div>
+
+          {currentSteps.map((cp) => {
+            const stepIdx = enabledSteps.findIndex((c) => c.id === cp.id);
+            const panelKind = activePanel?.cpId === cp.id ? activePanel.kind : null;
+            const cws = cp.colorways || [];
+            const isColorwayStep = cp.stage_key === "lab_dip" || cp.stage_key === "strike_off" || cws.length > 0;
+
+            return (
+              <div
+                key={cp.id}
+                id={`step-card-${cp.id}`}
+                className="wt-card p-6"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <span className="rounded-md bg-[#F4F2EC] px-2 py-0.5 text-[11px] font-semibold text-[#57534E]">
+                        Step {stepIdx}
+                      </span>
+                      <h3 className="font-serif text-2xl font-semibold text-[#141413]">{cp.stage_label}</h3>
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                          cp.timeline_color === "red"
+                            ? "bg-[#FBF1F0] text-[#9E4742] ring-1 ring-[#E8C8C5]"
+                            : cp.timeline_color === "orange" || cp.timeline_color === "amber"
+                            ? "bg-[#FBF6EC] text-[#8E642A] ring-1 ring-[#E7D3AD]"
+                            : "bg-[#EDF3EE] text-[#3F6951] ring-1 ring-[#CADCCB]"
+                        }`}
+                      >
+                        {cp.timing_label}
+                      </span>
+                      {cp.revision_round > 1 && (
+                        <span className="rounded-full bg-[#FBF1F0] px-2.5 py-0.5 text-xs font-semibold text-[#9E4742]">
+                          Round {cp.revision_round}
+                        </span>
+                      )}
+                    </div>
+                    {cp.remarks && <p className="mt-1.5 text-sm text-[#57534E]">{cp.remarks}</p>}
+                    {cp.delay_reason_category && (
+                      <p className="mt-2 rounded-lg bg-[#FBF1EC] px-3 py-2 text-xs text-[#9A3412]">
+                        <strong>Delay reason ({cp.delay_reason_category}):</strong> {cp.delay_reason_note}
+                        {cp.revised_eta ? ` · New target: ${formatDateNice(cp.revised_eta)}` : ""}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="text-[#6B6860]">Planned date:</span>
+                    <input
+                      type="date"
+                      value={cp.target_date ? cp.target_date.slice(0, 10) : ""}
+                      onChange={(e) => handleDateChange(cp, e.target.value)}
+                      className="rounded-lg border border-[#E6E2D8] bg-[#FAF9F5] px-2.5 py-1.5 text-xs font-medium text-[#141413] outline-none focus:border-[#C96442]"
+                    />
+                  </div>
+                </div>
+
+                {/* Per-Colorway Shade Approval Matrix (fixes partial shade rejections!) */}
+                {isColorwayStep && (
+                  <div className="mt-4 rounded-xl border border-[#E6E2D8] bg-[#FAF9F5]/80 p-4">
+                    <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-[#141413]">
+                        <Palette className="h-3.5 w-3.5 text-[#C96442]" />
+                        Colorway Shade Matrix ({cws.filter((x) => x.status === "approved").length}/{cws.length} approved)
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          value={newColorName}
+                          onChange={(e) => setNewColorName(e.target.value)}
+                          placeholder="Add shade..."
+                          className="w-28 rounded-lg border border-[#E6E2D8] bg-white px-2 py-1 text-[11px]"
+                        />
+                        <input
+                          value={newPantone}
+                          onChange={(e) => setNewPantone(e.target.value)}
+                          placeholder="Pantone"
+                          className="w-20 rounded-lg border border-[#E6E2D8] bg-white px-2 py-1 text-[11px]"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!newColorName.trim()) return;
+                            await api.addColorway(cp.id, { color_name: newColorName, pantone_code: newPantone });
+                            setNewColorName("");
+                            setNewPantone("");
+                            await load();
+                          }}
+                          className="rounded-lg bg-[#141413] px-2.5 py-1 text-[11px] font-semibold text-white"
+                        >
+                          + Add
+                        </button>
+                      </div>
+                    </div>
+
+                    {cws.length > 0 && (
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {cws.map((cw) => (
+                          <div
+                            key={cw.id}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-[#E6E2D8] bg-white px-3 py-2 text-xs"
+                          >
+                            <div>
+                              <span className="font-semibold text-[#141413]">{cw.color_name}</span>
+                              {cw.pantone_code && <span className="ml-1.5 text-[11px] text-[#8A857C]">({cw.pantone_code})</span>}
+                              <span className="ml-2 text-[10px] font-medium text-[#6B6860]">R{cw.round_number}</span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold capitalize ${
+                                  cw.status === "approved"
+                                    ? "bg-[#EDF3EE] text-[#3F6951]"
+                                    : cw.status === "rejected"
+                                    ? "bg-[#FBF1F0] text-[#9E4742]"
+                                    : "bg-[#F4F2EC] text-[#57534E]"
+                                }`}
+                              >
+                                {cw.status}
+                              </span>
+                              {cw.status !== "approved" && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleColorwayStatus(cw, "approved")}
+                                  className="rounded bg-[#EDF3EE] px-2 py-0.5 text-[10px] font-semibold text-[#3F6951] hover:bg-[#DFECE2]"
+                                >
+                                  Approve
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleColorwayStatus(cw, "rejected")}
+                                className="rounded bg-[#FBF1F0] px-2 py-0.5 text-[10px] font-semibold text-[#9E4742] hover:bg-[#F4DFDD]"
+                              >
+                                Reject
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Outside Vendor Selector + Multi-Vendor Process Partners */}
+                <div className="mt-4">{renderVendorPicker(cp, false)}</div>
+
+                {/* Proof Photos */}
+                {cp.photos.length > 0 && (
+                  <div className="mt-4 flex flex-wrap gap-2.5">
+                    {cp.photos.map((ph) => (
+                      <button
+                        key={ph.id}
+                        type="button"
+                        onClick={() => setLightboxUrl(mediaUrl(ph.public_url))}
+                        className="flex items-center gap-2.5 rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] p-1.5 pr-3 text-left hover:border-[#C96442]"
+                      >
+                        <img src={mediaUrl(ph.public_url)} alt={ph.caption} className="h-12 w-16 rounded-lg object-cover" />
+                        <div className="text-[11px]">
+                          <div className="font-semibold text-[#141413]">{(ph.photo_type || "proof").replace("_", " ").toUpperCase()}</div>
+                          <div className="max-w-[160px] truncate text-[#6B6860]">{ph.caption || ph.original_filename}</div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {/* Primary & Secondary Actions (Supports 2-step Sent -> Approved on sample stages!) */}
+                <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[#EFECE4] pt-4">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    {cp.is_sample_stage && cp.status !== "waiting_external" && (
+                      <button
+                        onClick={() => handleMarkSampleSent(cp)}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#C96442] px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-[#B55333]"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        Mark Sent to Buyer / Lab
+                      </button>
+                    )}
+                    <button
+                      onClick={() => setActivePanel(panelKind === "photo" ? null : { cpId: cp.id, kind: "photo" })}
+                      className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2.5 text-xs font-semibold transition ${
+                        cp.is_sample_stage && cp.status !== "waiting_external"
+                          ? "border border-[#E6E2D8] bg-white text-[#141413] hover:border-[#C96442]"
+                          : "bg-[#C96442] text-white hover:bg-[#B55333]"
+                      }`}
+                    >
+                      <Camera className="h-4 w-4" />
+                      {cp.is_sample_stage
+                        ? cp.status === "waiting_external"
+                          ? "Add Proof & Record Approval"
+                          : "Add Photo / Courier Slip"
+                        : "Add Proof Photo & Complete Step"}
+                    </button>
+                    {cp.photo_count > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleCompleteStep(cp)}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#1E1D1B] px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-[#32302D]"
+                      >
+                        <Check className="h-4 w-4" />
+                        {cp.is_sample_stage ? "Record Buyer Approval" : "Mark Step Complete"}
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-4 text-xs font-medium text-[#6B6860]">
+                    <button
+                      onClick={() => {
+                        setRemarkText(cp.remarks || "");
+                        setActivePanel(panelKind === "note" ? null : { cpId: cp.id, kind: "note" });
+                      }}
+                      className="hover:text-[#C96442]"
+                    >
+                      Note / Voice
+                    </button>
+                    <button onClick={() => handleMarkAwDetails(cp)} className="hover:text-[#C96442]">
+                      {cp.status === "awaiting_details" ? "Details received" : "A/W Details"}
+                    </button>
+                    {!cp.is_sample_stage && (
+                      <button onClick={() => handleToggleExternalWait(cp)} className="hover:text-[#C96442]">
+                        {cp.clock_mode === "external" ? "Resume internal clock" : "Waiting on vendor/buyer"}
+                      </button>
+                    )}
+                    <button
+                      onClick={() => setActivePanel(panelKind === "delay" ? null : { cpId: cp.id, kind: "delay" })}
+                      className="hover:text-[#C96442]"
+                    >
+                      Log delay reason
+                    </button>
+                    {(cp.stage_key === "lab_dip" || cp.stage_key === "strike_off" || cp.is_optional) && (
+                      <button onClick={() => handleMarkNotApplicable(cp)} className="hover:text-[#141413]">
+                        Mark N/A
+                      </button>
+                    )}
+                    {cp.supports_rejection_loop && (
+                      <button
+                        onClick={() => setActivePanel(panelKind === "reject" ? null : { cpId: cp.id, kind: "reject" })}
+                        className="hover:text-[#B91C1C]"
+                      >
+                        Buyer rejected
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Expandable Inline Panels */}
+                {panelKind === "photo" && (
+                  <div className="mt-4 rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] p-4 text-xs">
+                    <div className="mb-3 font-semibold text-[#141413]">
+                      Upload proof photo (DC, fabric swatch, or courier slip) for {cp.stage_label}
+                    </div>
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                      <select value={photoType} onChange={(e) => setPhotoType(e.target.value)} className="rounded-lg border border-[#E6E2D8] bg-white px-3 py-2 font-medium">
+                        <option value="dc_photo">DC (Delivery Challan) Photo</option>
+                        <option value="fabric_photo">Fabric / Swatch Photo</option>
+                        <option value="process_photo">Process / Sample Photo</option>
+                        <option value="courier_slip">Courier Slip / AWB</option>
+                      </select>
+                      <input value={photoAwb} onChange={(e) => setPhotoAwb(e.target.value)} placeholder="DC number or AWB" className="rounded-lg border border-[#E6E2D8] bg-white px-3 py-2" />
+                      <input value={photoCaption} onChange={(e) => setPhotoCaption(e.target.value)} placeholder="Short note (optional)" className="rounded-lg border border-[#E6E2D8] bg-white px-3 py-2" />
+                    </div>
+                    <div className="mt-3 flex flex-wrap items-center gap-2.5">
+                      {cp.is_sample_stage && cp.status !== "waiting_external" && (
+                        <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#C96442] px-4 py-2 font-semibold text-white hover:bg-[#B55333]">
+                          <Send className="h-3.5 w-3.5" />
+                          Upload Proof & Mark Sent
+                          <input
+                            type="file"
+                            accept="image/*,.pdf"
+                            capture={settings?.live_camera_only ? "environment" : undefined}
+                            className="hidden"
+                            onChange={(e) => handlePhotoUpload(cp, e.target.files?.[0] || null, "waiting_external")}
+                          />
+                        </label>
+                      )}
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#1E1D1B] px-4 py-2 font-semibold text-white transition hover:bg-[#32302D]">
+                        <Camera className="h-3.5 w-3.5" />
+                        {cp.is_sample_stage ? "Upload Proof & Record Approval" : "Upload Photo & Complete"}
+                        <input
+                          type="file"
+                          accept="image/*,.pdf"
+                          capture={settings?.live_camera_only ? "environment" : undefined}
+                          className="hidden"
+                          onChange={(e) => handlePhotoUpload(cp, e.target.files?.[0] || null, "approved")}
+                        />
+                      </label>
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[#E6E2D8] bg-white px-4 py-2 font-semibold text-[#141413]">
+                        Attach Photo Only
+                        <input
+                          type="file"
+                          accept="image/*,.pdf"
+                          capture={settings?.live_camera_only ? "environment" : undefined}
+                          className="hidden"
+                          onChange={(e) => handlePhotoUpload(cp, e.target.files?.[0] || null, "")}
+                        />
+                      </label>
+                      <button onClick={() => setActivePanel(null)} className="ml-auto text-[#6B6860]">Cancel</button>
+                    </div>
+                  </div>
+                )}
+
+                {panelKind === "note" && (
+                  <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] p-3 text-xs">
+                    <input value={remarkText} onChange={(e) => setRemarkText(e.target.value)} placeholder="Type or dictate update..." className="min-w-[200px] flex-1 rounded-lg border border-[#E6E2D8] bg-white px-3 py-2" />
+                    <select value={voiceLang} onChange={(e) => setVoiceLang(e.target.value as "en-IN" | "ta-IN")} className="rounded-lg border border-[#E6E2D8] bg-white px-2 py-2">
+                      <option value="en-IN">English</option>
+                      <option value="ta-IN">தமிழ்</option>
+                    </select>
+                    <button
+                      onClick={() => startVoiceDictation(voiceLang, (t) => setRemarkText((p) => (p ? `${p} ${t}` : t)), (err) => flash("err", err))}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#E6E2D8] bg-white px-3 py-2 font-semibold text-[#C96442]"
+                    >
+                      <Mic className="h-3.5 w-3.5" /> Speak
+                    </button>
+                    <button
+                      onClick={async () => {
+                        await api.updateCheckpoint(cp.id, { remarks: remarkText, actor_id: actorId });
+                        setActivePanel(null);
+                        flash("ok", "Note saved.");
+                        await load();
+                      }}
+                      className="rounded-lg bg-[#C96442] px-4 py-2 font-semibold text-white"
+                    >
+                      Save
+                    </button>
+                  </div>
+                )}
+
+                {panelKind === "delay" && (
+                  <div className="mt-4 space-y-2.5 rounded-xl border border-[#EAD4C8] bg-[#FBF1EC] p-4 text-xs">
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                      <select value={delayCat} onChange={(e) => setDelayCat(e.target.value)} className="rounded-lg border border-[#E6E2D8] bg-white px-3 py-2 font-medium">
+                        {DELAY_REASONS.map((r) => (<option key={r} value={r}>{r}</option>))}
+                      </select>
+                      <input value={delayNote} onChange={(e) => setDelayNote(e.target.value)} placeholder="Explain what caused the delay..." className="rounded-lg border border-[#E6E2D8] bg-white px-3 py-2" />
+                      <input type="date" value={delayEta} onChange={(e) => setDelayEta(e.target.value)} className="rounded-lg border border-[#E6E2D8] bg-white px-3 py-2" />
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <button onClick={() => setActivePanel(null)} className="px-3 py-1.5 text-[#6B6860]">Cancel</button>
+                      <button
+                        onClick={async () => {
+                          if (!delayNote.trim()) return flash("err", "Please describe the delay.");
+                          await api.submitDelayReason(cp.id, {
+                            delay_reason_category: delayCat,
+                            delay_reason_note: delayNote,
+                            revised_eta: delayEta || undefined,
+                            actor_id: actorId,
+                          });
+                          setDelayNote("");
+                          setActivePanel(null);
+                          flash("ok", "Delay reason logged.");
+                          await load();
+                        }}
+                        className="rounded-lg bg-[#C96442] px-4 py-1.5 font-semibold text-white"
+                      >
+                        Save Reason
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {panelKind === "reject" && (
+                  <div className="mt-4 space-y-2.5 rounded-xl border border-[#E7C7C4] bg-[#FBF2F1] p-4 text-xs">
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                      <input value={rejectReason} onChange={(e) => setRejectReason(e.target.value)} placeholder="Buyer rejection note..." className="rounded-lg border border-[#E6E2D8] bg-white px-3 py-2 sm:col-span-2" />
+                      <input type="date" value={rejectDate} onChange={(e) => setRejectDate(e.target.value)} className="rounded-lg border border-[#E6E2D8] bg-white px-3 py-2" />
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <button type="button" onClick={() => setActivePanel(null)} className="px-3 py-1.5 text-[#6B6860]">Cancel</button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (!rejectReason.trim()) return flash("err", "Enter buyer feedback.");
+                          await api.rejectCheckpoint(cp.id, { reason: rejectReason, new_target_date: rejectDate || undefined, actor_id: actorId });
+                          setRejectReason("");
+                          setActivePanel(null);
+                          flash("ok", `Started Round ${cp.revision_round + 1}.`);
+                          await load();
+                        }}
+                        className="rounded-lg bg-[#A64D48] px-4 py-1.5 font-semibold text-white hover:bg-[#8E3F3A]"
+                      >
+                        Reopen Step
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Shared Step Comments Thread (CEO / Manager / Merchandiser) */}
+                {renderStepComments(cp, true)}
+              </div>
+            );
+          })}
+        </section>
+      )}
+
+      {/* 2. MINIMIZABLE COMPLETED STEPS */}
+      {completedSteps.length > 0 && (
+        <section className="wt-card overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setCompletedSectionOpen((o) => !o)}
+            className="flex w-full flex-wrap items-center justify-between gap-3 px-5 py-4 text-left transition hover:bg-white/60"
+          >
+            <div className="flex min-w-0 flex-1 flex-col gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#EDF3EE] text-[#3F6951]">
+                  <Check className="h-3.5 w-3.5 stroke-[2.4]" />
+                </span>
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-[#5B5852]">
+                  Completed Steps ({completedSteps.length})
+                </h2>
+              </div>
+              {!completedSectionOpen && (
+                <div className="flex flex-wrap gap-1.5 pl-8">
+                  {completedSteps.map((cp) => (
+                    <span
+                      key={cp.id}
+                      className="inline-flex items-center gap-1 rounded-full bg-[#EDF3EE] px-2.5 py-0.5 text-[11px] font-medium text-[#3F6951]"
+                    >
+                      <Check className="h-2.5 w-2.5" />
+                      {cp.stage_label}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-[#ECEAE4] bg-white/90 px-3 py-1.5 text-xs font-semibold text-[#5B5852]">
+              {completedSectionOpen ? "Minimize" : "Show details"}
+              {completedSectionOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+            </span>
+          </button>
+
+          {completedSectionOpen && (
+            <div className="divide-y divide-[#F1EFEA] border-t border-[#F1EFEA]">
+              {completedSteps.map((cp) => {
+                const stepIdx = enabledSteps.findIndex((x) => x.id === cp.id);
+                const isExpanded = expandedDoneId === cp.id;
+                return (
+                  <div key={cp.id} id={`step-card-${cp.id}`} className="px-5 py-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setExpandedDoneId(isExpanded ? null : cp.id)}
+                        className="flex flex-1 items-center gap-3 text-left"
+                      >
+                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#EDF3EE] text-[#3F6951]">
+                          <Check className="h-3.5 w-3.5" />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2 text-sm">
+                            <span className="text-xs text-[#8C8880]">Step {stepIdx}</span>
+                            <span className="font-semibold text-[#161514]">{cp.stage_label}</span>
+                            <span className="text-xs font-medium text-[#4B755D]">· {cp.timing_label}</span>
+                            {cp.vendor && <span className="text-xs text-[#6B6860]">· {cp.vendor.name}</span>}
+                          </div>
+                          {cp.remarks && <p className="mt-0.5 truncate text-xs text-[#6B6860]">{cp.remarks}</p>}
+                        </div>
+                      </button>
+
+                      <div className="flex items-center gap-2">
+                        {cp.photos.map((ph) => (
+                          <button
+                            key={ph.id}
+                            type="button"
+                            onClick={() => setLightboxUrl(mediaUrl(ph.public_url))}
+                            className="h-9 w-12 overflow-hidden rounded-lg border border-[#E6E2D8] hover:border-[#D4673A]"
+                            title={ph.caption || ph.original_filename}
+                          >
+                            <img src={mediaUrl(ph.public_url)} alt={ph.caption} className="h-full w-full object-cover" />
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => setOpenCommentsIds((p) => ({ ...p, [cp.id]: !p[cp.id] }))}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#ECEAE4] bg-white px-2.5 py-1 text-[11px] font-medium text-[#5B5852] transition hover:border-[#D4673A]/50 hover:text-[#D4673A]"
+                        >
+                          <MessageSquare className="h-3 w-3" />
+                          {(cp.comments || []).length > 0 ? `Comments (${cp.comments?.length})` : "Comment"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setExpandedDoneId(isExpanded ? null : cp.id)}
+                          className="p-1 text-[#8C8880] hover:text-[#161514]"
+                        >
+                          {isExpanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {renderStepComments(cp, false)}
+
+                    {isExpanded && (
+                      <div className="mt-3 space-y-2 border-t border-[#F1EFEA] pt-3 text-xs text-[#5B5852]">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div>
+                            Completed by <strong>{cp.completed_by_name || "Staff"}</strong>
+                            {cp.completed_at && ` on ${formatDateNice(cp.completed_at)}`}
+                            {cp.courier_awb && ` · Ref/AWB: ${cp.courier_awb}`}
+                          </div>
+                          {cp.supports_rejection_loop && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await api.rejectCheckpoint(cp.id, { reason: "Reopened after buyer revision feedback", actor_id: actorId });
+                                flash("ok", `Reopened ${cp.stage_label} for Round ${cp.revision_round + 1}.`);
+                                await load();
+                                onRefreshParent();
+                              }}
+                              className="inline-flex items-center gap-1 font-semibold text-[#9E4742] hover:underline"
+                            >
+                              <RotateCcw className="h-3 w-3" /> Buyer rejected — reopen step
+                            </button>
+                          )}
+                        </div>
+                        {(cp.colorways || []).length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            {(cp.colorways || []).map((cw) => (
+                              <span key={cw.id} className="rounded-full bg-[#EDF3EE] px-2.5 py-0.5 text-[11px] font-medium text-[#3F6951]">
+                                {cw.color_name} · {cw.status} (R{cw.round_number})
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* 3. DOWNSTREAM LOCKED GATES */}
+      {lockedSteps.length > 0 && (
+        <section className="space-y-2">
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-[#8A857C]">
+            Downstream Gates ({lockedSteps.length}) — Locked Until Dependencies Pass
+          </h2>
+          <div className="divide-y divide-[#EFECE4] overflow-hidden rounded-2xl border border-[#E6E2D8] bg-white/80">
+            {lockedSteps.map((cp) => {
+              const stepIdx = enabledSteps.findIndex((x) => x.id === cp.id);
+              return (
+                <div
+                  key={cp.id}
+                  id={`step-card-${cp.id}`}
+                  className="px-5 py-3.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#F4F2EC] text-[#8A857C]">
+                        <Lock className="h-3 w-3" />
+                      </span>
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[#8A857C]">Step {stepIdx}</span>
+                          <span className="text-sm font-medium text-[#57534E]">{cp.stage_label}</span>
+                          <span className="text-[11px] text-[#A39E95]">· {cp.locked_reason || "Upcoming"}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      {renderVendorPicker(cp, true)}
+                      <input
+                        type="date"
+                        value={cp.target_date ? cp.target_date.slice(0, 10) : ""}
+                        onChange={(e) => handleDateChange(cp, e.target.value)}
+                        title="Plan target date"
+                        className="rounded-lg border border-[#E6E2D8] bg-white px-2 py-1 text-[11px] text-[#57534E]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setOpenCommentsIds((p) => ({ ...p, [cp.id]: !p[cp.id] }))}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#ECEAE4] bg-white px-2.5 py-1 text-[11px] font-medium text-[#5B5852] transition hover:border-[#D4673A]/50 hover:text-[#D4673A]"
+                      >
+                        <MessageSquare className="h-3 w-3" />
+                        {(cp.comments || []).length > 0 ? `Comments (${cp.comments?.length})` : "Comment"}
+                      </button>
+                    </div>
+                  </div>
+                  {renderStepComments(cp, false)}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Collapsible Order Specs, Split Shipments & Buyer Rules */}
+      <section className="rounded-2xl border border-[#E6E2D8] bg-white">
+        <button
+          type="button"
+          onClick={() => setShowOrderDetails(!showOrderDetails)}
+          className="flex w-full items-center justify-between px-6 py-4 text-left"
+        >
+          <div>
+            <h2 className="font-serif text-lg font-semibold text-[#141413]">Order Details, Split Shipments & Buyer Rules</h2>
+            <p className="text-xs text-[#6B6860]">
+              Fabric, colors, sizes, {(style.sub_pos || []).length} shipment split(s), {(style.penalty_warnings || []).length} buyer rule(s)
+            </p>
+          </div>
+          {showOrderDetails ? <ChevronUp className="h-4 w-4 text-[#6B6860]" /> : <ChevronDown className="h-4 w-4 text-[#6B6860]" />}
+        </button>
+
+        {showOrderDetails && (
+          <div className="space-y-4 border-t border-[#EFECE4] px-6 py-5 text-xs">
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div className="space-y-1.5 rounded-xl bg-[#FAF9F5] p-4">
+                <div className="font-semibold text-[#141413]">Technical Specifications</div>
+                <div><strong>Fabric:</strong> {style.fabric_description || "—"}</div>
+                <div><strong>Colors:</strong> {(style.colors || []).join(", ") || "—"}</div>
+                <div><strong>Sizes:</strong> {(style.sizes || []).join(", ") || "—"}</div>
+                <div><strong>Port / Incoterms:</strong> {style.port_of_loading || "—"} · {style.forwarder || "—"}</div>
+                <div><strong>Payment:</strong> {style.payment_terms || "—"}</div>
+                {style.testing_requirements && <div><strong>Testing:</strong> {style.testing_requirements}</div>}
+                {style.packing_and_label_notes && <div><strong>Packing:</strong> {style.packing_and_label_notes}</div>}
+              </div>
+
+              <div className="space-y-2 rounded-xl border border-[#E8C8C5] bg-[#FBF2F1]/70 p-4">
+                <div className="font-semibold text-[#9E4742]">Buyer Compliance &amp; Penalty Clauses</div>
+                {(style.penalty_warnings || []).length === 0 ? (
+                  <p className="text-[#6B6860]">No penalty clauses flagged.</p>
+                ) : (
+                  (style.penalty_warnings || []).map((w, i) => (
+                    <div key={i}>
+                      <div className="font-semibold text-[#141413]">{w.title}</div>
+                      <div className="text-[#57534E]">{w.clause}</div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {(style.sub_pos || []).length > 0 && (
+              <div className="overflow-x-auto rounded-xl border border-[#E6E2D8]">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-[#FAF9F5] text-[#6B6860]">
+                    <tr>
+                      <th className="px-3 py-2">Sub-PO</th>
+                      <th className="px-3 py-2">Destination</th>
+                      <th className="px-3 py-2">Ship Date</th>
+                      <th className="px-3 py-2 text-right">Pieces</th>
+                      <th className="px-3 py-2 text-right">Value</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#EFECE4]">
+                    {(style.sub_pos || []).map((sp) => (
+                      <tr key={sp.id}>
+                        <td className="px-3 py-2 font-semibold text-[#141413]">{sp.sub_po_number}</td>
+                        <td className="px-3 py-2 text-[#57534E]">{sp.destination}</td>
+                        <td className="px-3 py-2 tabular-nums">{sp.shipment_date || "—"}</td>
+                        <td className="px-3 py-2 text-right font-semibold tabular-nums">{sp.total_pieces.toLocaleString()}</td>
+                        <td className="px-3 py-2 text-right tabular-nums">{formatMoney(sp.net_value, style.currency)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {(style.revisions || []).length > 0 && (
+              <div className="rounded-xl border border-[#EAD4C8] bg-[#FBF1EC]/70 p-4">
+                <div className="mb-2 font-semibold text-[#C96442]">PO Revision History</div>
+                {(style.revisions || []).map((r) => (
+                  <div key={r.id} className="mb-2 last:mb-0">
+                    <div className="font-semibold text-[#141413]">
+                      Rev {r.from_revision} → {r.to_revision} ({r.source_filename})
+                    </div>
+                    <ul className="mt-1 list-disc pl-4 text-[#57534E]">
+                      {r.diffs.map((d, i) => (
+                        <li key={i}>
+                          <strong>{d.label}:</strong> {String(d.old_value)} → {String(d.new_value)}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* FLOATING BOTTOM-RIGHT QUICK CONTACT BAR (Call · WhatsApp · Message Responsible Staff) */}
+      <div className="fixed bottom-5 right-5 z-40 flex flex-col items-end gap-2">
+        {msgPopoverOpen && (
+          <div className="w-80 rounded-2xl border border-[#E6E2D8] bg-white p-4 shadow-2xl">
+            <div className="mb-2 flex items-center justify-between">
+              <div className="text-xs font-semibold text-[#141413]">Message {staffName}</div>
+              <button onClick={() => setMsgPopoverOpen(false)} className="text-[#8A857C] hover:text-[#141413]">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <textarea
+              rows={3}
+              value={directMsg}
+              onChange={(e) => setDirectMsg(e.target.value)}
+              placeholder={`Ask ${staffName.split(" ")[0]} for an update on ${primaryCurrent?.stage_label || "this style"}...`}
+              className="w-full rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] p-2.5 text-xs outline-none focus:border-[#C96442]"
+            />
+            <div className="mt-2 flex items-center justify-between">
+              <span className="text-[10px] text-[#8A857C]">Sends App Push + WhatsApp</span>
+              <button
+                disabled={sendingMsg}
+                onClick={handleSendDirectMessage}
+                className="inline-flex items-center gap-1 rounded-lg bg-[#C96442] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#B55333]"
+              >
+                <Send className="h-3 w-3" /> {sendingMsg ? "Sending..." : "Send"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="wt-glass-pill flex items-center gap-1.5 rounded-full px-2.5 py-1.5">
+          <span className="hidden pl-2 pr-1 text-xs font-semibold text-[#161514] sm:inline">{staffName}</span>
+          {staffPhone && (
+            <a
+              href={`tel:${staffPhone}`}
+              title={`Call ${staffName}`}
+              className="inline-flex items-center gap-1 rounded-full bg-[#1E1D1B] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#32302D]"
+            >
+              <Phone className="h-3.5 w-3.5" />
+              Call
+            </a>
+          )}
+          {staffWaDigits && (
+            <a
+              href={`https://wa.me/${staffWaDigits}?text=${waText}`}
+              target="_blank"
+              rel="noreferrer"
+              title={`WhatsApp ${staffName}`}
+              className="inline-flex items-center gap-1 rounded-full bg-[#4B755D] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#3D614D]"
+            >
+              <MessageCircle className="h-3.5 w-3.5" />
+              WhatsApp
+            </a>
+          )}
+          {canManage && primaryCurrent && (
+            <button
+              type="button"
+              onClick={() => setMsgPopoverOpen(!msgPopoverOpen)}
+              title={`Send in-app message to ${staffName}`}
+              className="inline-flex items-center gap-1 rounded-full bg-[#D4673A] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#BE552B]"
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              Message
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Garment Flat & Proof Photo Lightbox */}
+      {lightboxUrl && (
+        <div
+          onClick={() => setLightboxUrl(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#161514]/65 p-4 backdrop-blur-md"
+        >
+          <div className="relative max-w-3xl overflow-hidden rounded-3xl border border-white/60 bg-white/95 p-3 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              onClick={() => setLightboxUrl(null)}
+              className="absolute right-5 top-5 rounded-full bg-[#161514]/80 p-1.5 text-white transition hover:bg-[#161514]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+            <img src={lightboxUrl} alt="Garment flat or checkpoint proof" className="max-h-[82vh] w-full rounded-2xl bg-white object-contain" />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

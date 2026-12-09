@@ -1,0 +1,939 @@
+"use client";
+
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  AlertCircle,
+  ArrowRight,
+  Bell,
+  CalendarClock,
+  Camera,
+  Check,
+  CheckCheck,
+  ChevronDown,
+  ChevronUp,
+  CloudOff,
+  MapPin,
+  MessageSquare,
+  Mic,
+  Navigation,
+  Phone,
+  RefreshCw,
+  Send,
+  Smartphone,
+} from "lucide-react";
+import type { AppSettingsData, StaffTaskCard, StaffWorkspaceData, UserItem } from "@/lib/types";
+import { api, mediaUrl } from "@/lib/api";
+import { registerWebPushServiceWorker, startVoiceDictation } from "@/lib/native";
+import {
+  dataUrlToFile,
+  enqueueOfflinePhoto,
+  getOfflineQueue,
+  removeQueuedItem,
+  type QueuedPhotoUpload,
+} from "@/lib/offlineQueue";
+
+interface Props {
+  users: UserItem[];
+  selectedStaffId: number;
+  canSwitchStaff?: boolean;
+  onSelectStaff: (id: number) => void;
+  settings: AppSettingsData | null;
+  onOpenStyle: (styleId: number) => void;
+  onRefreshParent: () => void;
+}
+
+const DELAY_REASONS = [
+  "Yarn Mill Delay",
+  "Dyeing Shade Re-dip",
+  "Printing / Embroidery Backlog",
+  "Testing Lab Queue",
+  "Buyer Spec / Artwork Change",
+  "Trims & Labels Delay",
+  "Internal Backlog",
+];
+
+const TRACK_LABELS: Record<string, string> = {
+  intake: "Intake",
+  initial_sampling: "Initial Sampling",
+  fabric_prep: "Bulk Fabric",
+  pp_approval: "Pre-Production",
+  final_samples: "Final Samples",
+};
+
+function formatDateShort(iso: string | null): string {
+  if (!iso) return "Ship TBD";
+  try {
+    return new Date(iso.slice(0, 10) + "T00:00:00").toLocaleDateString("en-GB", {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+    });
+  } catch {
+    return iso;
+  }
+}
+
+export default function StaffWorkspaceView({
+  users,
+  selectedStaffId,
+  canSwitchStaff = true,
+  onSelectStaff,
+  settings,
+  onOpenStyle,
+  onRefreshParent,
+}: Props) {
+  const [data, setData] = useState<StaffWorkspaceData | null>(null);
+  const [subTab, setSubTab] = useState<"tasks" | "alerts" | "record">("tasks");
+  const [msg, setMsg] = useState("");
+  const [photoType, setPhotoType] = useState("dc_photo");
+  const [remarkDraft, setRemarkDraft] = useState<Record<number, string>>({});
+  const [delayOpenId, setDelayOpenId] = useState<number | null>(null);
+  const [delayCat, setDelayCat] = useState(DELAY_REASONS[0]);
+  const [delayNote, setDelayNote] = useState("");
+  const [delayEta, setDelayEta] = useState("");
+  const [voiceLang, setVoiceLang] = useState<"en-IN" | "ta-IN">("en-IN");
+  const [offlineQueue, setOfflineQueue] = useState<QueuedPhotoUpload[]>([]);
+  const [syncingQueue, setSyncingQueue] = useState(false);
+  const [recentCompletedOpen, setRecentCompletedOpen] = useState(false);
+  const [commentOpenMap, setCommentOpenMap] = useState<Record<number, boolean>>({});
+  const [commentDrafts, setCommentDrafts] = useState<Record<number, string>>({});
+  const [postingCommentId, setPostingCommentId] = useState<number | null>(null);
+
+  const load = useCallback(async () => {
+    const res = await api.getStaffWorkspace(selectedStaffId);
+    setData(res);
+  }, [selectedStaffId]);
+
+  useEffect(() => {
+    load();
+    setOfflineQueue(getOfflineQueue());
+  }, [load]);
+
+  const flash = (t: string) => {
+    setMsg(t);
+    setTimeout(() => setMsg(""), 5000);
+  };
+
+  const flushOfflineQueue = useCallback(async () => {
+    const items = getOfflineQueue();
+    if (!items.length) return;
+    setSyncingQueue(true);
+    let synced = 0;
+    for (const item of items) {
+      try {
+        const f = dataUrlToFile(item.dataUrl, item.filename, item.mimeType);
+        await api.uploadCheckpointPhoto(item.checkpointId, f, {
+          photo_type: item.photoType,
+          caption: item.caption,
+          courier_awb: item.courierAwb,
+          capture_source: "live_camera",
+          uploaded_by_id: item.uploadedById,
+          mark_status: item.markStatus,
+        });
+        removeQueuedItem(item.id);
+        synced += 1;
+      } catch {
+        // Still offline or server unreachable — keep in queue cleanly
+      }
+    }
+    setOfflineQueue(getOfflineQueue());
+    setSyncingQueue(false);
+    if (synced > 0) {
+      flash(`Synced ${synced} queued offline proof photo(s) to server.`);
+      await load();
+      onRefreshParent();
+    }
+  }, [load, onRefreshParent]);
+
+  useEffect(() => {
+    const onOnline = () => flushOfflineQueue();
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [flushOfflineQueue]);
+
+  const staffUsers = users.filter((u) => u.active && u.role !== "owner");
+  const unreadAlerts = (data?.my_alerts || []).filter((a) => !a.acknowledged_at).length;
+  const planningTasks = data?.planning_tasks || [];
+  const totalActionTasks = planningTasks.length + (data?.behind_tasks.length || 0) + (data?.active_tasks.length || 0);
+
+  const handlePhotoComplete = async (
+    card: StaffTaskCard,
+    file: File | null,
+    targetStatus: "approved" | "waiting_external" = "approved"
+  ) => {
+    if (!file) return;
+    const caption =
+      remarkDraft[card.checkpoint.id] ||
+      (targetStatus === "waiting_external"
+        ? `Sent ${card.checkpoint.stage_label} to buyer/lab`
+        : `Completed ${card.checkpoint.stage_label}`);
+    try {
+      await api.uploadCheckpointPhoto(card.checkpoint.id, file, {
+        photo_type: targetStatus === "waiting_external" ? "courier_slip" : photoType,
+        caption,
+        capture_source: "live_camera",
+        uploaded_by_id: selectedStaffId,
+        mark_status: targetStatus,
+      });
+      flash(
+        targetStatus === "waiting_external"
+          ? `Proof photo uploaded & '${card.checkpoint.stage_label}' marked SENT (waiting on buyer/lab approval).`
+          : `Proof photo uploaded & '${card.checkpoint.stage_label}' completed. Owner notified.`
+      );
+      await load();
+      onRefreshParent();
+    } catch (e) {
+      const isNetworkErr =
+        !navigator.onLine ||
+        String(e).toLowerCase().includes("fetch") ||
+        String(e).toLowerCase().includes("network");
+      if (isNetworkErr) {
+        await enqueueOfflinePhoto(file, {
+          checkpointId: card.checkpoint.id,
+          styleName: card.style_name,
+          stageLabel: card.checkpoint.stage_label,
+          photoType: targetStatus === "waiting_external" ? "courier_slip" : photoType,
+          caption,
+          courierAwb: "",
+          uploadedById: selectedStaffId,
+          markStatus: targetStatus,
+        });
+        setOfflineQueue(getOfflineQueue());
+        flash("No signal detected — photo saved to Offline Queue and will auto-upload when 4G/Wi-Fi returns.");
+      } else {
+        flash(`Could not update: ${String(e).replace(/^ApiError:\s*|^Error:\s*/i, "")}`);
+      }
+    }
+  };
+
+  const renderTaskCard = (card: StaffTaskCard, tone: "late" | "active" | "waiting") => {
+    const cp = card.checkpoint;
+    const cws = cp.colorways || [];
+    const trackLabel = TRACK_LABELS[cp.track || ""] || "Active Step";
+    const statusPillCls =
+      tone === "late"
+        ? "bg-[#FBF1F0] text-[#9E4742] ring-1 ring-[#E8C8C5]"
+        : tone === "waiting"
+        ? "bg-[#FBF6EC] text-[#8E642A] ring-1 ring-[#E7D3AD]"
+        : "bg-[#EDF3EE] text-[#3F6951] ring-1 ring-[#CADCCB]";
+    const statusDotCls =
+      tone === "late" ? "bg-[#B55B56]" : tone === "waiting" ? "bg-[#C28D47]" : "bg-[#6E997E]";
+
+    return (
+      <div key={cp.id} className="wt-card wt-card-hover p-5">
+        <div className="flex items-start gap-3.5">
+          {card.thumbnail_url && (
+            <button
+              type="button"
+              onClick={() => onOpenStyle(card.style_id)}
+              className="wt-garment-frame flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-2xl p-1 transition hover:scale-[1.03]"
+              title={`Open ${card.style_name}`}
+            >
+              <img src={mediaUrl(card.thumbnail_url)} alt={card.style_name} className="h-full w-full object-contain" />
+            </button>
+          )}
+
+          <div className="min-w-0 flex-1">
+            {/* Top Meta Row: Track pill + timing badge */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="rounded-md bg-[#F4F2EC] px-2 py-0.5 font-semibold text-[#5B5852]">
+                  {trackLabel}
+                </span>
+                <span className="font-semibold uppercase tracking-wider text-[#C85A2E]">{card.buyer_name}</span>
+                <span className="text-[#D4D0C8]">·</span>
+                <span className="text-[#8C8880]">PO {card.po_number}</span>
+                {card.is_covered_on_leave && (
+                  <span className="rounded-full bg-[#FFF4EE] px-2 py-0.5 text-[10px] font-semibold text-[#C85A2E]">
+                    Covering for {card.original_merchandiser_name}
+                  </span>
+                )}
+              </div>
+
+              <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${statusPillCls}`}>
+                <span className={`h-1.5 w-1.5 rounded-full ${statusDotCls}`} />
+                {cp.timing_label}
+              </span>
+            </div>
+
+            {/* PRIMARY HERO HEADING = THE ACTUAL STEP / TASK NAME */}
+            <div className="mt-1.5 flex flex-wrap items-baseline justify-between gap-2">
+              <h3 className="text-[19px] font-semibold leading-snug tracking-[-0.015em] text-[#161514]">
+                {cp.stage_label}
+              </h3>
+              {cp.target_date && (
+                <span className="text-[11px] font-medium text-[#8C8880] tabular-nums">
+                  Target {formatDateShort(cp.target_date)}
+                </span>
+              )}
+            </div>
+
+            {/* SECONDARY CLICKABLE SUBTITLE = STYLE & ORDER CONTEXT */}
+            <button
+              type="button"
+              onClick={() => onOpenStyle(card.style_id)}
+              className="group mt-0.5 inline-flex max-w-full items-center gap-1 text-left text-xs font-medium text-[#5B5852] transition hover:text-[#DC5F30]"
+            >
+              <span className="truncate">{card.style_name}</span>
+              <ArrowRight className="h-3 w-3 shrink-0 text-[#B4B0A8] transition group-hover:translate-x-0.5 group-hover:text-[#DC5F30]" />
+            </button>
+            <div className="mt-0.5 text-[11px] text-[#8C8880] tabular-nums">
+              {card.total_pieces.toLocaleString()} pcs · Handover {formatDateShort(card.shipment_date)}
+            </div>
+
+            {cws.length > 0 && (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {cws.map((cw) => (
+                  <span
+                    key={cw.id}
+                    className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                      cw.status === "approved"
+                        ? "bg-[#EDF3EE] text-[#3F6951]"
+                        : cw.status === "rejected"
+                        ? "bg-[#FBF1F0] text-[#9E4742]"
+                        : "bg-[#F4F2EC] text-[#5B5852]"
+                    }`}
+                  >
+                    {cw.color_name} ({cw.status} R{cw.round_number})
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {cp.owner_asked_reason_at && !cp.delay_reason_category && (
+          <div className="mt-3 flex items-center gap-2 rounded-xl border border-[#E8C8C5] bg-[#FBF2F1] px-3.5 py-2.5 text-xs font-medium text-[#9E4742]">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            Owner asked for a delay reason &amp; revised date on this step.
+          </div>
+        )}
+
+        {cp.vendor && (
+          <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#F1EFEA] bg-[#FAF9F6] px-3.5 py-2.5 text-xs">
+            <div className="flex items-center gap-2 text-[#5B5852]">
+              <MapPin className="h-3.5 w-3.5 shrink-0 text-[#D4673A]" />
+              <span>
+                <strong className="text-[#161514]">{cp.vendor.name}</strong> · {cp.vendor.address} ({cp.vendor.distance_km} km)
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <a
+                href={cp.vendor.google_maps_url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded-lg bg-[#D4673A] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#BE552B]"
+              >
+                <Navigation className="h-3.5 w-3.5" /> Navigate
+              </a>
+              <a
+                href={`tel:${cp.vendor.phone}`}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#161514] hover:border-[#D4673A]/50"
+              >
+                <Phone className="h-3.5 w-3.5 text-[#D4673A]" /> Call
+              </a>
+            </div>
+          </div>
+        )}
+
+        <div className="mt-3.5 space-y-2.5">
+          <div className="flex gap-1.5">
+            <input
+              value={remarkDraft[cp.id] ?? cp.remarks ?? ""}
+              onChange={(e) => setRemarkDraft((p) => ({ ...p, [cp.id]: e.target.value }))}
+              placeholder="Type or speak floor update..."
+              className="flex-1 rounded-xl border border-[#E6E2D8] bg-[#FAF9F6] px-3 py-2 text-xs outline-none focus:border-[#D4673A]"
+            />
+            <button
+              type="button"
+              onClick={() =>
+                startVoiceDictation(
+                  voiceLang,
+                  (t) => setRemarkDraft((p) => ({ ...p, [cp.id]: p[cp.id] ? `${p[cp.id]} ${t}` : t })),
+                  (err) => flash(err)
+                )
+              }
+              title="Voice note"
+              className="rounded-xl border border-[#E6E2D8] bg-white px-3 text-[#D4673A] hover:border-[#D4673A]"
+            >
+              <Mic className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={photoType}
+              onChange={(e) => setPhotoType(e.target.value)}
+              className="rounded-xl border border-[#E6E2D8] bg-white px-2.5 py-2 text-xs font-medium text-[#161514]"
+            >
+              <option value="dc_photo">DC Photo</option>
+              <option value="fabric_photo">Fabric Photo</option>
+              <option value="process_photo">Process Photo</option>
+              <option value="courier_slip">Courier Slip</option>
+            </select>
+
+            {cp.is_sample_stage && cp.status !== "waiting_external" ? (
+              <label className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-gradient-to-b from-[#E57543] to-[#C85629] px-4 py-2 text-xs font-semibold text-white shadow-[0_2px_8px_rgba(200,86,41,0.2)] transition hover:brightness-105">
+                <Camera className="h-4 w-4" />
+                Add Proof Photo &amp; Mark Sent
+                <input
+                  type="file"
+                  accept="image/*,.pdf"
+                  capture={settings?.live_camera_only ? "environment" : undefined}
+                  className="hidden"
+                  onChange={(e) => handlePhotoComplete(card, e.target.files?.[0] || null, "waiting_external")}
+                />
+              </label>
+            ) : (
+              <label className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[#1E1D1B] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#32302D]">
+                <Camera className="h-4 w-4" />
+                {cp.is_sample_stage ? "Add Proof & Record Approval" : "Add Proof Photo & Finish Step"}
+                <input
+                  type="file"
+                  accept="image/*,.pdf"
+                  capture={settings?.live_camera_only ? "environment" : undefined}
+                  className="hidden"
+                  onChange={(e) => handlePhotoComplete(card, e.target.files?.[0] || null, "approved")}
+                />
+              </label>
+            )}
+
+            {tone === "late" && (
+              <button
+                type="button"
+                onClick={() => setDelayOpenId(delayOpenId === cp.id ? null : cp.id)}
+                className="rounded-xl border border-[#E6C5C2] bg-[#FBF2F1] px-3.5 py-2 text-xs font-semibold text-[#9E4742] transition hover:bg-[#F5E4E2]"
+              >
+                Give Delay Reason
+              </button>
+            )}
+          </div>
+        </div>
+
+        {delayOpenId === cp.id && (
+          <div className="mt-3 space-y-2 rounded-xl border border-[#ECD8CD] bg-[#FCF7F4] p-3 text-xs">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <select
+                value={delayCat}
+                onChange={(e) => setDelayCat(e.target.value)}
+                className="rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1.5 font-medium"
+              >
+                {DELAY_REASONS.map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
+              </select>
+              <input
+                value={delayNote}
+                onChange={(e) => setDelayNote(e.target.value)}
+                placeholder="Explain reason..."
+                className="rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1.5"
+              />
+              <input
+                type="date"
+                value={delayEta}
+                onChange={(e) => setDelayEta(e.target.value)}
+                className="rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1.5"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setDelayOpenId(null)} className="px-2.5 py-1 text-[#6B6860]">
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!delayNote.trim()) return flash("Please enter a short reason.");
+                  await api.submitDelayReason(cp.id, {
+                    delay_reason_category: delayCat,
+                    delay_reason_note: delayNote,
+                    revised_eta: delayEta || undefined,
+                    actor_id: selectedStaffId,
+                  });
+                  setDelayOpenId(null);
+                  setDelayNote("");
+                  flash("Delay reason sent to Owner.");
+                  await load();
+                  onRefreshParent();
+                }}
+                className="rounded-lg bg-[#D4673A] px-3.5 py-1.5 font-semibold text-white hover:bg-[#BE552B]"
+              >
+                Send to Owner
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Shared Step Comments Thread (CEO / Manager / Merchandiser) */}
+        <div className="mt-3 border-t border-[#F2F0EB] pt-2.5 text-xs">
+          <button
+            type="button"
+            onClick={() => {
+              const currentlyVisible =
+                commentOpenMap[cp.id] !== undefined ? commentOpenMap[cp.id] : (cp.comments || []).length > 0;
+              setCommentOpenMap((p) => ({ ...p, [cp.id]: !currentlyVisible }));
+            }}
+            className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#5B5852] hover:text-[#D4673A]"
+          >
+            <MessageSquare className="h-3.5 w-3.5 text-[#D4673A]" />
+            Step Comments ({(cp.comments || []).length})
+            {(commentOpenMap[cp.id] !== undefined ? commentOpenMap[cp.id] : (cp.comments || []).length > 0) ? (
+              <ChevronUp className="h-3 w-3" />
+            ) : (
+              <ChevronDown className="h-3 w-3" />
+            )}
+          </button>
+
+          {(commentOpenMap[cp.id] !== undefined ? commentOpenMap[cp.id] : (cp.comments || []).length > 0) && (
+            <div className="mt-2 space-y-2 rounded-xl border border-[#EFECE6] bg-[#FAF9F6] p-3">
+              {(cp.comments || []).length === 0 ? (
+                <div className="text-[11px] text-[#8C8880]">No comments yet — add an update visible to Manager &amp; CEO.</div>
+              ) : (
+                (cp.comments || []).map((cm) => {
+                  const cmIst = cm.created_at
+                    ? new Date(/(?:Z|[+-]\d{2}:?\d{2})$/.test(cm.created_at) ? cm.created_at : `${cm.created_at}Z`).toLocaleString("en-GB", {
+                        timeZone: "Asia/Kolkata",
+                        day: "numeric",
+                        month: "short",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      }) + " IST"
+                    : "";
+                  return (
+                    <div key={cm.id} className="rounded-lg border border-[#EFECE6] bg-white px-2.5 py-2">
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold text-[#161514]">{cm.author_name}</span>
+                          <span className="rounded-full bg-[#F4F2EC] px-1.5 py-0.5 text-[9.5px] font-semibold text-[#5B5852]">
+                            {cm.author_role_label}
+                          </span>
+                        </div>
+                        <span className="text-[10px] text-[#8C8880]">{cmIst}</span>
+                      </div>
+                      <p className="mt-1 text-[11.5px] text-[#474540]">{cm.body}</p>
+                    </div>
+                  );
+                })
+              )}
+
+              <div className="flex gap-1.5">
+                <input
+                  value={commentDrafts[cp.id] || ""}
+                  onChange={(e) => setCommentDrafts((p) => ({ ...p, [cp.id]: e.target.value }))}
+                  placeholder="Write a comment..."
+                  className="flex-1 rounded-lg border border-[#E5E2DA] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-[#D4673A]"
+                />
+                <button
+                  type="button"
+                  disabled={postingCommentId === cp.id || !(commentDrafts[cp.id] || "").trim()}
+                  onClick={async () => {
+                    const body = (commentDrafts[cp.id] || "").trim();
+                    if (!body) return;
+                    setPostingCommentId(cp.id);
+                    try {
+                      await api.addCheckpointComment(cp.id, body);
+                      setCommentDrafts((p) => ({ ...p, [cp.id]: "" }));
+                      await load();
+                    } finally {
+                      setPostingCommentId(null);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[#1E1D1B] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#32302D] disabled:opacity-40"
+                >
+                  <Send className="h-3 w-3" /> Post
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="mx-auto max-w-3xl space-y-5">
+      {/* Editorial Dark-Warm Ambient Hero Card */}
+      <section className="wt-dark-glow relative overflow-hidden rounded-[26px] p-6 text-white shadow-[0_18px_48px_rgba(20,18,15,0.16)]">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/10 px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#F7B99D] backdrop-blur-md">
+              <Smartphone className="h-3 w-3" /> Floor Merchandiser App
+            </span>
+            <h1 className="mt-3 font-serif text-[32px] font-normal leading-tight tracking-[-0.02em] text-white">
+              {data?.user?.name || "Staff Workspace"}
+            </h1>
+            <p className="mt-1 max-w-md text-xs leading-relaxed text-white/65">
+              Unlocked parallel sampling &amp; fabric steps. Proof photos auto-queue safely offline inside dyeing &amp; knitting units.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {canSwitchStaff && (
+              <select
+                value={selectedStaffId}
+                onChange={(e) => onSelectStaff(Number(e.target.value))}
+                className="rounded-xl border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white outline-none backdrop-blur-md"
+              >
+                {staffUsers.map((u) => (
+                  <option key={u.id} value={u.id} className="bg-[#161514] text-white">
+                    {u.name} ({u.role})
+                  </option>
+                ))}
+              </select>
+            )}
+            <select
+              value={voiceLang}
+              onChange={(e) => setVoiceLang(e.target.value as "en-IN" | "ta-IN")}
+              className="rounded-xl border border-white/15 bg-white/10 px-2.5 py-1.5 text-xs font-medium text-white/90 backdrop-blur-md"
+            >
+              <option value="en-IN" className="bg-[#161514] text-white">
+                EN
+              </option>
+              <option value="ta-IN" className="bg-[#161514] text-white">
+                தமிழ்
+              </option>
+            </select>
+          </div>
+        </div>
+
+        {/* Frosted Glass Metric Strip */}
+        <div className="mt-5 grid grid-cols-4 gap-2.5">
+          {[
+            {
+              label: "Overdue",
+              val: data?.behind_tasks.length ?? 0,
+              tone: (data?.behind_tasks.length ?? 0) > 0 ? "text-[#F4B4B0]" : "text-[#B6D7C1]",
+            },
+            { label: "Active", val: (data?.active_tasks.length ?? 0) + planningTasks.length, tone: "text-white" },
+            { label: "Waiting", val: data?.waiting_tasks.length ?? 0, tone: "text-[#F2D399]" },
+            { label: "On-Time", val: `${data?.user?.on_time_rate_pct ?? 100}%`, tone: "text-[#F7B99D]" },
+          ].map((stat) => (
+            <div key={stat.label} className="rounded-2xl border border-white/10 bg-white/[0.07] px-3 py-2.5 backdrop-blur-md">
+              <div className="text-[10px] font-medium text-white/55">{stat.label}</div>
+              <div className={`mt-1 text-lg font-bold leading-none tabular-nums ${stat.tone}`}>{stat.val}</div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Offline Queue Banner */}
+      {offlineQueue.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#EAD4C8] bg-[#FCF6F2] px-4 py-3 text-xs text-[#9A4220]">
+          <div className="flex items-center gap-2">
+            <CloudOff className="h-4 w-4 shrink-0 text-[#D4673A]" />
+            <span>
+              <strong>{offlineQueue.length} proof photo(s) waiting in Offline Queue</strong> (saved safely on your phone).
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={syncingQueue}
+            onClick={flushOfflineQueue}
+            className="inline-flex items-center gap-1 rounded-lg bg-[#D4673A] px-3 py-1.5 font-semibold text-white hover:bg-[#BE552B]"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${syncingQueue ? "animate-spin" : ""}`} />
+            {syncingQueue ? "Syncing..." : "Sync Now"}
+          </button>
+        </div>
+      )}
+
+      {data?.user?.push_permission_status === "denied" && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#E8C8C5] bg-[#FBF2F1] px-4 py-3 text-xs text-[#9E4742]">
+          <span>
+            <strong>Notifications are turned off on your phone.</strong> The Owner Dashboard shows a warning until you turn them back on.
+          </span>
+          <button
+            type="button"
+            onClick={async () => {
+              const res = await registerWebPushServiceWorker();
+              flash(res.message);
+            }}
+            className="rounded-lg bg-[#A64D48] px-3 py-1.5 font-semibold text-white hover:bg-[#8E3F3A]"
+          >
+            Enable Now
+          </button>
+        </div>
+      )}
+
+      {msg && (
+        <div className="rounded-xl border border-[#EAD4C8] bg-[#FCF6F2] px-4 py-3 text-xs font-semibold text-[#C25427]">
+          {msg}
+        </div>
+      )}
+
+      <div className="inline-flex rounded-2xl border border-[#ECEAE4] bg-white p-1 text-xs font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+        <button
+          type="button"
+          onClick={() => setSubTab("tasks")}
+          className={`rounded-xl px-4 py-2 transition ${
+            subTab === "tasks"
+              ? "bg-gradient-to-b from-[#E57543] to-[#C85629] text-white shadow-xs"
+              : "text-[#64615B] hover:text-[#161514]"
+          }`}
+        >
+          My Tasks ({totalActionTasks})
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubTab("alerts")}
+          className={`rounded-xl px-4 py-2 transition ${
+            subTab === "alerts"
+              ? "bg-gradient-to-b from-[#E57543] to-[#C85629] text-white shadow-xs"
+              : "text-[#64615B] hover:text-[#161514]"
+          }`}
+        >
+          My Alerts {unreadAlerts > 0 ? `(${unreadAlerts})` : ""}
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubTab("record")}
+          className={`rounded-xl px-4 py-2 transition ${
+            subTab === "record"
+              ? "bg-gradient-to-b from-[#E57543] to-[#C85629] text-white shadow-xs"
+              : "text-[#64615B] hover:text-[#161514]"
+          }`}
+        >
+          My Record
+        </button>
+      </div>
+
+      {subTab === "tasks" && data && (
+        <div className="space-y-6">
+          {/* Step 0.5 Mandatory Date Planning Cards */}
+          {planningTasks.length > 0 && (
+            <section className="space-y-3">
+              <h2 className="text-[11px] font-semibold uppercase tracking-wider text-[#C25427]">
+                Action Required · Setup Planned Dates ({planningTasks.length})
+              </h2>
+              {planningTasks.map((pt) => (
+                <div
+                  key={pt.style_id}
+                  className="wt-card wt-card-hover flex flex-wrap items-center justify-between gap-4 border border-[#F0DDD3] bg-[#FFFCFA] p-5"
+                >
+                  <div className="flex min-w-0 flex-1 items-start gap-3.5">
+                    {pt.thumbnail_url && (
+                      <div className="wt-garment-frame flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-2xl p-1">
+                        <img
+                          src={mediaUrl(pt.thumbnail_url)}
+                          alt={pt.style_name}
+                          className="h-full w-full object-contain"
+                        />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span className="inline-flex items-center gap-1 rounded-md bg-[#FFF3EC] px-2 py-0.5 font-semibold text-[#C25427]">
+                          <CalendarClock className="h-3 w-3" /> Step 0.5 · Planning Gate
+                        </span>
+                        <span className="font-semibold uppercase tracking-wider text-[#C85A2E]">{pt.buyer_name}</span>
+                        <span className="text-[#D4D0C8]">·</span>
+                        <span className="text-[#8C8880]">PO {pt.po_number}</span>
+                      </div>
+                      <h3 className="mt-1.5 text-[18px] font-semibold tracking-[-0.015em] text-[#161514]">
+                        Setup Planned Milestone Dates
+                      </h3>
+                      <div className="mt-0.5 text-xs text-[#5B5852]">
+                        {pt.style_name} · {pt.missing_count} milestone{pt.missing_count === 1 ? "" : "s"} need dates before Step 1 unlocks
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-[#8C8880] tabular-nums">
+                        {pt.total_pieces.toLocaleString()} pcs · Handover {formatDateShort(pt.shipment_date)}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onOpenStyle(pt.style_id)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#1E1D1B] px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-[#32302D]"
+                  >
+                    Set Planned Dates <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </section>
+          )}
+
+          {data.behind_tasks.length > 0 && (
+            <section className="space-y-3">
+              <h2 className="text-[11px] font-semibold uppercase tracking-wider text-[#9E4742]">
+                Behind Schedule ({data.behind_tasks.length})
+              </h2>
+              {data.behind_tasks.map((c) => renderTaskCard(c, "late"))}
+            </section>
+          )}
+
+          {data.active_tasks.length > 0 && (
+            <section className="space-y-3">
+              <h2 className="text-[11px] font-semibold uppercase tracking-wider text-[#4B755D]">
+                Active Parallel Steps On Track ({data.active_tasks.length})
+              </h2>
+              {data.active_tasks.map((c) => renderTaskCard(c, "active"))}
+            </section>
+          )}
+
+          {data.waiting_tasks.length > 0 && (
+            <section className="space-y-3">
+              <h2 className="text-[11px] font-semibold uppercase tracking-wider text-[#8E642A]">
+                Waiting on Buyer / Lab ({data.waiting_tasks.length})
+              </h2>
+              {data.waiting_tasks.map((c) => renderTaskCard(c, "waiting"))}
+            </section>
+          )}
+
+          {planningTasks.length === 0 &&
+            data.behind_tasks.length === 0 &&
+            data.active_tasks.length === 0 &&
+            data.waiting_tasks.length === 0 && (
+              <div className="wt-card p-10 text-center text-sm text-[#8C8880]">
+                No active styles currently assigned to {data.user?.name}.
+              </div>
+            )}
+
+          {data.recent_completed.length > 0 && (
+            <section className="wt-card overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setRecentCompletedOpen(!recentCompletedOpen)}
+                className="flex w-full items-center justify-between px-5 py-3.5 text-left transition hover:bg-[#FAF9F6]"
+              >
+                <div className="flex items-center gap-2">
+                  <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#EDF3EE] text-[#3F6951]">
+                    <Check className="h-3 w-3" />
+                  </span>
+                  <span className="text-xs font-semibold uppercase tracking-wider text-[#5B5852]">
+                    Recently Completed ({data.recent_completed.length})
+                  </span>
+                </div>
+                <span className="inline-flex items-center gap-1 text-xs font-medium text-[#8C8880]">
+                  {recentCompletedOpen ? "Minimize" : "Show"}
+                  {recentCompletedOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                </span>
+              </button>
+
+              {recentCompletedOpen && (
+                <div className="divide-y divide-[#F2F0EB] border-t border-[#F2F0EB]">
+                  {data.recent_completed.map((rc) => (
+                    <div key={rc.checkpoint.id} className="flex items-center justify-between px-5 py-3 text-xs">
+                      <div className="flex items-center gap-2.5">
+                        <Check className="h-3.5 w-3.5 text-[#5D896F]" />
+                        <span>
+                          <strong className="text-[#161514]">{rc.checkpoint.stage_label}</strong> · {rc.buyer_name} — {rc.style_name}
+                        </span>
+                      </div>
+                      <span
+                        className={`font-medium ${
+                          rc.checkpoint.timeline_color === "red" ? "text-[#9E4742]" : "text-[#3F6951]"
+                        }`}
+                      >
+                        {rc.checkpoint.timing_label}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+      )}
+
+      {subTab === "alerts" && data && (
+        <div className="space-y-3">
+          {data.my_alerts.length === 0 ? (
+            <div className="wt-card p-10 text-center text-sm text-[#8C8880]">No alerts received yet.</div>
+          ) : (
+            data.my_alerts.map((a) => {
+              const isUrgent = [
+                "stage_lagging",
+                "silent_risk_24h",
+                "sample_rejected",
+                "shade_rejected",
+                "owner_ask_reason",
+                "push_off_watchdog",
+                "revision_diff_alert",
+              ].includes(a.event_type);
+              const sentIst = a.sent_at
+                ? new Date(/(?:Z|[+-]\d{2}:?\d{2})$/.test(a.sent_at) ? a.sent_at : `${a.sent_at}Z`).toLocaleString("en-GB", {
+                    timeZone: "Asia/Kolkata",
+                    day: "numeric",
+                    month: "short",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  }) + " IST"
+                : "";
+              return (
+                <div key={a.id} className="wt-card flex flex-wrap items-start justify-between gap-3 p-4 text-xs">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Bell className={`h-3.5 w-3.5 ${isUrgent ? "text-[#A64D48]" : "text-[#D4673A]"}`} />
+                      <span className="font-semibold text-[#161514]">{a.title}</span>
+                      <span className="rounded-full bg-[#F4F2EC] px-2 py-0.5 text-[10px] font-medium uppercase text-[#6B6860]">
+                        {a.channel.replace("_", " ")}
+                      </span>
+                      {sentIst && <span className="text-[11px] text-[#8C8880]">{sentIst}</span>}
+                    </div>
+                    <p className="leading-relaxed text-[#5B5852]">{a.message_body}</p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {a.style_id && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenStyle(a.style_id!)}
+                        className="rounded-xl border border-[#ECEAE4] bg-white px-3 py-1.5 font-semibold text-[#161514] hover:border-[#D4673A] hover:text-[#D4673A]"
+                      >
+                        Open Style
+                      </button>
+                    )}
+                    {a.acknowledged_at ? (
+                      <span className="inline-flex items-center gap-1 font-semibold text-[#3F6951]">
+                        <CheckCheck className="h-3.5 w-3.5" /> Seen
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await api.acknowledgeNotification(a.id);
+                          flash("Marked alert as seen.");
+                          await load();
+                        }}
+                        className="rounded-xl bg-[#D4673A] px-3 py-1.5 font-semibold text-white hover:bg-[#BE552B]"
+                      >
+                        Mark Seen
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {subTab === "record" && data?.user && (
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+          <div className="wt-card p-5">
+            <div className="text-xs text-[#8C8880]">On-Time Rate</div>
+            <div
+              className={`mt-1 font-serif text-3xl font-bold ${
+                data.user.on_time_rate_pct < 80 ? "text-[#9E4742]" : "text-[#3F6951]"
+              }`}
+            >
+              {data.user.on_time_rate_pct}%
+            </div>
+          </div>
+          <div className="wt-card p-5">
+            <div className="text-xs text-[#8C8880]">Completed Early</div>
+            <div className="mt-1 font-serif text-3xl font-bold text-[#3F6951]">{data.user.completed_early}</div>
+          </div>
+          <div className="wt-card p-5">
+            <div className="text-xs text-[#8C8880]">On Time</div>
+            <div className="mt-1 font-serif text-3xl font-bold text-[#161514]">{data.user.completed_on_time}</div>
+          </div>
+          <div className="wt-card p-5">
+            <div className="text-xs text-[#8C8880]">Late in Past</div>
+            <div className="mt-1 font-serif text-3xl font-bold text-[#C85A2E]">{data.user.completed_late_past}</div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

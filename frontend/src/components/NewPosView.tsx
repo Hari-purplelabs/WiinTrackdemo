@@ -1,0 +1,984 @@
+"use client";
+
+import React, { useEffect, useState } from "react";
+import {
+  AlertCircle,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Edit3,
+  FileSpreadsheet,
+  FileUp,
+  Lock,
+  Plus,
+  RotateCcw,
+  ScanLine,
+  Trash2,
+  Wrench,
+} from "lucide-react";
+import type { CheckpointItem, PurchaseOrderItem, UserItem } from "@/lib/types";
+import { ApiError, api } from "@/lib/api";
+import { formatMoney } from "@/lib/currency";
+
+interface Props {
+  pendingOrders: PurchaseOrderItem[];
+  users: UserItem[];
+  ownerId: number;
+  isOwner?: boolean;
+  onRefresh: () => void;
+}
+
+const PHASE_SPEC = [
+  {
+    id: "phase1",
+    number: "Phase 1",
+    title: "Order Confirmation",
+    subtitle: "Runs immediately when this PO enters merchandising",
+    layout: "single" as const,
+    tracks: [{ label: "", keys: ["sales_confirmation"] }],
+  },
+  {
+    id: "phase2",
+    number: "Phase 2",
+    title: "Parallel Sampling & Bulk Fabric Prep",
+    subtitle: "Fit Sample, Strike Off, Lab Dips, Trims, and Bulk Fabric Prep all start on Day 1 — neither track blocks the other",
+    layout: "split" as const,
+    tracks: [
+      {
+        label: "Track A · Initial Sampling & Approvals (Sent / App)",
+        keys: ["fit_sample", "strike_off", "lab_dip", "trims_labels", "embroidery_approval", "washing_approval"],
+      },
+      {
+        label: "Track B · Bulk Fabric Prep (Up to Fabric In-House)",
+        keys: ["yarn_buy", "knitting_complete", "dyeing_complete", "fabric_inhouse"],
+      },
+    ],
+  },
+  {
+    id: "phase3",
+    number: "Phase 3",
+    title: "Pre-Production Sample (PPS)",
+    subtitle: "Unlocks once Fit, Strike Off, Lab Dips, Trims, and Bulk Fabric In-House are all approved",
+    layout: "single" as const,
+    tracks: [{ label: "", keys: ["pp_sample"] }],
+  },
+  {
+    id: "phase4",
+    number: "Phase 4",
+    title: "Final Merchandising Samples (Handoff to Mass Production)",
+    subtitle: "Unlocks after PPS approval — ends cleanly at Test Sample Sent / Approved before mass production begins",
+    layout: "single" as const,
+    tracks: [{ label: "", keys: ["photo_sample", "ship_sample", "testing_sample", "nominated_lab_docs"] }],
+  },
+];
+
+const STAGE_DEPENDENCY_HINT: Record<string, string> = {
+  sales_confirmation: "Starts on PO approval",
+  fit_sample: "Day 1 · Stitched base garment (fit check)",
+  strike_off: "Day 1 · Print trial on fabric swatch",
+  lab_dip: "Day 1 · Dyed shade swatches (mark N/A for White)",
+  trims_labels: "Day 1 · Main label, care label & trims",
+  embroidery_approval: "Day 1 · Embroidery / rhinestone swatch",
+  washing_approval: "Day 1 · Acid / enzyme wash swatch",
+  yarn_buy: "Day 1 · Bulk yarn at knitting mill",
+  knitting_complete: "After Yarn Complete",
+  dyeing_complete: "After Knitting + Lab Dips approved",
+  fabric_inhouse: "After Dyeing Complete",
+  pp_sample: "Needs Phase 2 sampling + Fabric In-House",
+  photo_sample: "After PP Sample · Buyer e-commerce photo size",
+  ship_sample: "After PP Sample (PPS)",
+  testing_sample: "After PPS · Final merchandising gate",
+  nominated_lab_docs: "After PP Sample (PPS)",
+};
+
+export default function NewPosView({ pendingOrders, users, ownerId, isOwner = true, onRefresh }: Props) {
+  const [selectedPoId, setSelectedPoId] = useState<number | null>(pendingOrders[0]?.id ?? null);
+  const [uploading, setUploading] = useState(false);
+  const [showEmailMeta, setShowEmailMeta] = useState(false);
+  const [emailSubject, setEmailSubject] = useState("");
+  const [emailBody, setEmailBody] = useState("");
+  const [editNumbersOpen, setEditNumbersOpen] = useState(false);
+  const [showOptionalDrawer, setShowOptionalDrawer] = useState(false);
+  const [banner, setBanner] = useState<{ text: string; kind: "ok" | "err" | "undo"; undoPoId?: number } | null>(null);
+
+  // Custom Merchandising Stage builder state (e.g. insert after Step 7 -> becomes Step 8!)
+  const [customFormOpen, setCustomFormOpen] = useState(false);
+  const [customLabel, setCustomLabel] = useState("");
+  const [customAfterKey, setCustomAfterKey] = useState("dyeing_complete");
+  const [customDate, setCustomDate] = useState("");
+  const [customReqPhoto, setCustomReqPhoto] = useState(true);
+  const [customIsSample, setCustomIsSample] = useState(false);
+  const [addingCustomStage, setAddingCustomStage] = useState(false);
+
+  // Password-protected PDF modal
+  const [lockedFile, setLockedFile] = useState<File | null>(null);
+  const [pdfPassword, setPdfPassword] = useState("");
+  const [pdfPassError, setPdfPassError] = useState("");
+
+  useEffect(() => {
+    if (pendingOrders.length > 0 && !pendingOrders.some((p) => p.id === selectedPoId)) {
+      setSelectedPoId(pendingOrders[0].id);
+    } else if (pendingOrders.length === 0) {
+      setSelectedPoId(null);
+    }
+  }, [pendingOrders, selectedPoId]);
+
+  const managers = users.filter((u) => u.role === "manager" && u.active);
+  const merchandisers = users.filter((u) => u.role === "merchandiser" && u.active);
+
+  const [drafts, setDrafts] = useState<
+    Record<
+      number,
+      {
+        managerId: number | "";
+        merchId: number | "";
+        fabric: string;
+        pieces: number;
+        value: number;
+        currency: string;
+        shipDate: string;
+        dates: Record<string, string>;
+        optKeys: string[];
+      }
+    >
+  >({});
+
+  const getDraft = (po: PurchaseOrderItem) => {
+    if (drafts[po.id]) return drafts[po.id];
+    const dates: Record<string, string> = {};
+    const optKeys: string[] = [];
+    for (const cp of po.checkpoints) {
+      dates[cp.stage_key] = cp.target_date ? cp.target_date.slice(0, 10) : "";
+      if (cp.is_optional && cp.is_enabled) optKeys.push(cp.stage_key);
+    }
+    return {
+      managerId: po.assigned_manager_id || (managers[0]?.id ?? ""),
+      merchId: po.assigned_merchandiser_id || (merchandisers[0]?.id ?? ""),
+      fabric: po.fabric_description,
+      pieces: po.total_pieces,
+      value: po.total_value,
+      currency: po.currency || "USD",
+      shipDate: po.earliest_shipment_date ? po.earliest_shipment_date.slice(0, 10) : "",
+      dates,
+      optKeys,
+    };
+  };
+
+  const patchDraft = (po: PurchaseOrderItem, patch: Partial<ReturnType<typeof getDraft>>) => {
+    setDrafts((prev) => ({ ...prev, [po.id]: { ...getDraft(po), ...patch } }));
+  };
+
+  const handleUpload = async (file: File | null, pwd = "") => {
+    if (!file) return;
+    setUploading(true);
+    setBanner(null);
+    setPdfPassError("");
+    try {
+      const res = await api.uploadPo(file, emailSubject, emailBody, pwd);
+      setLockedFile(null);
+      setPdfPassword("");
+      setBanner({
+        kind: res.needs_ocr ? "err" : "ok",
+        text: res.needs_ocr
+          ? `Scanned image-only PDF uploaded (${res.order.source_filename}) — 0 selectable text detected. Enter figures manually below or configure a Gemini API key.`
+          : res.is_revision
+          ? `Revision detected for ${res.order.buyer_name} (${res.order.po_number}) — styles & sub-POs updated and staff notified.`
+          : `Extracted ${res.order.buyer_name} (${res.order.po_number} · ${res.order.styles_count} style(s) · ${res.order.total_pieces.toLocaleString()} pcs)${
+              res.pdf_repaired ? " — broken PDF automatically repaired." : "."
+            }`,
+      });
+      setSelectedPoId(res.order.id);
+      setEmailSubject("");
+      setEmailBody("");
+      onRefresh();
+    } catch (e) {
+      if (e instanceof ApiError && (e.code === "PDF_PASSWORD_REQUIRED" || e.code === "PDF_PASSWORD_INVALID")) {
+        setLockedFile(file);
+        setPdfPassError(e.code === "PDF_PASSWORD_INVALID" ? e.message : "");
+      } else {
+        setBanner({ kind: "err", text: `Upload failed: ${String(e).replace(/^ApiError:\s*|^Error:\s*/i, "")}` });
+      }
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleApprove = async (po: PurchaseOrderItem) => {
+    try {
+      const d = getDraft(po);
+      await api.verifyPo(po.id, {
+        assigned_manager_id: d.managerId ? Number(d.managerId) : null,
+        assigned_merchandiser_id: d.merchId ? Number(d.merchId) : null,
+        fabric_description: d.fabric,
+        earliest_shipment_date: d.shipDate || null,
+        total_pieces: d.pieces,
+        total_value: d.value,
+        currency: d.currency,
+        enabled_checkpoint_keys: d.optKeys,
+        checkpoint_target_dates: d.dates,
+        verified_by_id: ownerId,
+      });
+      setBanner({ kind: "ok", text: `Approved ${po.buyer_name} (${po.po_number}) — now live in Styles & synced to Excel.` });
+      onRefresh();
+    } catch (e) {
+      setBanner({ kind: "err", text: String(e).replace(/^ApiError:\s*|^Error:\s*/i, "") });
+    }
+  };
+
+  const handleDiscard = async (po: PurchaseOrderItem) => {
+    await api.deletePo(po.id);
+    setBanner({
+      kind: "undo",
+      text: `Removed ${po.buyer_name} (${po.po_number}).`,
+      undoPoId: po.id,
+    });
+    onRefresh();
+  };
+
+  const activePo = pendingOrders.find((p) => p.id === selectedPoId) || pendingOrders[0] || null;
+
+  const handleAddCustomStage = async (po: PurchaseOrderItem) => {
+    if (!customLabel.trim()) {
+      setBanner({ kind: "err", text: "Enter a name for the custom merchandising stage." });
+      return;
+    }
+    setAddingCustomStage(true);
+    try {
+      const res = await api.addCustomPoStage(po.id, {
+        stage_label: customLabel.trim(),
+        after_stage_key: customAfterKey,
+        target_date: customDate || null,
+        requires_photo: customReqPhoto,
+        is_sample_stage: customIsSample,
+      });
+      const d = getDraft(po);
+      patchDraft(po, {
+        optKeys: Array.from(new Set([...d.optKeys, res.stage_key])),
+        dates: { ...d.dates, [res.stage_key]: customDate || "" },
+      });
+      setCustomLabel("");
+      setCustomDate("");
+      setCustomFormOpen(false);
+      setBanner({ kind: "ok", text: `Added custom stage '${customLabel.trim()}' cleanly into the merchandising schedule.` });
+      onRefresh();
+    } catch (e) {
+      setBanner({ kind: "err", text: String(e).replace(/^ApiError:\s*|^Error:\s*/i, "") });
+    } finally {
+      setAddingCustomStage(false);
+    }
+  };
+
+  const handleRemoveCustomStage = async (po: PurchaseOrderItem, cp: CheckpointItem) => {
+    if (cp.stage_key.startsWith("custom_")) {
+      try {
+        await api.removeCustomPoStage(po.id, cp.stage_key);
+        const d = getDraft(po);
+        patchDraft(po, { optKeys: d.optKeys.filter((k) => k !== cp.stage_key) });
+        setBanner({ kind: "ok", text: `Removed custom stage '${cp.stage_label}'.` });
+        onRefresh();
+      } catch (e) {
+        setBanner({ kind: "err", text: String(e).replace(/^ApiError:\s*|^Error:\s*/i, "") });
+      }
+    } else {
+      const d = getDraft(po);
+      patchDraft(po, { optKeys: d.optKeys.filter((k) => k !== cp.stage_key) });
+    }
+  };
+
+  const renderStageRow = (po: PurchaseOrderItem, cp: CheckpointItem, stepNumber: number) => {
+    const d = getDraft(po);
+    const hasPrintedDate = Boolean(cp.target_date);
+    const isCustom = cp.stage_key.startsWith("custom_");
+    return (
+      <div
+        key={cp.id}
+        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E6E2D8] bg-white px-3.5 py-2.5 text-xs"
+      >
+        <div className="flex min-w-0 items-center gap-3">
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#FBF1EC] text-[11px] font-bold text-[#C96442] tabular-nums">
+            {stepNumber}
+          </span>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-semibold text-[#141413]">{cp.stage_label}</span>
+              {isCustom ? (
+                <span className="rounded bg-[#FFF4EE] px-1.5 py-0.5 text-[10px] font-semibold text-[#C25427]">
+                  Custom stage
+                </span>
+              ) : cp.is_optional ? (
+                <span className="rounded bg-[#F4F2EC] px-1.5 py-0.5 text-[10px] font-medium text-[#6B6860]">
+                  Buyer-triggered
+                </span>
+              ) : null}
+            </div>
+            <div className="mt-0.5 text-[11px] text-[#8A857C]">
+              {isCustom
+                ? cp.trigger_reason || "Custom merchandising step"
+                : STAGE_DEPENDENCY_HINT[cp.stage_key] || "Sequential step"}
+              {hasPrintedDate ? (
+                <span className="ml-1.5 font-semibold text-[#3F6951]">· Date set</span>
+              ) : (
+                <span className="ml-1.5">· Empty (staff can fill)</span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <input
+            type="date"
+            value={d.dates[cp.stage_key] || ""}
+            onChange={(e) => patchDraft(po, { dates: { ...d.dates, [cp.stage_key]: e.target.value } })}
+            className="rounded-lg border border-[#E6E2D8] bg-[#FAF9F5] px-2.5 py-1.5 text-xs font-medium text-[#141413] outline-none focus:border-[#C96442]"
+          />
+          {cp.is_optional && (
+            <button
+              type="button"
+              title={isCustom ? "Delete custom stage" : "Disable optional stage"}
+              onClick={() => handleRemoveCustomStage(po, cp)}
+              className="rounded-lg p-1 text-[#A39E95] hover:bg-[#FBF1F0] hover:text-[#9E4742]"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header + Compact Upload Action */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-[26px] font-semibold tracking-[-0.025em] text-[#161514]">PO &amp; Tech Pack Intake</h1>
+          <p className="mt-0.5 text-xs text-[#8C8880]">
+            Upload buyer POs, KiK PDMs (RfQ or ERP), Woolworth Artwork sheets, WavePLM bundles, or Sinsay Tech Packs — verify in 3 steps.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowEmailMeta(!showEmailMeta)}
+            className="rounded-xl border border-[#ECEAE4] bg-white px-3.5 py-2 text-xs font-medium text-[#5B5852] shadow-[0_1px_2px_rgba(0,0,0,0.02)] hover:border-[#DC5F30]/50 hover:text-[#161514]"
+          >
+            {showEmailMeta ? "Hide Email Notes" : "+ Email Notes"}
+          </button>
+          <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-gradient-to-b from-[#EE7845] to-[#CE5224] px-4 py-2 text-xs font-semibold text-white shadow-[0_4px_12px_rgba(220,95,48,0.26)] transition hover:brightness-105">
+            <FileUp className="h-4 w-4" />
+            {uploading ? "Extracting..." : "Upload PO / Tech Pack"}
+            <input
+              type="file"
+              accept=".pdf,.xlsx,.xlsm,.csv"
+              disabled={uploading}
+              className="hidden"
+              onChange={(e) => {
+                handleUpload(e.target.files?.[0] || null);
+                e.target.value = "";
+              }}
+            />
+          </label>
+        </div>
+      </div>
+
+      {showEmailMeta && (
+        <div className="grid grid-cols-1 gap-2.5 rounded-2xl border border-[#E6E2D8] bg-white p-4 sm:grid-cols-2">
+          <input
+            value={emailSubject}
+            onChange={(e) => setEmailSubject(e.target.value)}
+            placeholder="Optional: Email subject line"
+            className="rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] px-3 py-2 text-xs outline-none focus:border-[#C96442]"
+          />
+          <input
+            value={emailBody}
+            onChange={(e) => setEmailBody(e.target.value)}
+            placeholder="Optional: Notes from email body"
+            className="rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] px-3 py-2 text-xs outline-none focus:border-[#C96442]"
+          />
+        </div>
+      )}
+
+      {banner && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs font-semibold ${
+            banner.kind === "err"
+              ? "border-[#9E4742]/30 bg-[#FBF1F0] text-[#9E4742]"
+              : banner.kind === "undo"
+              ? "border-[#EAD4C8] bg-[#FBF1EC] text-[#C96442]"
+              : "border-[#3F6951]/25 bg-[#EDF3EE] text-[#3F6951]"
+          }`}
+        >
+          <span>{banner.text}</span>
+          {banner.undoPoId && (
+            <button
+              onClick={async () => {
+                await api.restorePo(banner.undoPoId!);
+                setBanner({ kind: "ok", text: "PO restored cleanly." });
+                onRefresh();
+              }}
+              className="inline-flex items-center gap-1 rounded-lg bg-[#C96442] px-3 py-1 text-white hover:bg-[#B55333]"
+            >
+              <RotateCcw className="h-3 w-3" /> Undo
+            </button>
+          )}
+        </div>
+      )}
+
+      {pendingOrders.length === 0 ? (
+        <div className="rounded-2xl border border-[#E6E2D8] bg-white p-12 text-center text-sm text-[#6B6860]">
+          All incoming POs have been reviewed and activated. Upload a buyer PDF or Excel PO above to test intake.
+        </div>
+      ) : (
+        <>
+          {/* Clean Horizontal Queue Selector (never stacks 3 giant forms vertically!) */}
+          <div className="space-y-2">
+            <div className="text-xs font-semibold uppercase tracking-wider text-[#6B6860]">
+              Awaiting Owner Approval ({pendingOrders.length}) — Select a PO to review
+            </div>
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+              {pendingOrders.map((po) => {
+                const isSelected = activePo?.id === po.id;
+                return (
+                  <button
+                    key={po.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedPoId(po.id);
+                      setEditNumbersOpen(Boolean(po.needs_ocr));
+                      setShowOptionalDrawer(false);
+                    }}
+                    className={`rounded-2xl border p-4 text-left transition ${
+                      isSelected
+                        ? "border-[#C96442] bg-white shadow-[0_4px_16px_rgba(201,100,66,0.10)] ring-1 ring-[#C96442]/30"
+                        : "border-[#E6E2D8] bg-white/70 hover:border-[#C96442]/50 hover:bg-white"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-semibold uppercase tracking-wider text-[#C96442]">{po.buyer_name}</span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 font-semibold ${
+                          po.all_math_passed ? "bg-[#EDF3EE] text-[#3F6951]" : "bg-[#FBF1F0] text-[#9E4742]"
+                        }`}
+                      >
+                        {po.all_math_passed ? "Math OK" : "Check"}
+                      </span>
+                    </div>
+                    <div className="mt-1 truncate font-serif text-base font-semibold text-[#141413]">{po.style_name}</div>
+                    <div className="mt-1.5 flex items-center justify-between text-xs text-[#57534E] tabular-nums">
+                      <span>{po.total_pieces.toLocaleString()} pcs · {formatMoney(po.total_value, po.currency)}</span>
+                      <span className="text-[11px] text-[#9E4742] font-medium">
+                        {po.penalty_warnings.length} flag{po.penalty_warnings.length === 1 ? "" : "s"}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Selected PO — Clean 3-Section Structured Review Sheet */}
+          {activePo && (() => {
+            const d = getDraft(activePo);
+            const cpsByKey = new Map<string, CheckpointItem>();
+            for (const c of activePo.checkpoints) {
+              if (c.stage_key !== "po_received") cpsByKey.set(c.stage_key, c);
+            }
+            const isStageEnabled = (cp: CheckpointItem) => !cp.is_optional || d.optKeys.includes(cp.stage_key);
+            const disabledOptional = activePo.checkpoints.filter(
+              (c) => c.stage_key !== "po_received" && c.is_optional && !d.optKeys.includes(c.stage_key)
+            );
+            let runningStepNo = 0;
+
+            return (
+              <div className="space-y-6 rounded-2xl border border-[#E6E2D8] bg-white p-6 shadow-[0_2px_12px_rgba(20,20,19,0.03)]">
+                {/* PO Header */}
+                <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#EFECE4] pb-5">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="rounded-full bg-[#FBF1EC] px-2.5 py-0.5 font-semibold text-[#C96442]">
+                        Waiting for Owner Approval
+                      </span>
+                      <span className="font-semibold uppercase tracking-wider text-[#C96442]">{activePo.buyer_name}</span>
+                      <span className="text-[#6B6860]">· PO {activePo.po_number}</span>
+                      {activePo.pdf_repair?.was_repaired && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[#EDF3EE] px-2 py-0.5 text-[11px] font-semibold text-[#3F6951]">
+                          <Wrench className="h-3 w-3" /> Auto-repaired PDF
+                        </span>
+                      )}
+                      {activePo.source_filename.toLowerCase().endsWith(".xlsx") && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[#F4F2EC] px-2 py-0.5 text-[11px] font-semibold text-[#57534E]">
+                          <FileSpreadsheet className="h-3 w-3 text-[#C96442]" /> Excel PO
+                        </span>
+                      )}
+                      {activePo.needs_ocr && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[#FBF1F0] px-2 py-0.5 text-[11px] font-semibold text-[#9E4742]">
+                          <ScanLine className="h-3 w-3" /> Scanned PDF
+                        </span>
+                      )}
+                    </div>
+                    <h2 className="mt-1.5 font-serif text-2xl font-semibold text-[#141413]">{activePo.style_name}</h2>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditNumbersOpen(!editNumbersOpen)}
+                      className="inline-flex items-center gap-1 rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] px-3 py-1.5 text-xs font-medium text-[#57534E] hover:border-[#C96442]"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                      {editNumbersOpen ? "Done editing" : "Edit figures"}
+                    </button>
+                    {isOwner && (
+                      <button
+                        type="button"
+                        onClick={() => handleDiscard(activePo)}
+                        title="Discard PO (can be undone)"
+                        className="rounded-xl border border-[#E6E2D8] p-2 text-[#8A857C] hover:border-[#9E4742]/40 hover:text-[#9E4742]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* SECTION 1: COMMERCIAL SUMMARY & FLAGS */}
+                <div className="space-y-4">
+                  <div className="flex items-center gap-2">
+                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#141413] text-[11px] font-bold text-white">1</span>
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-[#141413]">
+                      Commercial Facts & Flagged Buyer Clauses
+                    </h3>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3 rounded-xl bg-[#FAF9F5] p-4 sm:grid-cols-4">
+                    <div>
+                      <div className="text-[11px] text-[#6B6860]">Quantity</div>
+                      <div className="mt-0.5 font-serif text-xl font-bold tabular-nums text-[#141413]">
+                        {d.pieces.toLocaleString()} pcs
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-[#6B6860]">Order Value</div>
+                      <div className="mt-0.5 font-serif text-xl font-bold tabular-nums text-[#C96442]">
+                        {formatMoney(d.value, d.currency)} <span className="text-xs font-sans font-normal text-[#6B6860]">{d.currency}</span>
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-[#6B6860]">Earliest Shipment</div>
+                      <div className="mt-0.5 font-serif text-xl font-bold tabular-nums text-[#141413]">
+                        {d.shipDate || "TBD"}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-[#6B6860]">Styles & Splits</div>
+                      <div className="mt-0.5 font-serif text-xl font-bold tabular-nums text-[#141413]">
+                        {activePo.styles_count} style{activePo.styles_count === 1 ? "" : "s"} · {activePo.sub_pos.length} split{activePo.sub_pos.length === 1 ? "" : "s"}
+                      </div>
+                    </div>
+                  </div>
+
+                  {(editNumbersOpen || activePo.needs_ocr) && (
+                    <div className="grid grid-cols-2 gap-3 rounded-xl border border-[#EAD4C8] bg-[#FBF1EC]/50 p-4 text-xs sm:grid-cols-4">
+                      <div>
+                        <label className="font-semibold text-[#57534E]">Total Pieces</label>
+                        <input
+                          type="number"
+                          value={d.pieces}
+                          onChange={(e) => patchDraft(activePo, { pieces: parseInt(e.target.value, 10) || 0 })}
+                          className="mt-1 w-full rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1.5 font-semibold tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label className="font-semibold text-[#57534E]">Order Value</label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          value={d.value}
+                          onChange={(e) => patchDraft(activePo, { value: parseFloat(e.target.value) || 0 })}
+                          className="mt-1 w-full rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1.5 font-semibold tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label className="font-semibold text-[#57534E]">Currency</label>
+                        <select
+                          value={d.currency}
+                          onChange={(e) => patchDraft(activePo, { currency: e.target.value })}
+                          className="mt-1 w-full rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1.5 font-semibold"
+                        >
+                          <option value="USD">USD ($)</option>
+                          <option value="EUR">EUR (€)</option>
+                          <option value="GBP">GBP (£)</option>
+                          <option value="INR">INR (₹)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="font-semibold text-[#57534E]">Earliest Ship Date</label>
+                        <input
+                          type="date"
+                          value={d.shipDate}
+                          onChange={(e) => patchDraft(activePo, { shipDate: e.target.value })}
+                          className="mt-1 w-full rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1.5 font-semibold"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                    <div className="rounded-xl border border-[#E6E2D8] bg-[#FAF9F5]/60 p-4 text-xs">
+                      <div className="mb-2 font-semibold text-[#141413]">Math Cross-Checks</div>
+                      <div className="space-y-1.5 text-[#57534E]">
+                        {activePo.math_checks.map((c, i) => (
+                          <div key={i} className="flex items-start gap-2">
+                            <Check className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${c.passed ? "text-[#3F6951]" : "text-[#9E4742]"}`} />
+                            <span><strong>{c.name}:</strong> {c.detail}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-[#9E4742]/20 bg-[#FBF1F0]/50 p-4 text-xs">
+                      <div className="mb-2 flex items-center gap-1.5 font-semibold text-[#9E4742]">
+                        <AlertCircle className="h-3.5 w-3.5" /> Buyer Penalty & Compliance Flags ({activePo.penalty_warnings.length})
+                      </div>
+                      <div className="space-y-2">
+                        {activePo.penalty_warnings.length === 0 ? (
+                          <div className="text-[#6B6860]">No high-risk clauses flagged.</div>
+                        ) : (
+                          activePo.penalty_warnings.map((w, i) => (
+                            <div key={i}>
+                              <div className="font-semibold text-[#141413]">{w.title}</div>
+                              <div className="text-[#57534E]">{w.clause}</div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* SECTION 2: TEAM ASSIGNMENT */}
+                <div className="space-y-3 border-t border-[#EFECE4] pt-5">
+                  <div className="flex items-center gap-2">
+                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#141413] text-[11px] font-bold text-white">2</span>
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-[#141413]">
+                      Assign Team & Confirm Fabric
+                    </h3>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-3">
+                    <div>
+                      <label className="font-semibold text-[#57534E]">Team Manager</label>
+                      <select
+                        value={d.managerId}
+                        onChange={(e) => patchDraft(activePo, { managerId: e.target.value ? Number(e.target.value) : "" })}
+                        className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] px-3 py-2.5 font-semibold text-[#141413]"
+                      >
+                        {managers.map((m) => (
+                          <option key={m.id} value={m.id}>{m.name} ({m.active_styles_count} team styles)</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="font-semibold text-[#57534E]">Merchandiser</label>
+                      <select
+                        value={d.merchId}
+                        onChange={(e) => patchDraft(activePo, { merchId: e.target.value ? Number(e.target.value) : "" })}
+                        className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] px-3 py-2.5 font-semibold text-[#141413]"
+                      >
+                        {merchandisers.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name} ({m.active_styles_count} active styles · {m.on_time_rate_pct}%)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="font-semibold text-[#57534E]">Fabric Confirmation</label>
+                      <input
+                        value={d.fabric}
+                        onChange={(e) => patchDraft(activePo, { fabric: e.target.value })}
+                        className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] px-3 py-2.5 text-[#141413]"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* SECTION 3: CHRONOLOGICAL PHASED PRE-PRODUCTION SCHEDULE */}
+                <div className="space-y-4 border-t border-[#EFECE4] pt-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#141413] text-[11px] font-bold text-white">3</span>
+                      <div>
+                        <h3 className="text-xs font-semibold uppercase tracking-wider text-[#141413]">
+                          Merchandising Schedule (Step 0 · PO &amp; PDM Intake → Test Sample Sent)
+                        </h3>
+                        <p className="text-xs text-[#6B6860]">
+                          Organized in exact merchandising order up to Test Sample dispatch. Add buyer-optional or custom stages at any step below.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-4">
+                    {PHASE_SPEC.map((phase) => {
+                      const trackLists = phase.tracks.map((tr) => {
+                        const baseKeySet = new Set(tr.keys);
+                        // Include built-in keys PLUS any custom stages placed in this track, sorted by exact sort_order!
+                        const trackKey =
+                          phase.id === "phase1"
+                            ? "intake"
+                            : phase.id === "phase2" && tr.keys.includes("fit_sample")
+                            ? "initial_sampling"
+                            : phase.id === "phase2"
+                            ? "fabric_prep"
+                            : phase.id === "phase3"
+                            ? "pp_approval"
+                            : "final_samples";
+                        const matched = activePo.checkpoints
+                          .filter(
+                            (c) =>
+                              c.stage_key !== "po_received" &&
+                              isStageEnabled(c) &&
+                              (baseKeySet.has(c.stage_key) ||
+                                (c.stage_key.startsWith("custom_") && (c.track || "initial_sampling") === trackKey))
+                          )
+                          .sort((a, b) => a.sort_order - b.sort_order);
+                        return { label: tr.label, items: matched };
+                      });
+                      const totalInPhase = trackLists.reduce((acc, t) => acc + t.items.length, 0);
+                      if (totalInPhase === 0) return null;
+
+                      return (
+                        <div key={phase.id} className="rounded-2xl border border-[#E6E2D8] bg-[#FAF9F5]/80 p-4">
+                          <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="rounded-md bg-[#141413] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white">
+                                {phase.number}
+                              </span>
+                              <span className="font-serif text-base font-semibold text-[#141413]">{phase.title}</span>
+                            </div>
+                            <span className="text-[11px] text-[#6B6860]">{phase.subtitle}</span>
+                          </div>
+
+                          {phase.layout === "split" ? (
+                            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                              {trackLists.map((tr) => (
+                                <div key={tr.label} className="space-y-2">
+                                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[#C96442]">
+                                    {tr.label}
+                                  </div>
+                                  {tr.items.map((cp) => {
+                                    runningStepNo += 1;
+                                    return renderStageRow(activePo, cp, runningStepNo);
+                                  })}
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="space-y-2">
+                              {trackLists[0].items.map((cp) => {
+                                runningStepNo += 1;
+                                return renderStageRow(activePo, cp, runningStepNo);
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Optional Stages & Custom Merchandising Stage Builder */}
+                  <div className="rounded-2xl border border-dashed border-[#DAD5CA] bg-[#FAF9F5]/70 px-4 py-3.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowOptionalDrawer(!showOptionalDrawer)}
+                      className="flex w-full items-center justify-between text-xs font-semibold text-[#57534E] hover:text-[#C96442]"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Plus className="h-3.5 w-3.5" />
+                        Optional stages not triggered by this PO ({disabledOptional.length}) or add a custom stage
+                      </span>
+                      {showOptionalDrawer ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                    </button>
+
+                    {showOptionalDrawer && (
+                      <div className="mt-3 space-y-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {disabledOptional.map((cp) => (
+                            <button
+                              key={cp.id}
+                              type="button"
+                              onClick={() => patchDraft(activePo, { optKeys: [...d.optKeys, cp.stage_key] })}
+                              className="inline-flex items-center gap-1 rounded-xl border border-[#E6E2D8] bg-white px-3 py-1.5 text-xs font-medium text-[#141413] hover:border-[#C96442] hover:text-[#C96442]"
+                            >
+                              <Plus className="h-3 w-3" /> {cp.stage_label}
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() => setCustomFormOpen((v) => !v)}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-[#1E1D1B] px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-[#32302D]"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            {customFormOpen ? "Close Custom Stage" : "Add Custom Stage"}
+                          </button>
+                        </div>
+
+                        {customFormOpen && (
+                          <div className="rounded-2xl border border-[#EED8CC] bg-white p-4 text-xs shadow-xs">
+                            <div className="font-semibold text-[#161514]">Add Custom Merchandising Stage</div>
+                            <p className="mt-0.5 text-[11px] text-[#8C8880]">
+                              Insert a buyer-specific step anywhere between PO Intake and Test Sample Sent (e.g. right after Step 7 as Step 8).
+                            </p>
+
+                            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+                              <div>
+                                <label className="text-[11px] font-semibold text-[#5B5852]">Stage Name</label>
+                                <input
+                                  value={customLabel}
+                                  onChange={(e) => setCustomLabel(e.target.value)}
+                                  placeholder="e.g. Buyer Seal Sample"
+                                  className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-[#FAF9F6] px-3 py-2 text-xs text-[#161514] outline-none focus:border-[#D4673A] focus:bg-white"
+                                />
+                              </div>
+
+                              <div>
+                                <label className="text-[11px] font-semibold text-[#5B5852]">Place After Step</label>
+                                <select
+                                  value={customAfterKey}
+                                  onChange={(e) => setCustomAfterKey(e.target.value)}
+                                  className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-[#FAF9F6] px-3 py-2 text-xs font-medium text-[#161514] outline-none focus:border-[#D4673A] focus:bg-white"
+                                >
+                                  {activePo.checkpoints
+                                    .filter((c) => c.stage_key === "po_received" || isStageEnabled(c))
+                                    .sort((a, b) => a.sort_order - b.sort_order)
+                                    .map((c, idx) => (
+                                      <option key={c.id} value={c.stage_key}>
+                                        After Step {idx} · {c.stage_label} (becomes Step {idx + 1})
+                                      </option>
+                                    ))}
+                                </select>
+                              </div>
+
+                              <div>
+                                <label className="text-[11px] font-semibold text-[#5B5852]">Planned Date (optional)</label>
+                                <input
+                                  type="date"
+                                  value={customDate}
+                                  onChange={(e) => setCustomDate(e.target.value)}
+                                  className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-[#FAF9F6] px-3 py-2 text-xs font-medium text-[#161514] outline-none focus:border-[#D4673A] focus:bg-white"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+                              <div className="flex flex-wrap items-center gap-4 text-[11px] text-[#5B5852]">
+                                <label className="inline-flex cursor-pointer items-center gap-1.5">
+                                  <input
+                                    type="checkbox"
+                                    checked={customReqPhoto}
+                                    onChange={(e) => setCustomReqPhoto(e.target.checked)}
+                                    className="accent-[#D4673A]"
+                                  />
+                                  Require proof photo
+                                </label>
+                                <label className="inline-flex cursor-pointer items-center gap-1.5">
+                                  <input
+                                    type="checkbox"
+                                    checked={customIsSample}
+                                    onChange={(e) => setCustomIsSample(e.target.checked)}
+                                    className="accent-[#D4673A]"
+                                  />
+                                  Sample dispatch stage (Sent → Buyer Approved)
+                                </label>
+                              </div>
+
+                              <button
+                                type="button"
+                                disabled={addingCustomStage}
+                                onClick={() => handleAddCustomStage(activePo)}
+                                className="inline-flex items-center gap-1.5 rounded-xl bg-[#D4673A] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#BE552B] disabled:opacity-50"
+                              >
+                                <Plus className="h-3.5 w-3.5" />
+                                {addingCustomStage ? "Adding..." : "Insert Stage"}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Final Owner Action Footer */}
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#EFECE4] pt-5">
+                  <span className="text-xs text-[#6B6860]">
+                    Approving moves <strong>{activePo.buyer_name} ({activePo.po_number})</strong> into Active Styles, unlocks Phase 1/2 tasks for your staff, and updates Excel.
+                  </span>
+                  {isOwner ? (
+                    <button
+                      onClick={() => handleApprove(activePo)}
+                      className="rounded-xl bg-[#C96442] px-6 py-2.5 text-xs font-semibold text-white transition hover:bg-[#B55333]"
+                    >
+                      Approve PO & Start Tracking
+                    </button>
+                  ) : (
+                    <span className="text-xs font-medium text-[#8A857C]">Waiting for Owner approval</span>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+        </>
+      )}
+
+      {/* Password-Protected PDF Unlock Modal */}
+      {lockedFile && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#141413]/50 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-[#E6E2D8] bg-white p-6 shadow-xl">
+            <div className="flex items-center gap-2 text-[#C96442]">
+              <Lock className="h-5 w-5" />
+              <h3 className="font-serif text-xl font-semibold text-[#141413]">Password-Protected PDF</h3>
+            </div>
+            <p className="mt-1.5 text-xs text-[#6B6860]">
+              <strong>{lockedFile.name}</strong> is encrypted by the buyer. Enter the password to unlock and extract it cleanly.
+            </p>
+            {pdfPassError && (
+              <div className="mt-3 rounded-lg bg-[#FBF1F0] px-3 py-2 text-xs font-semibold text-[#9E4742]">
+                {pdfPassError}
+              </div>
+            )}
+            <input
+              type="password"
+              autoFocus
+              value={pdfPassword}
+              onChange={(e) => setPdfPassword(e.target.value)}
+              placeholder="Enter PDF password..."
+              className="mt-4 w-full rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] px-3.5 py-2.5 text-sm outline-none focus:border-[#C96442]"
+            />
+            <div className="mt-5 flex justify-end gap-2 text-xs">
+              <button
+                onClick={() => {
+                  setLockedFile(null);
+                  setPdfPassword("");
+                  setPdfPassError("");
+                }}
+                className="px-3 py-2 text-[#6B6860]"
+              >
+                Cancel
+              </button>
+              <button
+                disabled={!pdfPassword || uploading}
+                onClick={() => handleUpload(lockedFile, pdfPassword)}
+                className="rounded-xl bg-[#C96442] px-4 py-2 font-semibold text-white hover:bg-[#B55333] disabled:opacity-50"
+              >
+                {uploading ? "Unlocking..." : "Unlock & Import"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,307 @@
+"use client";
+
+import React, { useState } from "react";
+import { Activity, Bell, Plus, Save, X } from "lucide-react";
+import type { AppSettingsData } from "@/lib/types";
+import { api } from "@/lib/api";
+import { registerWebPushServiceWorker } from "@/lib/native";
+
+interface Props {
+  settings: AppSettingsData;
+  onUpdated: (next: AppSettingsData) => void;
+}
+
+export default function SettingsCleanView({ settings, onUpdated }: Props) {
+  const [form, setForm] = useState<AppSettingsData>(settings);
+  const [section, setSection] = useState<"alerts" | "photos" | "vendors" | "integrations">("alerts");
+  const [saving, setSaving] = useState(false);
+  const [msg, setMsg] = useState("");
+  const [imapMsg, setImapMsg] = useState("");
+  const [newVendorCat, setNewVendorCat] = useState("");
+  const [newStageLabel, setNewStageLabel] = useState("");
+
+  const integrations = form.integrations || {};
+  const setInteg = (k: string, v: string | number | boolean) =>
+    setForm((p) => ({ ...p, integrations: { ...p.integrations, [k]: v } }));
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      const next = await api.updateSettings(form);
+      onUpdated(next);
+      setMsg("Settings saved.");
+    } catch (e) {
+      setMsg(String(e).replace(/^ApiError:\s*|^Error:\s*/i, ""));
+    } finally {
+      setSaving(false);
+      setTimeout(() => setMsg(""), 4000);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-[26px] font-semibold tracking-[-0.025em] text-[#161514]">Settings</h1>
+          <p className="mt-0.5 text-xs text-[#8C8880]">
+            Owner-only controls for alert timings, FX exchange rates, proof photo rules, vendor types, and live integrations.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={handleSave}
+          disabled={saving}
+          className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-b from-[#EE7845] to-[#CE5224] px-5 py-2.5 text-xs font-semibold text-white shadow-[0_4px_12px_rgba(220,95,48,0.26)] transition hover:brightness-105"
+        >
+          <Save className="h-3.5 w-3.5" />
+          {saving ? "Saving..." : "Save Changes"}
+        </button>
+      </div>
+
+      {msg && (
+        <div className="rounded-xl border border-[#3F6951]/30 bg-[#EDF3EE] px-4 py-3 text-xs font-semibold text-[#3F6951]">
+          {msg}
+        </div>
+      )}
+
+      <div className="inline-flex flex-wrap rounded-xl border border-[#E6E2D8] bg-white p-1 text-xs font-semibold">
+        {(
+          [
+            ["alerts", "Alerts & Scheduler"],
+            ["photos", "Photos"],
+            ["vendors", "Vendor Types & Steps"],
+            ["integrations", "FX, Email & APIs"],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            onClick={() => setSection(key)}
+            className={`rounded-lg px-4 py-2 transition ${
+              section === key ? "bg-[#C96442] text-white" : "text-[#57534E] hover:text-[#141413]"
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {section === "alerts" && (
+        <section className="space-y-5 rounded-2xl border border-[#E6E2D8] bg-white p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-serif text-xl font-semibold text-[#141413]">Escalation Timings & Automation</h2>
+              <p className="text-xs text-[#6B6860]">Choose how many hours after a missed deadline each alert fires automatically.</p>
+            </div>
+            <button
+              onClick={async () => {
+                const res = await registerWebPushServiceWorker();
+                setMsg(res.message);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] px-3.5 py-2 text-xs font-semibold text-[#C96442] hover:border-[#C96442]"
+            >
+              <Bell className="h-3.5 w-3.5" /> Enable Push on This Device ($0/yr)
+            </button>
+          </div>
+
+          {form.scheduler && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] px-4 py-3 text-xs">
+              <span className="inline-flex items-center gap-2 font-medium text-[#141413]">
+                <Activity className={`h-4 w-4 ${form.scheduler.running ? "text-[#3F6951]" : "text-[#9E4742]"}`} />
+                Background worker: <strong>{form.scheduler.running ? "Running" : "Stopped"}</strong> · {form.scheduler.ticks_completed} sweep(s) completed
+              </span>
+              <label className="inline-flex items-center gap-2 font-semibold text-[#57534E]">
+                <input
+                  type="checkbox"
+                  checked={form.scheduler_enabled ?? true}
+                  onChange={(e) => setForm({ ...form, scheduler_enabled: e.target.checked })}
+                />
+                Enable automatic 5-min background checks
+              </label>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-4 text-xs sm:grid-cols-2 lg:grid-cols-3">
+            <Field label="App push notification (hours)" value={form.app_push_hours} onChange={(v) => setForm({ ...form, app_push_hours: v })} />
+            <Field label="WhatsApp reminder (hours)" value={form.whatsapp_reminder_hours} onChange={(v) => setForm({ ...form, whatsapp_reminder_hours: v })} />
+            <Field label="WhatsApp + Email to manager (hours)" value={form.overdue_wa_email_hours} onChange={(v) => setForm({ ...form, overdue_wa_email_hours: v })} />
+            <Field label="Automated voice call (hours)" value={form.voice_call_hours} onChange={(v) => setForm({ ...form, voice_call_hours: v })} />
+            <Field label="Early warning if not started (hours before due)" value={form.silent_risk_warning_hours} onChange={(v) => setForm({ ...form, silent_risk_warning_hours: v })} />
+            <Field label="Buyer / lab follow-up reminder (hours)" value={form.external_followup_hours} onChange={(v) => setForm({ ...form, external_followup_hours: v })} />
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 border-t border-[#EFECE4] pt-4 text-xs sm:grid-cols-2">
+            <label className="flex items-start gap-2.5 rounded-xl bg-[#FAF9F5] p-3.5">
+              <input type="checkbox" checked={form.owner_instant_critical} onChange={(e) => setForm({ ...form, owner_instant_critical: e.target.checked })} className="mt-0.5" />
+              <span><strong className="block text-[#141413]">Instant Owner alerts on delays & rejections</strong>Push and WhatsApp immediately when a step is late.</span>
+            </label>
+            <label className="flex items-start gap-2.5 rounded-xl bg-[#FAF9F5] p-3.5">
+              <input type="checkbox" checked={form.owner_notify_on_completion} onChange={(e) => setForm({ ...form, owner_notify_on_completion: e.target.checked })} className="mt-0.5" />
+              <span><strong className="block text-[#141413]">Notify Owner when steps finish</strong>Sends step status and attached proof photo.</span>
+            </label>
+          </div>
+        </section>
+      )}
+
+      {section === "photos" && (
+        <section className="space-y-4 rounded-2xl border border-[#E6E2D8] bg-white p-6 text-xs">
+          <h2 className="font-serif text-xl font-semibold text-[#141413]">Checkpoint Photo Proof</h2>
+          <label className="flex items-start gap-3 rounded-xl bg-[#FAF9F5] p-4">
+            <input type="checkbox" checked={form.mandatory_photo_checkpoints} onChange={(e) => setForm({ ...form, mandatory_photo_checkpoints: e.target.checked })} className="mt-0.5" />
+            <span>
+              <strong className="block text-sm text-[#141413]">Require a photo before completing a step</strong>
+              Staff must attach a DC photo, fabric photo, or process photo before marking a physical step done.
+            </span>
+          </label>
+          <label className="flex items-start gap-3 rounded-xl border border-[#EAD4C8] bg-[#FBF1EC] p-4">
+            <input type="checkbox" checked={form.live_camera_only} onChange={(e) => setForm({ ...form, live_camera_only: e.target.checked })} className="mt-0.5" />
+            <span>
+              <strong className="block text-sm text-[#141413]">Live Camera Only mode</strong>
+              Blocks gallery uploads so executives must snap a real-time photo on the spot.
+            </span>
+          </label>
+        </section>
+      )}
+
+      {section === "vendors" && (
+        <section className="space-y-6 rounded-2xl border border-[#E6E2D8] bg-white p-6 text-xs">
+          <div>
+            <h2 className="font-serif text-xl font-semibold text-[#141413]">Outside Vendor Types</h2>
+            <div className="mt-3 flex flex-wrap gap-2">
+              {(form.vendor_categories || []).map((cat) => (
+                <span key={cat} className="inline-flex items-center gap-1.5 rounded-full border border-[#E6E2D8] bg-[#FAF9F5] px-3 py-1 font-medium text-[#141413]">
+                  {cat}
+                  <button onClick={() => setForm({ ...form, vendor_categories: form.vendor_categories.filter((c) => c !== cat) })} className="text-[#A39E95] hover:text-[#9E4742]">
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+            <div className="mt-3 flex max-w-md gap-2">
+              <input value={newVendorCat} onChange={(e) => setNewVendorCat(e.target.value)} placeholder="Add vendor type (e.g. Packaging)" className="flex-1 rounded-xl border border-[#E6E2D8] px-3 py-2" />
+              <button
+                onClick={() => {
+                  if (!newVendorCat.trim()) return;
+                  setForm({ ...form, vendor_categories: [...(form.vendor_categories || []), newVendorCat.trim()] });
+                  setNewVendorCat("");
+                }}
+                className="inline-flex items-center gap-1 rounded-xl bg-[#C96442] px-3.5 py-2 font-semibold text-white"
+              >
+                <Plus className="h-3.5 w-3.5" /> Add
+              </button>
+            </div>
+          </div>
+
+          <div className="border-t border-[#EFECE4] pt-5">
+            <h2 className="font-serif text-xl font-semibold text-[#141413]">Custom Pre-Production Steps</h2>
+            <div className="mt-3 flex max-w-md gap-2">
+              <input value={newStageLabel} onChange={(e) => setNewStageLabel(e.target.value)} placeholder="e.g. Shrinkage Wash Test" className="flex-1 rounded-xl border border-[#E6E2D8] px-3 py-2" />
+              <button
+                onClick={() => {
+                  if (!newStageLabel.trim()) return;
+                  const key = newStageLabel.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_");
+                  setForm({
+                    ...form,
+                    custom_checkpoints: [
+                      ...(form.custom_checkpoints || []),
+                      { key, label: newStageLabel.trim(), supports_rejection_loop: true, requires_photo: true, default_enabled: false },
+                    ],
+                  });
+                  setNewStageLabel("");
+                }}
+                className="inline-flex items-center gap-1 rounded-xl bg-[#C96442] px-3.5 py-2 font-semibold text-white"
+              >
+                <Plus className="h-3.5 w-3.5" /> Add Step
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {section === "integrations" && (
+        <section className="space-y-6 rounded-2xl border border-[#E6E2D8] bg-white p-6 text-xs">
+          <div>
+            <h2 className="font-serif text-xl font-semibold text-[#141413]">Multi-Currency Exchange Rates (to INR ₹)</h2>
+            <p className="text-[#6B6860]">Used to normalize USD, EUR, and GBP orders honestly in Dashboard & Order Book.</p>
+            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <Field label="1 USD = ₹" value={form.fx_usd_inr ?? 84.5} onChange={(v) => setForm({ ...form, fx_usd_inr: v })} />
+              <Field label="1 EUR = ₹" value={form.fx_eur_inr ?? 91.5} onChange={(v) => setForm({ ...form, fx_eur_inr: v })} />
+              <Field label="1 GBP = ₹" value={form.fx_gbp_inr ?? 107.0} onChange={(v) => setForm({ ...form, fx_gbp_inr: v })} />
+            </div>
+          </div>
+
+          <div className="border-t border-[#EFECE4] pt-5">
+            <h2 className="font-serif text-xl font-semibold text-[#141413]">Email (@wiintrackexports.com), Sheets & Live Messaging APIs</h2>
+            <div className="mt-3 grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+              <div>
+                <label className="font-semibold text-[#57534E]">Netcore IMAP Host</label>
+                <input value={String(integrations.imap_host || "imap.netcorecloud.com")} onChange={(e) => setInteg("imap_host", e.target.value)} className="mt-1 w-full rounded-xl border border-[#E6E2D8] px-3 py-2" />
+              </div>
+              <div>
+                <label className="font-semibold text-[#57534E]">PO & Tech-Pack Email</label>
+                <input value={String(integrations.email_username || "po@wiintrackexports.com")} onChange={(e) => setInteg("email_username", e.target.value)} className="mt-1 w-full rounded-xl border border-[#E6E2D8] px-3 py-2" />
+              </div>
+              <div>
+                <label className="font-semibold text-[#57534E]">IMAP / SMTP Password</label>
+                <input type="password" value={String(integrations.email_password || "")} onChange={(e) => setInteg("email_password", e.target.value)} placeholder="App password" className="mt-1 w-full rounded-xl border border-[#E6E2D8] px-3 py-2" />
+              </div>
+              <div>
+                <label className="font-semibold text-[#57534E]">WhatsApp Phone Number ID (Meta Cloud)</label>
+                <input value={String(integrations.whatsapp_phone_number_id || "")} onChange={(e) => setInteg("whatsapp_phone_number_id", e.target.value)} placeholder="Optional live Meta ID" className="mt-1 w-full rounded-xl border border-[#E6E2D8] px-3 py-2" />
+              </div>
+              <div>
+                <label className="font-semibold text-[#57534E]">WhatsApp Access Token</label>
+                <input type="password" value={String(integrations.whatsapp_access_token || "")} onChange={(e) => setInteg("whatsapp_access_token", e.target.value)} placeholder="Optional Bearer token" className="mt-1 w-full rounded-xl border border-[#E6E2D8] px-3 py-2" />
+              </div>
+              <div>
+                <label className="font-semibold text-[#57534E]">Google Sheets ID</label>
+                <input value={String(integrations.google_sheets_id || "")} onChange={(e) => setInteg("google_sheets_id", e.target.value)} placeholder="Optional spreadsheet ID" className="mt-1 w-full rounded-xl border border-[#E6E2D8] px-3 py-2" />
+              </div>
+            </div>
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <button
+                onClick={async () => {
+                  const res = await api.testImap({
+                    imap_host: String(integrations.imap_host || "imap.netcorecloud.com"),
+                    imap_port: 993,
+                    email_username: String(integrations.email_username || "po@wiintrackexports.com"),
+                    email_password: String(integrations.email_password || ""),
+                  });
+                  setImapMsg(res.message);
+                }}
+                className="rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] px-3.5 py-2 font-semibold text-[#C96442] hover:border-[#C96442]"
+              >
+                Test IMAP Connection
+              </button>
+              <button
+                onClick={async () => {
+                  const res = await api.pollInbox();
+                  setImapMsg(res.message);
+                }}
+                className="rounded-xl border border-[#E6E2D8] bg-white px-3.5 py-2 font-semibold text-[#141413]"
+              >
+                Check Inbox Now
+              </button>
+              {imapMsg && <span className="text-[#57534E]">{imapMsg}</span>}
+            </div>
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
+
+function Field({ label, value, onChange }: { label: string; value: number; onChange: (n: number) => void }) {
+  return (
+    <div className="rounded-xl border border-[#E6E2D8] bg-[#FAF9F5] p-3.5">
+      <label className="block font-medium text-[#57534E]">{label}</label>
+      <input
+        type="number"
+        step="0.5"
+        min="0.5"
+        value={value}
+        onChange={(e) => onChange(parseFloat(e.target.value) || 0)}
+        className="mt-1.5 w-full rounded-lg border border-[#E6E2D8] bg-white px-3 py-1.5 text-sm font-semibold tabular-nums text-[#141413]"
+      />
+    </div>
+  );
+}

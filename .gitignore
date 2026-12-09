@@ -1,0 +1,19 @@
+# Python & local DB/runtime storage
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+backend/wintrack.db*
+backend/storage/
+
+# Node / Next.js / Capacitor builds
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/android/app/build/
+
+# OS & editor files
+.DS_Store
+Thumbs.db

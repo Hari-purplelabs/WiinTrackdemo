@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+
+from app.config import PHOTOS_DIR, TECH_PACKS_DIR, UPLOADS_DIR, settings
+from app.database import Base, SessionLocal, engine, ensure_schema_columns
+from app.routers import (
+    auth as auth_router,
+    checkpoints,
+    dashboard,
+    exports,
+    notifications,
+    orders,
+    settings as settings_router,
+    styles,
+    team,
+    vendors,
+)
+from app.seed import seed_database
+from app.services.auth import get_current_user
+from app.services.scheduler import scheduler
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    ensure_schema_columns()
+    db = SessionLocal()
+    try:
+        seed_database(db)
+    finally:
+        db.close()
+    scheduler.start()
+    try:
+        yield
+    finally:
+        await scheduler.stop()
+
+
+app = FastAPI(
+    title=settings.app_name,
+    version="3.0.0",
+    description="Wiintrack Exports — Production Pre-Production & Sample Approval Platform",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.mount("/media/photos", StaticFiles(directory=str(PHOTOS_DIR)), name="photos")
+app.mount("/media/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
+app.mount("/media/tech_packs", StaticFiles(directory=str(TECH_PACKS_DIR)), name="tech_packs")
+
+app.include_router(auth_router.router)
+app.include_router(styles.router)
+app.include_router(vendors.router)
+app.include_router(dashboard.router)
+app.include_router(orders.router)
+app.include_router(checkpoints.router)
+app.include_router(team.router)
+app.include_router(notifications.router)
+app.include_router(settings_router.router)
+app.include_router(exports.router)
+
+
+@app.get("/api/health")
+def health():
+    return {
+        "status": "ok",
+        "version": "3.0.0",
+        "app": settings.app_name,
+        "company": settings.company_name,
+        "scheduler": scheduler.status(),
+    }
+
+
+@app.get("/api/system/scheduler-status")
+def scheduler_status(current_user=Depends(get_current_user)):
+    return scheduler.status()
