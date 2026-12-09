@@ -105,6 +105,24 @@ def serialize_po(
         "style_name": po.style_name,
         "styles_count": len(active_styles) or 1,
         "style_ids": [s.id for s in active_styles],
+        "styles_preview": [
+            {
+                "id": s.id,
+                "style_code": s.style_code,
+                "style_name": s.style_name,
+                "thumbnail_url": s.thumbnail_url,
+                "fabric_description": s.fabric_description,
+                "total_pieces": s.total_pieces,
+                "total_value": s.total_value,
+                "spec_status": getattr(s, "spec_status", "complete") or "complete",
+                "sample_size": getattr(s, "sample_size", "") or "",
+                "components_count": len(json.loads(s.components_json or "[]")),
+                "trims_count": len(json.loads(s.trims_bom_json or "[]")),
+                "compliance_count": len(json.loads(s.compliance_checklist_json or "[]")),
+                "artwork_count": len(json.loads(s.artwork_specs_json or "[]")),
+            }
+            for s in active_styles
+        ],
         "season": po.season,
         "hs_code": po.hs_code,
         "fabric_description": po.fabric_description,

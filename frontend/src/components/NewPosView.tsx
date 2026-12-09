@@ -9,6 +9,8 @@ import {
   Edit3,
   FileSpreadsheet,
   FileUp,
+  HelpCircle,
+  Layers,
   Lock,
   Plus,
   RotateCcw,
@@ -17,7 +19,7 @@ import {
   Wrench,
 } from "lucide-react";
 import type { CheckpointItem, PurchaseOrderItem, UserItem } from "@/lib/types";
-import { ApiError, api } from "@/lib/api";
+import { ApiError, api, mediaUrl } from "@/lib/api";
 import { formatMoney } from "@/lib/currency";
 
 interface Props {
@@ -115,10 +117,36 @@ function describeExtractionEngine(engine?: string): { label: string; isAi: boole
   return { label: `${engine} · No AI`, isAi: false };
 }
 
+/**
+ * Multi-style POs & WavePLM bundles store N×14 checkpoints on po.checkpoints (one chain per child style).
+ * For the PO-level schedule editor, deduplicate strictly by stage_key so each merchandising step
+ * appears ONCE (not 19 times!), preserving enabled state and any pre-filled buyer target date.
+ */
+function dedupePoCheckpoints(checkpoints: CheckpointItem[]): CheckpointItem[] {
+  const byKey = new Map<string, CheckpointItem>();
+  for (const cp of checkpoints) {
+    const existing = byKey.get(cp.stage_key);
+    if (!existing) {
+      byKey.set(cp.stage_key, cp);
+    } else {
+      byKey.set(cp.stage_key, {
+        ...existing,
+        is_enabled: existing.is_enabled || cp.is_enabled,
+        target_date: existing.target_date || cp.target_date,
+        trigger_reason: existing.trigger_reason || cp.trigger_reason,
+        sort_order: Math.min(existing.sort_order, cp.sort_order),
+      });
+    }
+  }
+  return Array.from(byKey.values()).sort((a, b) => a.sort_order - b.sort_order);
+}
+
 export default function NewPosView({ pendingOrders, users, ownerId, isOwner = true, onRefresh }: Props) {
   const [selectedPoId, setSelectedPoId] = useState<number | null>(pendingOrders[0]?.id ?? null);
   const [uploading, setUploading] = useState(false);
   const [showEmailMeta, setShowEmailMeta] = useState(false);
+  const [showWorkflowGuide, setShowWorkflowGuide] = useState(false);
+  const [showAllStylesPreview, setShowAllStylesPreview] = useState(false);
   const [emailSubject, setEmailSubject] = useState("");
   const [emailBody, setEmailBody] = useState("");
   const [editNumbersOpen, setEditNumbersOpen] = useState(false);
@@ -171,9 +199,11 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
     if (drafts[po.id]) return drafts[po.id];
     const dates: Record<string, string> = {};
     const optKeys: string[] = [];
-    for (const cp of po.checkpoints) {
+    for (const cp of dedupePoCheckpoints(po.checkpoints)) {
       dates[cp.stage_key] = cp.target_date ? cp.target_date.slice(0, 10) : "";
-      if (cp.is_optional && cp.is_enabled) optKeys.push(cp.stage_key);
+      if (cp.is_optional && cp.is_enabled && !optKeys.includes(cp.stage_key)) {
+        optKeys.push(cp.stage_key);
+      }
     }
     return {
       managerId: po.assigned_manager_id || (managers[0]?.id ?? ""),
@@ -391,6 +421,14 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            onClick={() => setShowWorkflowGuide((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#ECEAE4] bg-white px-3 py-2 text-xs font-medium text-[#5B5852] shadow-[0_1px_2px_rgba(0,0,0,0.02)] hover:border-[#DC5F30]/50 hover:text-[#161514]"
+          >
+            <HelpCircle className="h-3.5 w-3.5 text-[#DC5F30]" />
+            How PO &amp; Tech Pack work
+          </button>
+          <button
+            type="button"
             onClick={() => setShowEmailMeta(!showEmailMeta)}
             className="rounded-xl border border-[#ECEAE4] bg-white px-3.5 py-2 text-xs font-medium text-[#5B5852] shadow-[0_1px_2px_rgba(0,0,0,0.02)] hover:border-[#DC5F30]/50 hover:text-[#161514]"
           >
@@ -412,6 +450,23 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
           </label>
         </div>
       </div>
+
+      {showWorkflowGuide && (
+        <div className="grid grid-cols-1 gap-3 rounded-2xl border border-[#EAD4C8] bg-[#FFF8F4] p-4 text-xs sm:grid-cols-2">
+          <div className="rounded-xl border border-[#F2E2D8] bg-white p-3.5">
+            <div className="font-semibold text-[#C84E21]">Path 1 · Commercial PO First, Tech Pack Later</div>
+            <p className="mt-1 leading-relaxed text-[#5B5852]">
+              Upload the buyer&apos;s <strong>Commercial PO PDF</strong> here to extract quantities, prices, splits &amp; handover dates and approve it into <strong>Styles</strong>. When the Tech Pack / PDM / Artwork arrives later, open that Style and click <strong>Attach Tech Pack</strong> (or upload a Woolworth Artwork PDF here to auto-link by order number).
+            </p>
+          </div>
+          <div className="rounded-xl border border-[#F2E2D8] bg-white p-3.5">
+            <div className="font-semibold text-[#C84E21]">Path 2 · Tech Pack / PDM Before PO Arrives</div>
+            <p className="mt-1 leading-relaxed text-[#5B5852]">
+              Upload a standalone <strong>Tech Pack, WavePLM bundle, or KiK RfQ</strong> here even before prices/PO arrive. Wiintrack extracts all styles, garment flats, fabrics, trims BOM &amp; compliance rules so staff can start Fit Samples / Lab Dips / Strike-Offs right away without inflating Order Book revenue.
+            </p>
+          </div>
+        </div>
+      )}
 
       {showEmailMeta && (
         <div className="grid grid-cols-1 gap-2.5 rounded-2xl border border-[#E6E2D8] bg-white p-4 sm:grid-cols-2">
@@ -497,7 +552,17 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                     </div>
                     <div className="mt-1 truncate font-serif text-base font-semibold text-[#141413]">{po.style_name}</div>
                     <div className="mt-1.5 flex items-center justify-between text-xs text-[#57534E] tabular-nums">
-                      <span>{po.total_pieces.toLocaleString()} pcs · {formatMoney(po.total_value, po.currency)}</span>
+                      <span>
+                        {po.total_pieces > 0
+                          ? `${po.total_pieces.toLocaleString()} pcs · ${formatMoney(po.total_value, po.currency)}`
+                          : `${po.styles_count} style${po.styles_count === 1 ? "" : "s"} · ${
+                              po.document_type === "tech_pack"
+                                ? "Tech Pack (PO pending)"
+                                : po.document_type === "artwork_pack"
+                                ? "Artwork Pack"
+                                : "RfQ Inquiry"
+                            }`}
+                      </span>
                       <span className="text-[11px] text-[#9E4742] font-medium">
                         {po.penalty_warnings.length} flag{po.penalty_warnings.length === 1 ? "" : "s"}
                       </span>
@@ -511,14 +576,17 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
           {/* Selected PO — Clean 3-Section Structured Review Sheet */}
           {activePo && (() => {
             const d = getDraft(activePo);
-            const cpsByKey = new Map<string, CheckpointItem>();
-            for (const c of activePo.checkpoints) {
-              if (c.stage_key !== "po_received") cpsByKey.set(c.stage_key, c);
-            }
+            const uniqueCps = dedupePoCheckpoints(activePo.checkpoints);
             const isStageEnabled = (cp: CheckpointItem) => !cp.is_optional || d.optKeys.includes(cp.stage_key);
-            const disabledOptional = activePo.checkpoints.filter(
+            const disabledOptional = uniqueCps.filter(
               (c) => c.stage_key !== "po_received" && c.is_optional && !d.optKeys.includes(c.stage_key)
             );
+            const isNonCommercialDoc =
+              activePo.document_type === "tech_pack" ||
+              activePo.document_type === "artwork_pack" ||
+              Boolean(activePo.is_rfq);
+            const stylesPreview = activePo.styles_preview || [];
+            const visibleStylesPreview = showAllStylesPreview ? stylesPreview : stylesPreview.slice(0, 6);
             let runningStepNo = 0;
 
             return (
@@ -595,21 +663,46 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                   <div className="flex items-center gap-2">
                     <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#141413] text-[11px] font-bold text-white">1</span>
                     <h3 className="text-xs font-semibold uppercase tracking-wider text-[#141413]">
-                      Commercial Facts & Flagged Buyer Clauses
+                      {isNonCommercialDoc
+                        ? "Tech Pack Specs, Extracted Styles & Buyer Clauses"
+                        : "Commercial Facts & Flagged Buyer Clauses"}
                     </h3>
                   </div>
+
+                  {isNonCommercialDoc && (
+                    <div className="rounded-xl border border-[#EAD4C8] bg-[#FFF8F4] px-4 py-3 text-xs leading-relaxed text-[#6E3E26]">
+                      <strong className="text-[#B8471D]">
+                        {activePo.document_type === "artwork_pack"
+                          ? "Standalone Artwork Pack"
+                          : activePo.is_rfq
+                          ? "RfQ / Pre-Order Inquiry"
+                          : `Standalone Tech Pack (${activePo.styles_count} ${activePo.styles_count === 1 ? "style" : "styles"} extracted)`}
+                        :
+                      </strong>{" "}
+                      Quantities and order value are empty because no commercial PO is attached yet — this will NOT inflate your Order Book revenue. Click <strong>Approve</strong> to open all {activePo.styles_count} style{activePo.styles_count === 1 ? "" : "s"} in <strong>Styles</strong> for Fit Sample / Lab Dip / Strike-Off tracking, or attach this file inside an existing order via <strong>Attach Tech Pack</strong>.
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-2 gap-3 rounded-xl bg-[#FAF9F5] p-4 sm:grid-cols-4">
                     <div>
                       <div className="text-[11px] text-[#6B6860]">Quantity</div>
                       <div className="mt-0.5 font-serif text-xl font-bold tabular-nums text-[#141413]">
-                        {d.pieces.toLocaleString()} pcs
+                        {d.pieces > 0 ? `${d.pieces.toLocaleString()} pcs` : isNonCommercialDoc ? "PO Pending" : "0 pcs"}
                       </div>
                     </div>
                     <div>
                       <div className="text-[11px] text-[#6B6860]">Order Value</div>
                       <div className="mt-0.5 font-serif text-xl font-bold tabular-nums text-[#C96442]">
-                        {formatMoney(d.value, d.currency)} <span className="text-xs font-sans font-normal text-[#6B6860]">{d.currency}</span>
+                        {d.value > 0 ? (
+                          <>
+                            {formatMoney(d.value, d.currency)}{" "}
+                            <span className="text-xs font-sans font-normal text-[#6B6860]">{d.currency}</span>
+                          </>
+                        ) : (
+                          <span className="text-base font-sans font-semibold text-[#8C8880]">
+                            {activePo.is_rfq ? "Quote Pending" : isNonCommercialDoc ? "PO Pending" : formatMoney(0, d.currency)}
+                          </span>
+                        )}
                       </div>
                     </div>
                     <div>
@@ -625,6 +718,82 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                       </div>
                     </div>
                   </div>
+
+                  {/* Visual Extracted Styles Preview Grid (essential for 19-style WavePLM / multi-style POs & Tech Packs!) */}
+                  {stylesPreview.length > 0 && (
+                    <div className="rounded-2xl border border-[#ECEAE4] bg-[#FAF9F6]/70 p-4">
+                      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-xs font-semibold text-[#161514]">
+                          <Layers className="h-3.5 w-3.5 text-[#DC5F30]" />
+                          Extracted Styles in This Document ({stylesPreview.length})
+                        </div>
+                        {stylesPreview.length > 6 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowAllStylesPreview((v) => !v)}
+                            className="text-xs font-semibold text-[#DC5F30] hover:underline"
+                          >
+                            {showAllStylesPreview ? "Show first 6" : `Show all ${stylesPreview.length} styles`}
+                          </button>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                        {visibleStylesPreview.map((st) => (
+                          <div
+                            key={st.id}
+                            className="flex items-start gap-3 rounded-xl border border-[#ECEAE4] bg-white p-3"
+                          >
+                            <div className="wt-garment-frame flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-lg p-1">
+                              {st.thumbnail_url ? (
+                                <img
+                                  src={mediaUrl(st.thumbnail_url)}
+                                  alt={st.style_name}
+                                  className="h-full w-full object-contain"
+                                />
+                              ) : (
+                                <span className="text-[10px] font-bold text-[#9A968E]">{st.style_code.slice(0, 6)}</span>
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="truncate text-[10px] font-bold uppercase tracking-wider text-[#DC5F30]">
+                                  {st.style_code}
+                                </span>
+                                <span
+                                  className={`shrink-0 rounded-full px-2 py-0.5 text-[9px] font-semibold ${
+                                    st.spec_status === "sketch_only"
+                                      ? "bg-[#FBF6EC] text-[#8E642A]"
+                                      : st.spec_status === "artwork_only"
+                                      ? "bg-[#FFF3EC] text-[#C25427]"
+                                      : "bg-[#EDF3EE] text-[#3F6951]"
+                                  }`}
+                                >
+                                  {st.spec_status === "sketch_only"
+                                    ? "Sketch Only"
+                                    : st.spec_status === "artwork_only"
+                                    ? "Artwork"
+                                    : "Full Spec"}
+                                </span>
+                              </div>
+                              <div className="mt-0.5 truncate text-xs font-semibold text-[#161514]" title={st.style_name}>
+                                {st.style_name}
+                              </div>
+                              <div className="mt-1 line-clamp-1 text-[11px] text-[#64615B]">
+                                {st.fabric_description || "Fabric pending"}
+                              </div>
+                              <div className="mt-1.5 flex flex-wrap gap-1.5 text-[10px] text-[#8C8880]">
+                                {st.sample_size && <span className="rounded bg-[#F6F5F2] px-1.5 py-0.5 font-medium text-[#5B5852]">Size {st.sample_size}</span>}
+                                {st.components_count > 0 && <span>{st.components_count} fabrics</span>}
+                                {st.trims_count > 0 && <span>· {st.trims_count} trims</span>}
+                                {st.compliance_count > 0 && <span>· {st.compliance_count} safety rules</span>}
+                                {st.total_pieces > 0 && <span>· {st.total_pieces.toLocaleString()} pcs</span>}
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   {(editNumbersOpen || activePo.needs_ocr) && (
                     <div className="grid grid-cols-2 gap-3 rounded-xl border border-[#EAD4C8] bg-[#FBF1EC]/50 p-4 text-xs sm:grid-cols-4">
@@ -766,6 +935,11 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                         </p>
                       </div>
                     </div>
+                    {activePo.styles_count > 1 && (
+                      <span className="rounded-full bg-[#FFF3EC] px-3 py-1 text-[11px] font-semibold text-[#C84E21]">
+                        Applies across all {activePo.styles_count} styles · adjust individually after approval
+                      </span>
+                    )}
                   </div>
 
                   <div className="space-y-4">
@@ -783,7 +957,7 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                             : phase.id === "phase3"
                             ? "pp_approval"
                             : "final_samples";
-                        const matched = activePo.checkpoints
+                        const matched = uniqueCps
                           .filter(
                             (c) =>
                               c.stage_key !== "po_received" &&
@@ -898,11 +1072,11 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                                   onChange={(e) => setCustomAfterKey(e.target.value)}
                                   className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-[#FAF9F6] px-3 py-2 text-xs font-medium text-[#161514] outline-none focus:border-[#D4673A] focus:bg-white"
                                 >
-                                  {activePo.checkpoints
+                                  {uniqueCps
                                     .filter((c) => c.stage_key === "po_received" || isStageEnabled(c))
                                     .sort((a, b) => a.sort_order - b.sort_order)
                                     .map((c, idx) => (
-                                      <option key={c.id} value={c.stage_key}>
+                                      <option key={c.stage_key} value={c.stage_key}>
                                         After Step {idx} · {c.stage_label} (becomes Step {idx + 1})
                                       </option>
                                     ))}

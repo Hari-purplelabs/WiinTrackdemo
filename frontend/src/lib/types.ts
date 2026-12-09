@@ -352,6 +352,21 @@ export interface PurchaseOrderItem {
   style_name: string;
   styles_count: number;
   style_ids: number[];
+  styles_preview?: Array<{
+    id: number;
+    style_code: string;
+    style_name: string;
+    thumbnail_url: string;
+    fabric_description: string;
+    total_pieces: number;
+    total_value: number;
+    spec_status: string;
+    sample_size: string;
+    components_count: number;
+    trims_count: number;
+    compliance_count: number;
+    artwork_count: number;
+  }>;
   fabric_description: string;
   colors: string[];
   sizes: string[];
