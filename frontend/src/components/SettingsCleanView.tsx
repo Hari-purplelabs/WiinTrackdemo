@@ -168,7 +168,7 @@ export default function SettingsCleanView({ settings, onUpdated }: Props) {
       </div>
 
       {section === "alerts" && (
-        <section className="space-y-5 rounded-2xl border border-[#E6E2D8] bg-white p-6">
+        <section className="wt-card space-y-5 p-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="font-serif text-xl font-semibold text-[#141413]">Escalation Timings & Automation</h2>
@@ -225,7 +225,7 @@ export default function SettingsCleanView({ settings, onUpdated }: Props) {
       )}
 
       {section === "photos" && (
-        <section className="space-y-4 rounded-2xl border border-[#E6E2D8] bg-white p-6 text-xs">
+        <section className="wt-card space-y-4 p-6 text-xs">
           <h2 className="font-serif text-xl font-semibold text-[#141413]">Checkpoint Photo Proof</h2>
           <label className="flex items-start gap-3 rounded-xl bg-[#FAF9F5] p-4">
             <input type="checkbox" checked={form.mandatory_photo_checkpoints} onChange={(e) => setForm({ ...form, mandatory_photo_checkpoints: e.target.checked })} className="mt-0.5" />
@@ -245,7 +245,7 @@ export default function SettingsCleanView({ settings, onUpdated }: Props) {
       )}
 
       {section === "vendors" && (
-        <section className="space-y-6 rounded-2xl border border-[#E6E2D8] bg-white p-6 text-xs">
+        <section className="wt-card space-y-6 p-6 text-xs">
           <div>
             <h2 className="font-serif text-xl font-semibold text-[#141413]">Outside Vendor Types</h2>
             <div className="mt-3 flex flex-wrap gap-2">
@@ -300,7 +300,7 @@ export default function SettingsCleanView({ settings, onUpdated }: Props) {
       )}
 
       {section === "integrations" && (
-        <section className="space-y-6 rounded-2xl border border-[#E6E2D8] bg-white p-6 text-xs">
+        <section className="wt-card space-y-6 p-6 text-xs">
           {/* Gemini Vision OCR Card — Primary AI Visual Spec Extractor */}
           <div className="rounded-2xl border border-[#EAD4C8] bg-gradient-to-br from-[#FFF9F5] to-[#FAF7F2] p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">

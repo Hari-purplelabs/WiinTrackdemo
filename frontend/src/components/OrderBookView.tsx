@@ -26,6 +26,7 @@ import BuyerLogoBadge from "@/components/BuyerLogoBadge";
 interface Props {
   isOwner?: boolean;
   onOpenStyle: (styleId: number) => void;
+  onOpenBuyer: (buyerName: string, poId: number) => void;
   onRefresh?: () => void;
 }
 
@@ -42,7 +43,7 @@ function fmtDate(iso: string | null) {
   }
 }
 
-export default function OrderBookView({ isOwner = false, onOpenStyle, onRefresh }: Props) {
+export default function OrderBookView({ isOwner = false, onOpenStyle, onOpenBuyer, onRefresh }: Props) {
   const [rows, setRows] = useState<OrderBookRow[]>([]);
   const [totals, setTotals] = useState<{
     orders: number;
@@ -252,23 +253,23 @@ export default function OrderBookView({ isOwner = false, onOpenStyle, onRefresh 
         </div>
       </div>
 
-      {/* Clean Expandable Order Book Table with Prominent Headers & Buyer Logo Thumbnails */}
+      {/* Clean Expandable Order Book Table with Modern Frosted Headers & Buyer Logo Thumbnails */}
       <div className="wt-card overflow-x-auto">
         <table className="w-full text-left text-xs">
           <thead>
-            <tr className="border-b border-[#E2DDD3] bg-[#F4F1EA] text-[11px] font-bold uppercase tracking-[0.06em] text-[#2D2B28]">
-              <th className="px-5 py-3.5">Buyer &amp; PO</th>
-              <th className="px-4 py-3.5">Styles</th>
-              <th className="px-4 py-3.5 text-right">Pieces</th>
-              <th className="px-4 py-3.5 text-right">Order Value</th>
-              <th className="px-4 py-3.5">Inward</th>
-              <th className="px-4 py-3.5">Handover</th>
-              <th className="px-4 py-3.5">Followed By</th>
-              <th className="px-5 py-3.5 text-right">Status</th>
-              {isOwner && <th className="px-4 py-3.5 text-right">Action</th>}
+            <tr className="border-b border-[#E5E1D8] bg-white/55 text-[11px] font-bold uppercase tracking-[0.06em] text-[#2A2825]">
+              <th className="px-5 py-4">Buyer &amp; PO</th>
+              <th className="px-4 py-4">Styles</th>
+              <th className="px-4 py-4 text-right">Pieces</th>
+              <th className="px-4 py-4 text-right">Order Value</th>
+              <th className="px-4 py-4">Inward</th>
+              <th className="px-4 py-4">Handover</th>
+              <th className="px-4 py-4">Followed By</th>
+              <th className="px-5 py-4 text-right">Status</th>
+              {isOwner && <th className="px-4 py-4 text-right">Action</th>}
             </tr>
           </thead>
-          <tbody className="divide-y divide-[#EFECE5]">
+          <tbody className="divide-y divide-[#EFECE5]/80">
             {rows.map((r) => {
               const isExpanded = Boolean(expandedPoIds[r.id]);
               const colSpan = isOwner ? 9 : 8;
@@ -276,59 +277,58 @@ export default function OrderBookView({ isOwner = false, onOpenStyle, onRefresh 
                 <React.Fragment key={r.id}>
                   <tr
                     className={`transition ${
-                      isExpanded ? "bg-[#FFF9F5]/80" : "hover:bg-[#FAF9F6]"
+                      isExpanded ? "bg-[#FFF9F5]/65" : "hover:bg-white/55"
                     }`}
                   >
                     <td className="px-5 py-4">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (r.styles.length === 1) {
-                            onOpenStyle(r.styles[0].id);
-                          } else {
-                            toggleExpandPo(r.id);
-                          }
-                        }}
-                        className="group flex items-start gap-3 text-left"
-                        title={
-                          r.styles.length === 1
-                            ? `Open ${r.styles[0].style_name}`
-                            : isExpanded
-                            ? "Collapse style list"
-                            : `Click to view all ${r.styles.length} styles in this PO`
-                        }
-                      >
-                        <BuyerLogoBadge buyerName={r.buyer_name} size="md" />
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-[13px] font-semibold text-[#161514] transition group-hover:text-[#DC5F30]">
-                              {r.buyer_name}
-                            </span>
-                            {r.styles.length > 1 && (
-                              <span className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-[#F4F1EA] text-[#5B5852] transition group-hover:bg-[#FFF3EC] group-hover:text-[#DC5F30]">
-                                {isExpanded ? (
-                                  <ChevronDown className="h-3.5 w-3.5" />
-                                ) : (
-                                  <ChevronRight className="h-3.5 w-3.5" />
-                                )}
-                              </span>
+                      <div className="flex items-start gap-2.5">
+                        {r.styles.length > 1 ? (
+                          <button
+                            type="button"
+                            onClick={() => toggleExpandPo(r.id)}
+                            title={isExpanded ? "Collapse styles list" : `Expand ${r.styles.length} styles below`}
+                            className="mt-1.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-[#E6E2D8] bg-white/80 text-[#5B5852] transition hover:border-[#DC5F30]/50 hover:text-[#DC5F30]"
+                          >
+                            {isExpanded ? (
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5" />
                             )}
-                            {r.is_rfq && (
-                              <span className="rounded-full bg-[#F4F3EF] px-2 py-0.5 text-[10px] font-semibold text-[#5B5852]">
-                                RfQ
+                          </button>
+                        ) : (
+                          <span className="w-6 shrink-0" />
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => onOpenBuyer(r.buyer_name, r.id)}
+                          title={`Open ${r.buyer_name} Buyer & PO Dossier (PO terms, compliance & all styles)`}
+                          className="group flex min-w-0 items-start gap-2.5 text-left"
+                        >
+                          <BuyerLogoBadge buyerName={r.buyer_name} size="md" />
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[13px] font-semibold text-[#161514] underline-offset-2 transition group-hover:text-[#DC5F30] group-hover:underline">
+                                {r.buyer_name}
                               </span>
-                            )}
-                            {r.document_type === "tech_pack" && (
-                              <span className="rounded-full bg-[#FFF6EB] px-2 py-0.5 text-[10px] font-semibold text-[#B45309]">
-                                Tech Pack
-                              </span>
-                            )}
+                              <ExternalLink className="h-3 w-3 text-[#9A968E] opacity-0 transition group-hover:text-[#DC5F30] group-hover:opacity-100" />
+                              {r.is_rfq && (
+                                <span className="rounded-full bg-[#F4F3EF] px-2 py-0.5 text-[10px] font-semibold text-[#5B5852]">
+                                  RfQ
+                                </span>
+                              )}
+                              {r.document_type === "tech_pack" && (
+                                <span className="rounded-full bg-[#FFF6EB] px-2 py-0.5 text-[10px] font-semibold text-[#B45309]">
+                                  Tech Pack
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-[#7A766E]">
+                              PO {r.po_number} · {r.port_of_loading || "FOB"}
+                            </div>
                           </div>
-                          <div className="mt-0.5 text-[11px] text-[#7A766E]">
-                            PO {r.po_number} · {r.port_of_loading || "FOB"}
-                          </div>
-                        </div>
-                      </button>
+                        </button>
+                      </div>
                     </td>
                     <td className="px-4 py-4">
                       <button
@@ -400,30 +400,22 @@ export default function OrderBookView({ isOwner = false, onOpenStyle, onRefresh 
                       </div>
                     </td>
                     <td className="whitespace-nowrap px-5 py-4 text-right">
-                      <span
-                        className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${
-                          r.status === "pending_verification"
-                            ? "bg-[#FFF3EC] text-[#D45628]"
-                            : r.status === "cleared_for_mass_prod"
-                            ? "bg-[#EDF3EE] text-[#3F6951]"
-                            : "bg-[#F6F5F2] text-[#161514]"
-                        }`}
-                      >
-                        <span
-                          className={`h-1.5 w-1.5 rounded-full ${
-                            r.status === "pending_verification"
-                              ? "bg-[#DC5F30]"
-                              : r.status === "cleared_for_mass_prod"
-                              ? "bg-[#6E997E]"
-                              : "bg-[#5B5852]"
-                          }`}
-                        />
-                        {r.status === "pending_verification"
-                          ? "Needs review"
-                          : r.status === "cleared_for_mass_prod"
-                          ? "Handed off"
-                          : "Active"}
-                      </span>
+                      {r.status === "pending_verification" ? (
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-[#F3CEBA] bg-[#FFF4EE]/85 px-2.5 py-1 text-[11px] font-semibold text-[#C25427] backdrop-blur-sm">
+                          <span className="h-2 w-2 rounded-full bg-[#DC5F30] shadow-[0_0_0_3px_rgba(220,95,48,0.18)]" />
+                          Needs review
+                        </span>
+                      ) : r.status === "cleared_for_mass_prod" ? (
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-[#B8D7C4] bg-[#EAF5EE]/85 px-2.5 py-1 text-[11px] font-semibold text-[#2E5E42] backdrop-blur-sm">
+                          <span className="h-2 w-2 rounded-full bg-[#3F825C] shadow-[0_0_0_3px_rgba(63,130,92,0.18)]" />
+                          Handed off
+                        </span>
+                      ) : (
+                        <span className="wt-status-active inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold">
+                          <span className="wt-status-active-dot h-2 w-2 rounded-full" />
+                          Active
+                        </span>
+                      )}
                     </td>
                     {isOwner && (
                       <td className="whitespace-nowrap px-4 py-4 text-right">
@@ -442,7 +434,7 @@ export default function OrderBookView({ isOwner = false, onOpenStyle, onRefresh 
 
                   {/* Expanded Multi-Style Drill-Down Panel (Click any of the 19 styles directly!) */}
                   {isExpanded && (
-                    <tr className="bg-[#FAF8F4]">
+                    <tr className="bg-white/45">
                       <td colSpan={colSpan} className="px-5 py-4">
                         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
@@ -450,16 +442,24 @@ export default function OrderBookView({ isOwner = false, onOpenStyle, onRefresh 
                               All {r.styles.length} Styles in {r.buyer_name} ({r.po_number})
                             </span>
                             <span className="text-[11px] text-[#7A766E]">
-                              — Click any style to verify its artwork, measurements, Pantone TCX &amp; merchandising steps
+                              — Click any style to inspect it, or open the full Buyer &amp; PO Dossier for terms &amp; compliance
                             </span>
                           </div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => onOpenBuyer(r.buyer_name, r.id)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-[#DC5F30] px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-[#C25427]"
+                            >
+                              Buyer &amp; PO Dossier
+                              <ExternalLink className="h-2.5 w-2.5" />
+                            </button>
                             {r.has_stored_pdf && (
                               <a
                                 href={api.poPdfUrl(r.id)}
                                 target="_blank"
                                 rel="noreferrer"
-                                className="inline-flex items-center gap-1 rounded-lg border border-[#E2DDD3] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#161514] transition hover:border-[#DC5F30] hover:text-[#DC5F30]"
+                                className="inline-flex items-center gap-1 rounded-lg border border-[#E2DDD3] bg-white/90 px-2.5 py-1 text-[11px] font-semibold text-[#161514] transition hover:border-[#DC5F30] hover:text-[#DC5F30]"
                               >
                                 <FileText className="h-3 w-3 text-[#DC5F30]" />
                                 Open Original PDF
@@ -469,7 +469,7 @@ export default function OrderBookView({ isOwner = false, onOpenStyle, onRefresh 
                             <button
                               type="button"
                               onClick={() => toggleExpandPo(r.id)}
-                              className="rounded-lg border border-[#E2DDD3] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#5B5852] hover:text-[#161514]"
+                              className="rounded-lg border border-[#E2DDD3] bg-white/90 px-2.5 py-1 text-[11px] font-semibold text-[#5B5852] hover:text-[#161514]"
                             >
                               Collapse
                             </button>

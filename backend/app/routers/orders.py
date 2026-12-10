@@ -125,6 +125,17 @@ def serialize_po(
                 "total_value": s.total_value,
                 "spec_status": getattr(s, "spec_status", "complete") or "complete",
                 "sample_size": getattr(s, "sample_size", "") or "",
+                "status": s.status,
+                "merchandiser_name": (
+                    users_map[s.assigned_merchandiser_id].name
+                    if s.assigned_merchandiser_id in users_map
+                    else (users_map[po.assigned_merchandiser_id].name if po.assigned_merchandiser_id in users_map else "Unassigned")
+                ),
+                "manager_name": (
+                    users_map[s.assigned_manager_id].name
+                    if s.assigned_manager_id in users_map
+                    else (users_map[po.assigned_manager_id].name if po.assigned_manager_id in users_map else "Unassigned")
+                ),
                 "components_count": len(json.loads(s.components_json or "[]")),
                 "trims_count": len(json.loads(s.trims_bom_json or "[]")),
                 "compliance_count": len(json.loads(s.compliance_checklist_json or "[]")),
@@ -167,9 +178,17 @@ def serialize_po(
         "assigned_manager_name": users_map[po.assigned_manager_id].name if po.assigned_manager_id in users_map else None,
         "assigned_merchandiser_id": po.assigned_merchandiser_id,
         "assigned_merchandiser_name": users_map[po.assigned_merchandiser_id].name if po.assigned_merchandiser_id in users_map else None,
+        "merchandisers_list": list(
+            dict.fromkeys(
+                users_map[s.assigned_merchandiser_id].name
+                for s in active_styles
+                if s.assigned_merchandiser_id in users_map
+            )
+        ),
         "effective_merchandiser_id": eff_merch.id if eff_merch else None,
         "effective_merchandiser_name": eff_merch.name if eff_merch else None,
         "is_covered_on_leave": orig_merch is not None,
+        "verified_by_name": users_map[po.verified_by_id].name if po.verified_by_id in users_map else None,
         "verified_at": po.verified_at.isoformat() if po.verified_at else None,
         "progress_percent": round((completed_cnt / len(enabled_cps)) * 100) if enabled_cps else 0,
         "completed_checkpoints": completed_cnt,
@@ -336,6 +355,102 @@ def order_book(
             "total_inr": curr_agg["total_inr"],
             "fx_rates": curr_agg["fx_rates"],
         },
+    }
+
+
+@router.get("/buyer-dossier")
+def get_buyer_dossier(
+    buyer_name: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Full Buyer & PO Dossier page payload:
+    Returns aggregated Buyer metrics (order value in native currencies + INR, POs, styles, pieces,
+    compliance count, active merchandisers) plus every active/pending PO for that buyer with
+    all commercial terms, payment terms, shipping/forwarder info, penalty/compliance clauses,
+    testing/label rules, approval math checks, sub-PO splits, revisions, and child styles.
+    """
+    target = (buyer_name or "").strip().lower()
+    if not target:
+        raise HTTPException(status_code=400, detail="buyer_name is required")
+
+    cfg = db.query(AppSettings).first()
+    rates = get_fx_rates(cfg)
+    users_map = {u.id: u for u in db.query(User).all()}
+    vendors_map = {v.id: v for v in db.query(Vendor).all()}
+
+    all_pos = (
+        db.query(PurchaseOrder)
+        .options(
+            selectinload(PurchaseOrder.styles),
+            selectinload(PurchaseOrder.sub_pos),
+            selectinload(PurchaseOrder.revisions),
+            selectinload(PurchaseOrder.checkpoints).selectinload(Checkpoint.photos),
+            selectinload(PurchaseOrder.checkpoints).selectinload(Checkpoint.history),
+            selectinload(PurchaseOrder.checkpoints).selectinload(Checkpoint.extra_vendors),
+            selectinload(PurchaseOrder.checkpoints).selectinload(Checkpoint.colorways),
+        )
+        .filter(PurchaseOrder.deleted_at.is_(None))
+        .order_by(PurchaseOrder.earliest_shipment_date.asc(), PurchaseOrder.id.desc())
+        .all()
+    )
+
+    matched = [po for po in all_pos if (po.buyer_name or "").strip().lower() == target]
+    if not matched:
+        # Fallback substring match if buyer name casing/punctuation slightly differs
+        matched = [po for po in all_pos if target in (po.buyer_name or "").strip().lower()]
+    if not matched:
+        raise HTTPException(status_code=404, detail=f"No orders found for buyer '{buyer_name}'")
+
+    canonical_name = matched[0].buyer_name
+    serialized_orders = []
+    confirmed_value_buckets = []
+    total_styles = 0
+    total_pieces = 0
+    confirmed_pos = 0
+    rfq_pos = 0
+    total_clauses = 0
+    active_merchs: List[str] = []
+
+    for po in matched:
+        s_po = serialize_po(po, db, users_map, vendors_map)
+        s_po["value_inr"] = to_inr(po.total_value or 0.0, po.currency or "USD", rates)
+        serialized_orders.append(s_po)
+
+        is_rfq = bool(s_po.get("is_rfq"))
+        if is_rfq:
+            rfq_pos += 1
+        else:
+            confirmed_pos += 1
+            confirmed_value_buckets.append((s_po.get("currency") or "USD", float(s_po.get("total_value") or 0.0)))
+            total_pieces += int(s_po.get("total_pieces") or 0)
+
+        total_styles += int(s_po.get("styles_count") or 0)
+        total_clauses += len(s_po.get("penalty_warnings") or [])
+        for mn in s_po.get("merchandisers_list") or []:
+            if mn and mn not in active_merchs:
+                active_merchs.append(mn)
+        if not s_po.get("merchandisers_list") and s_po.get("assigned_merchandiser_name"):
+            mn = s_po["assigned_merchandiser_name"]
+            if mn not in active_merchs:
+                active_merchs.append(mn)
+
+    curr_agg = aggregate_currencies(confirmed_value_buckets, rates)
+    return {
+        "buyer_name": canonical_name,
+        "summary": {
+            "total_pos": len(serialized_orders),
+            "confirmed_pos": confirmed_pos,
+            "rfq_pos": rfq_pos,
+            "total_styles": total_styles,
+            "total_pieces": total_pieces,
+            "by_currency": curr_agg["by_currency"],
+            "total_inr": curr_agg["total_inr"],
+            "total_compliance_clauses": total_clauses,
+            "active_merchandisers": active_merchs,
+        },
+        "orders": serialized_orders,
     }
 
 

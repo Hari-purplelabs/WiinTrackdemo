@@ -26,7 +26,6 @@ import {
 import type { CheckpointItem, PurchaseOrderItem, UserItem } from "@/lib/types";
 import { ApiError, api, mediaUrl } from "@/lib/api";
 import { formatMoney } from "@/lib/currency";
-import BuyerLogoBadge from "@/components/BuyerLogoBadge";
 
 interface Props {
   pendingOrders: PurchaseOrderItem[];
@@ -685,12 +684,11 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
             let runningStepNo = 0;
 
             return (
-              <div className="space-y-6 rounded-2xl border border-[#E6E2D8] bg-white p-6 shadow-[0_2px_12px_rgba(20,20,19,0.03)]">
+              <div className="wt-card space-y-6 p-6">
                 {/* PO Header */}
                 <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#EFECE4] pb-5">
                   <div>
                     <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <BuyerLogoBadge buyerName={activePo.buyer_name} size="sm" />
                       <span className="rounded-full bg-[#FBF1EC] px-2.5 py-0.5 font-semibold text-[#C96442]">
                         Waiting for Owner Approval
                       </span>

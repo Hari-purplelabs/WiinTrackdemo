@@ -6,7 +6,6 @@ import type { StyleItem } from "@/lib/types";
 import { api, mediaUrl } from "@/lib/api";
 import { formatMoney } from "@/lib/currency";
 import TimelineBar from "@/components/TimelineBar";
-import BuyerLogoBadge from "@/components/BuyerLogoBadge";
 
 interface Props {
   styles: StyleItem[];
@@ -191,7 +190,6 @@ export default function StylesView({
 
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <BuyerLogoBadge buyerName={st.buyer_name} size="sm" />
                         <span className="text-[11px] font-bold uppercase tracking-wider text-[#DC5F30]">
                           {st.buyer_name}
                         </span>

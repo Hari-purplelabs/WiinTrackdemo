@@ -2,6 +2,7 @@ import type {
   AnalyticsData,
   AppSettingsData,
   AuthUser,
+  BuyerDossierData,
   CheckpointCommentItem,
   CheckpointItem,
   ColorwayItem,
@@ -205,6 +206,8 @@ export const api = {
       totals: { orders: number; styles: number; pieces: number; by_currency: Record<string, number>; total_inr: number; fx_rates: Record<string, number> };
     }>(`/api/orders/book?${sp.toString()}`);
   },
+  getBuyerDossier: (buyerName: string) =>
+    req<BuyerDossierData>(`/api/orders/buyer-dossier?buyer_name=${encodeURIComponent(buyerName)}`),
 
   // New POs, Verification, Encrypted PDF, Excel PO, Soft-Delete & Restore
   listOrders: (status?: string) => req<{ orders: PurchaseOrderItem[] }>(`/api/orders${status ? `?status=${status}` : ""}`),

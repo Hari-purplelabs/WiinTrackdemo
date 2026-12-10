@@ -44,6 +44,7 @@ import VendorsView from "@/components/VendorsView";
 import AlertHistoryView from "@/components/AlertHistoryView";
 import SettingsCleanView from "@/components/SettingsCleanView";
 import StaffWorkspaceView from "@/components/StaffWorkspaceView";
+import BuyerPoDetailView from "@/components/BuyerPoDetailView";
 
 type TabKey =
   | "dashboard"
@@ -61,6 +62,7 @@ interface NavLocation {
   activeTab: TabKey;
   selectedStyleId: number | null;
   selectedPersonId: number | null;
+  selectedBuyerPo: { buyerName: string; poId: number | null } | null;
   stylesFilter: "all" | "late" | "on_time";
   label: string;
 }
@@ -94,6 +96,7 @@ export default function HomePage() {
   const [activeTab, setActiveTab] = useState<TabKey>("dashboard");
   const [selectedStyleId, setSelectedStyleId] = useState<number | null>(null);
   const [selectedPersonId, setSelectedPersonId] = useState<number | null>(null);
+  const [selectedBuyerPo, setSelectedBuyerPo] = useState<{ buyerName: string; poId: number | null } | null>(null);
   const [stylesFilter, setStylesFilter] = useState<"all" | "late" | "on_time">("all");
   const [navHistory, setNavHistory] = useState<NavLocation[]>([]);
 
@@ -203,19 +206,23 @@ export default function HomePage() {
       const st = styles.find((s) => s.id === selectedStyleId);
       return st ? st.style_name : "Style";
     }
+    if (selectedBuyerPo) {
+      return selectedBuyerPo.buyerName;
+    }
     if (workspaceMode === "staff") return "Staff Floor App";
     if (activeTab === "team" && selectedPersonId) {
       const p = users.find((u) => u.id === selectedPersonId);
       return p ? `Team · ${p.name}` : "Team Profile";
     }
     return TAB_LABELS[activeTab] || "Overview";
-  }, [selectedStyleId, styles, workspaceMode, activeTab, selectedPersonId, users]);
+  }, [selectedStyleId, selectedBuyerPo, styles, workspaceMode, activeTab, selectedPersonId, users]);
 
   const applyLocation = useCallback((loc: NavLocation) => {
     setWorkspaceMode(loc.workspaceMode);
     setActiveTab(loc.activeTab);
     setSelectedStyleId(loc.selectedStyleId);
     setSelectedPersonId(loc.selectedPersonId);
+    setSelectedBuyerPo(loc.selectedBuyerPo ?? null);
     setStylesFilter(loc.stylesFilter);
     setMobileMenuOpen(false);
     if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" });
@@ -228,6 +235,7 @@ export default function HomePage() {
         activeTab,
         selectedStyleId,
         selectedPersonId,
+        selectedBuyerPo,
         stylesFilter,
         label: currentLocationLabel(),
       };
@@ -240,11 +248,12 @@ export default function HomePage() {
         activeTab: next.activeTab ?? activeTab,
         selectedStyleId: next.selectedStyleId !== undefined ? next.selectedStyleId : null,
         selectedPersonId: next.selectedPersonId !== undefined ? next.selectedPersonId : null,
+        selectedBuyerPo: next.selectedBuyerPo !== undefined ? next.selectedBuyerPo : null,
         stylesFilter: next.stylesFilter ?? "all",
         label: "",
       });
     },
-    [workspaceMode, activeTab, selectedStyleId, selectedPersonId, stylesFilter, currentLocationLabel, applyLocation]
+    [workspaceMode, activeTab, selectedStyleId, selectedPersonId, selectedBuyerPo, stylesFilter, currentLocationLabel, applyLocation]
   );
 
   const goBack = useCallback(() => {
@@ -252,6 +261,7 @@ export default function HomePage() {
       if (prev.length === 0) {
         setSelectedStyleId(null);
         setSelectedPersonId(null);
+        setSelectedBuyerPo(null);
         return prev;
       }
       const target = prev[prev.length - 1];
@@ -271,6 +281,7 @@ export default function HomePage() {
     setAuthUser(null);
     setSelectedStyleId(null);
     setSelectedPersonId(null);
+    setSelectedBuyerPo(null);
     setNavHistory([]);
   };
 
@@ -320,7 +331,18 @@ export default function HomePage() {
 
   const openStyle = (styleId: number) => {
     setSearchQuery("");
-    pushAndNavigate({ selectedStyleId: styleId, selectedPersonId });
+    pushAndNavigate({ selectedStyleId: styleId, selectedPersonId, selectedBuyerPo });
+  };
+
+  const openBuyerPo = (buyerName: string, poId: number | null = null) => {
+    setSearchQuery("");
+    pushAndNavigate({
+      workspaceMode: "owner",
+      activeTab: "order_book",
+      selectedStyleId: null,
+      selectedPersonId: null,
+      selectedBuyerPo: { buyerName, poId },
+    });
   };
 
   const openPerson = (userId: number | null) => {
@@ -328,7 +350,7 @@ export default function HomePage() {
       goBack();
       return;
     }
-    pushAndNavigate({ workspaceMode: "owner", activeTab: "team", selectedStyleId: null, selectedPersonId: userId });
+    pushAndNavigate({ workspaceMode: "owner", activeTab: "team", selectedStyleId: null, selectedPersonId: userId, selectedBuyerPo: null });
   };
 
   const drillToTab = (tab: TabKey, opts?: { stylesFilter?: "all" | "late" | "on_time" }) => {
@@ -337,6 +359,7 @@ export default function HomePage() {
       activeTab: tab,
       selectedStyleId: null,
       selectedPersonId: null,
+      selectedBuyerPo: null,
       stylesFilter: opts?.stylesFilter ?? "all",
     });
   };
@@ -348,6 +371,7 @@ export default function HomePage() {
       activeTab: tab,
       selectedStyleId: null,
       selectedPersonId: null,
+      selectedBuyerPo: null,
       stylesFilter: "all",
       label: TAB_LABELS[tab],
     });
@@ -382,10 +406,11 @@ export default function HomePage() {
 
   const visibleOpsNav = opsNav.filter((item) => !item.ownerOnly || isOwner);
   const allMobileNav = [...primaryNav, ...visibleOpsNav];
-  const showUniversalBackBar = Boolean(prevLocation) && !selectedStyleId && !(activeTab === "team" && selectedPersonId);
+  const showUniversalBackBar =
+    Boolean(prevLocation) && !selectedStyleId && !selectedBuyerPo && !(activeTab === "team" && selectedPersonId);
 
   return (
-    <div className="flex min-h-screen bg-[#F6F5F2] text-[#161514]">
+    <div className="flex min-h-screen bg-transparent text-[#161514]">
       {/* Pure White Novaire-Style Sticky Left Sidebar */}
       <aside className="wt-glass-sidebar sticky top-0 hidden h-screen w-[238px] shrink-0 flex-col lg:flex">
         {/* Official Wiintrack Exports Brand Header */}
@@ -413,6 +438,7 @@ export default function HomePage() {
                   setNavHistory([]);
                   setWorkspaceMode("owner");
                   setSelectedStyleId(null);
+                  setSelectedBuyerPo(null);
                 }}
                 className={`rounded-lg py-1.5 transition ${
                   workspaceMode === "owner"
@@ -777,6 +803,14 @@ export default function HomePage() {
               onBack={goBack}
               onRefreshParent={loadAll}
             />
+          ) : selectedBuyerPo ? (
+            <BuyerPoDetailView
+              buyerName={selectedBuyerPo.buyerName}
+              initialPoId={selectedBuyerPo.poId}
+              backLabel={prevLocation ? `Back to ${prevLocation.label}` : "Back to Order Book"}
+              onBack={goBack}
+              onOpenStyle={openStyle}
+            />
           ) : workspaceMode === "staff" || !isManagerOrOwner ? (
             <StaffWorkspaceView
               users={users}
@@ -819,7 +853,12 @@ export default function HomePage() {
                 />
               )}
               {activeTab === "order_book" && (
-                <OrderBookView isOwner={isOwner} onOpenStyle={openStyle} onRefresh={loadAll} />
+                <OrderBookView
+                  isOwner={isOwner}
+                  onOpenStyle={openStyle}
+                  onOpenBuyer={openBuyerPo}
+                  onRefresh={loadAll}
+                />
               )}
               {activeTab === "new_pos" && (
                 <NewPosView

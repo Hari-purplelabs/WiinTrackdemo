@@ -38,7 +38,6 @@ import { api, mediaUrl } from "@/lib/api";
 import { formatMoney, formatUnitPrice } from "@/lib/currency";
 import { startVoiceDictation } from "@/lib/native";
 import TimelineBar from "@/components/TimelineBar";
-import BuyerLogoBadge from "@/components/BuyerLogoBadge";
 
 interface Props {
   styleId: number;
@@ -917,7 +916,6 @@ export default function StyleDetailView({
 
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
-              <BuyerLogoBadge buyerName={style.buyer_name} size="sm" />
               <span className="font-bold uppercase tracking-wider text-[#DC5F30]">{style.buyer_name}</span>
               <span className="text-[#D4D0C8]">·</span>
               <span className="font-medium text-[#64615B]">PO {style.po_number}</span>
@@ -1453,7 +1451,7 @@ export default function StyleDetailView({
                 <div className="overflow-x-auto rounded-xl border border-[#ECEAE4] bg-white">
                   <table className="w-full text-left text-xs">
                     <thead>
-                      <tr className="border-b border-[#E5E0D7] bg-[#F4F1EA] text-[10px] font-bold uppercase tracking-wider text-[#2F2D2A]">
+                      <tr className="border-b border-[#E5E0D7] bg-white/60 text-[10px] font-bold uppercase tracking-wider text-[#2A2825]">
                         {hasCode && <th className="px-3 py-2.5">Code</th>}
                         <th className="px-3 py-2.5">Measurement Point</th>
                         {hasTol && <th className="px-3 py-2.5">Tol</th>}
@@ -2379,13 +2377,12 @@ export default function StyleDetailView({
             {/* Modal Top Bar */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E6E2D8] bg-white px-5 py-3.5">
               <div className="flex items-center gap-2.5">
-                <BuyerLogoBadge buyerName={style.buyer_name} size="sm" />
                 <div>
                   <div className="text-sm font-bold text-[#161514]">
                     Verify Original Tech Pack &amp; Artwork — {style.style_code}
                   </div>
                   <div className="text-[11px] text-[#64615B]">
-                    {style.source_filename || `PO ${style.po_number}`} · Page {pdfViewerPage} of {style.pdf_page_count || pdfViewerPage}
+                    {style.buyer_name} · {style.source_filename || `PO ${style.po_number}`} · Page {pdfViewerPage} of {style.pdf_page_count || pdfViewerPage}
                   </div>
                 </div>
               </div>

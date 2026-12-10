@@ -372,6 +372,9 @@ export interface PurchaseOrderItem {
     total_value: number;
     spec_status: string;
     sample_size: string;
+    status?: string;
+    merchandiser_name?: string;
+    manager_name?: string;
     components_count: number;
     trims_count: number;
     compliance_count: number;
@@ -407,16 +410,60 @@ export interface PurchaseOrderItem {
   assigned_manager_name: string | null;
   assigned_merchandiser_id: number | null;
   assigned_merchandiser_name: string | null;
+  merchandisers_list?: string[];
+  verified_by_name?: string | null;
+  verified_at?: string | null;
+  value_inr?: number;
+  payment_terms?: string;
+  agent_name?: string;
+  port_of_loading?: string;
+  forwarder?: string;
+  season?: string;
+  hs_code?: string;
+  testing_requirements?: string;
+  packing_and_label_notes?: string;
+  email_subject?: string;
+  email_body_excerpt?: string;
+  revisions?: Array<{
+    id: number;
+    from_revision: string;
+    to_revision: string;
+    diffs: { field: string; label: string; old_value: unknown; new_value: unknown; severity: string }[];
+    source_filename: string;
+    acknowledged_by_merchandiser: boolean;
+    acknowledged_by_manager: boolean;
+    created_at: string | null;
+  }>;
   sub_pos: Array<{
     id: number;
     sub_po_number: string;
     destination: string;
     shipment_date: string | null;
+    incoterms?: string;
+    forwarder?: string;
+    cartons?: number;
     total_pieces: number;
+    gross_value?: number;
     net_value: number;
     notes: string;
   }>;
   checkpoints: CheckpointItem[];
+}
+
+export interface BuyerDossierData {
+  buyer_name: string;
+  summary: {
+    total_pos: number;
+    confirmed_pos: number;
+    rfq_pos: number;
+    total_styles: number;
+    total_pieces: number;
+    by_currency: Record<string, number>;
+    total_inr: number;
+    total_compliance_clauses: number;
+    active_merchandisers: string[];
+  };
+  orders: PurchaseOrderItem[];
 }
 
 export interface OrderBookRow {
