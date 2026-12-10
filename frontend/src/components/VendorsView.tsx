@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { ArrowDownUp, ChevronDown, ChevronUp, Clock, MapPin, Navigation, Phone, Plus } from "lucide-react";
+import { ArrowDownUp, ArrowUpRight, ChevronDown, ChevronUp, Clock, MapPin, Navigation, Phone, Plus } from "lucide-react";
 import type { VendorItem } from "@/lib/types";
 import { api } from "@/lib/api";
 
@@ -9,10 +9,11 @@ interface Props {
   categories: string[];
   canAdd?: boolean;
   onOpenStyle: (styleId: number) => void;
+  onOpenVendor?: (vendorId: number) => void;
   onRefreshParent: () => void;
 }
 
-export default function VendorsView({ categories, canAdd = true, onOpenStyle, onRefreshParent }: Props) {
+export default function VendorsView({ categories, canAdd = true, onOpenStyle, onOpenVendor, onRefreshParent }: Props) {
   const [vendors, setVendors] = useState<VendorItem[]>([]);
   const [selectedCat, setSelectedCat] = useState("All");
   const [sortBy, setSortBy] = useState<"distance" | "orders" | "turnaround" | "name">("distance");
@@ -169,15 +170,26 @@ export default function VendorsView({ categories, canAdd = true, onOpenStyle, on
             return (
               <div key={v.id} className="transition hover:bg-[#FAF9F5]/60">
                 <div className="flex flex-col gap-4 px-5 py-4 lg:flex-row lg:items-center lg:justify-between">
-                  <button type="button" onClick={() => setExpandedId(isOpen ? null : v.id)} className="min-w-0 flex-1 text-left">
+                  <button
+                    type="button"
+                    onClick={() => (onOpenVendor ? onOpenVendor(v.id) : setExpandedId(isOpen ? null : v.id))}
+                    className="group min-w-0 flex-1 text-left"
+                  >
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="rounded-full bg-[#FFF3EC] px-2.5 py-0.5 text-[11px] font-semibold text-[#D45628]">
                         {v.category}
                       </span>
-                      <span className="text-[16px] font-semibold tracking-[-0.015em] text-[#161514]">{v.name}</span>
+                      <span className="text-[16px] font-semibold tracking-[-0.015em] text-[#161514] transition group-hover:text-[#DC5F30]">
+                        {v.name}
+                      </span>
                       {v.active_styles.length > 0 && (
                         <span className="rounded-full bg-[#EDF3EE] px-2 py-0.5 text-[10px] font-semibold text-[#3F6951]">
                           {v.active_styles.length} active
+                        </span>
+                      )}
+                      {onOpenVendor && (
+                        <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-[#DC5F30] opacity-0 transition group-hover:opacity-100">
+                          View Record <ArrowUpRight className="h-3 w-3" />
                         </span>
                       )}
                     </div>

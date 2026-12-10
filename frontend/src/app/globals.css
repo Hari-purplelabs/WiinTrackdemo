@@ -52,6 +52,56 @@
     0 0 0 1px rgba(220, 215, 206, 0.48);
 }
 
+/* Elevated luminous glassmorphism for Overview hero KPIs & visual metric charts */
+.wt-hero-glass {
+  background: linear-gradient(
+    145deg,
+    rgba(255, 255, 255, 0.66) 0%,
+    rgba(255, 252, 248, 0.50) 52%,
+    rgba(255, 255, 255, 0.60) 100%
+  );
+  backdrop-filter: blur(26px) saturate(175%);
+  -webkit-backdrop-filter: blur(26px) saturate(175%);
+  border: 1px solid rgba(255, 255, 255, 0.88);
+  border-radius: 22px;
+  box-shadow:
+    0 2px 6px rgba(22, 21, 20, 0.03),
+    0 18px 42px -12px rgba(186, 108, 68, 0.13),
+    0 8px 20px -10px rgba(34, 72, 54, 0.08),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.98),
+    inset 0 -1px 0 rgba(236, 224, 212, 0.42),
+    0 0 0 1px rgba(226, 219, 208, 0.52);
+  transition: transform 200ms ease, box-shadow 200ms ease, border-color 200ms ease, background 200ms ease;
+}
+.wt-hero-glass-hover:hover {
+  transform: translateY(-2px);
+  background: linear-gradient(
+    145deg,
+    rgba(255, 255, 255, 0.78) 0%,
+    rgba(255, 250, 245, 0.64) 55%,
+    rgba(255, 255, 255, 0.74) 100%
+  );
+  border-color: rgba(245, 215, 198, 0.95);
+  box-shadow:
+    0 4px 12px rgba(22, 21, 20, 0.045),
+    0 22px 48px -12px rgba(212, 98, 48, 0.18),
+    inset 0 1.5px 0 rgba(255, 255, 255, 1),
+    0 0 0 1px rgba(236, 196, 174, 0.72);
+}
+
+/* Calm, high-readability card for dense lists (Active Styles, Stage Bottlenecks, Deadlines) */
+.wt-calm-card {
+  background: rgba(255, 255, 255, 0.90);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(236, 234, 228, 0.95);
+  border-radius: 20px;
+  box-shadow:
+    0 1px 2px rgba(22, 21, 20, 0.025),
+    0 8px 22px -12px rgba(22, 21, 20, 0.055),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96);
+}
+
 .wt-card-hover {
   transition: transform 180ms ease, box-shadow 180ms ease, border-color 180ms ease, background-color 180ms ease;
 }

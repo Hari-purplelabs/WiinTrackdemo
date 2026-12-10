@@ -535,6 +535,12 @@ export interface UpcomingDeadlineItem {
 }
 
 export interface AnalyticsData {
+  scope?: {
+    role: "owner" | "manager" | "merchandiser";
+    user_name: string;
+    title: string;
+    subtitle: string;
+  };
   summary: {
     active_styles: number;
     cleared_styles?: number;
@@ -561,7 +567,7 @@ export interface AnalyticsData {
   schedule_health: { on_time: number; late: number; attention: number; waiting: number };
   upcoming_deadlines?: UpcomingDeadlineItem[];
   stage_bottlenecks?: Array<{ stage_key: string; stage_label: string; active_count: number; late_count: number }>;
-  vendor_workload?: Array<{ vendor_name: string; active_steps: number; late_steps: number }>;
+  vendor_workload?: Array<{ vendor_id?: number | null; vendor_name: string; active_steps: number; late_steps: number }>;
   by_buyer: Array<{
     buyer_name: string;
     orders: number;
@@ -695,6 +701,74 @@ export interface AppSettingsData {
   scheduler?: SchedulerStatus;
 }
 
+export interface VendorDetailData {
+  vendor: {
+    id: number;
+    name: string;
+    category: string;
+    contact_person: string;
+    phone: string;
+    whatsapp_number: string;
+    address: string;
+    city: string;
+    google_maps_url: string;
+    distance_km: number;
+    avg_turnaround_days: number;
+    past_orders_count: number;
+    past_orders: Array<{ po?: string; po_number?: string; buyer?: string; style?: string; style_name?: string; date?: string; result?: string }>;
+    notes: string;
+  };
+  record: {
+    on_time_rate_pct: number;
+    impression_label: string;
+    impression_tone: "good" | "warn" | "risk";
+    active_total: number;
+    active_on_time: number;
+    active_overdue: number;
+    completed_milestones_total: number;
+    completed_on_time: number;
+    completed_late: number;
+    live_completed_count: number;
+    buyers_served: string[];
+  };
+  active_jobs: Array<{
+    checkpoint_id: number;
+    style_id: number;
+    buyer_name: string;
+    po_number: string;
+    style_code: string;
+    style_name: string;
+    thumbnail_url: string;
+    stage_label: string;
+    status: string;
+    is_unlocked: boolean;
+    target_date: string | null;
+    is_overdue: boolean;
+    lag_hours: number;
+    timing_label: string;
+    merchandiser_name: string;
+    dc_number: string;
+    remarks: string;
+  }>;
+  completed_history: Array<{
+    checkpoint_id: number;
+    style_id: number | null;
+    can_open_style: boolean;
+    buyer_name: string;
+    po_number: string;
+    style_code: string;
+    style_name: string;
+    stage_label: string;
+    target_date: string | null;
+    completed_at: string | null;
+    was_late: boolean;
+    timing_label: string;
+    photo_count: number;
+    dc_number: string;
+    remarks: string;
+  }>;
+}
+
 export interface StaffTaskCard {
   style_id: number;
   po_id: number;
@@ -708,6 +782,11 @@ export interface StaffTaskCard {
   original_merchandiser_name: string | null;
   step_index: number;
   total_steps: number;
+  completed_steps?: number;
+  active_steps_count?: number;
+  pending_steps_count?: number;
+  progress_percent?: number;
+  timeline_steps?: TimelineStepMini[];
   checkpoint: CheckpointItem;
 }
 
@@ -724,6 +803,77 @@ export interface StaffPlanningTask {
   original_merchandiser_name: string | null;
   missing_count: number;
   total_steps: number;
+  completed_steps?: number;
+  active_steps_count?: number;
+  pending_steps_count?: number;
+  progress_percent?: number;
+  timeline_steps?: TimelineStepMini[];
+}
+
+export interface StaffBuyerPoStyle {
+  id: number;
+  po_id: number;
+  style_code: string;
+  style_name: string;
+  thumbnail_url: string;
+  fabric_description: string;
+  sample_size: string;
+  spec_status: string;
+  total_pieces: number;
+  shipment_date: string | null;
+  schedule_state: "on_time" | "late" | "attention" | "waiting";
+  schedule_summary: string;
+  completed_steps: number;
+  active_steps_count: number;
+  pending_steps_count: number;
+  total_steps: number;
+  progress_percent: number;
+  timeline_steps: TimelineStepMini[];
+  components: Array<{ name?: string; fabric?: string; gsm?: string; notes?: string }>;
+  trims_bom: Array<{ code?: string; category?: string; description: string; position?: string; notes?: string }>;
+  artwork_specs: Array<{
+    combo?: string;
+    placement?: string;
+    body_color?: string;
+    body_pantone?: string;
+    print_type?: string;
+    dimensions?: string;
+    placement_measurements?: string;
+    artwork_ref?: string;
+    page_number?: number;
+    source?: string;
+    print_colors?: Array<{ color_name: string; pantone_code?: string }>;
+    notes?: string;
+  }>;
+  compliance_checklist: Array<{ code?: string; title: string; detail: string; severity?: string }>;
+  size_spec_chart: Record<string, string>[];
+  has_stored_pdf: boolean;
+  style_pdf_pages: number[];
+  pdf_page_count: number;
+  is_covered_on_leave: boolean;
+  original_merchandiser_name: string | null;
+}
+
+export interface StaffBuyerPoGroup {
+  po_id: number;
+  buyer_name: string;
+  brand_name: string;
+  po_number: string;
+  order_date: string | null;
+  shipment_date: string | null;
+  currency: string;
+  payment_terms: string;
+  port_of_loading: string;
+  forwarder: string;
+  testing_requirements: string;
+  packing_and_label_notes: string;
+  penalty_warnings: Array<{ severity?: string; title: string; clause: string }>;
+  has_stored_pdf: boolean;
+  source_filename: string;
+  pdf_page_count: number;
+  total_pieces: number;
+  total_value: number;
+  styles: StaffBuyerPoStyle[];
 }
 
 export interface StaffWorkspaceData {
@@ -746,6 +896,7 @@ export interface StaffWorkspaceData {
   waiting_tasks: StaffTaskCard[];
   recent_completed: StaffTaskCard[];
   my_styles: StyleItem[];
+  my_buyers_pos?: StaffBuyerPoGroup[];
   my_alerts: Array<{
     id: number;
     po_id: number | null;

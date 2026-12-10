@@ -56,6 +56,11 @@ def test_auth_rbac_dag_styles_vendors_and_analytics():
 
         owner_h = _login_headers(client, "owner@wiintrackexports.com")
         merch_h = _login_headers(client, "ravi@wiintrackexports.com")
+        priya_h = _login_headers(client, "priya@wiintrackexports.com")
+        kavitha_h = _login_headers(client, "kavitha@wiintrackexports.com")
+        divya_h = _login_headers(client, "divya@wiintrackexports.com")
+        anitha_h = _login_headers(client, "anitha@wiintrackexports.com")
+        murugan_h = _login_headers(client, "murugan@wiintrackexports.com")
 
         # Merchandiser MUST NOT modify Owner settings or deactivate colleagues (403 Forbidden!)
         assert client.patch("/api/settings", json={"app_push_hours": 999}, headers=merch_h).status_code == 403
@@ -102,6 +107,57 @@ def test_auth_rbac_dag_styles_vendors_and_analytics():
         assert perf["summary"]["currently_overdue"] >= 1
         staff_ws = client.get(f"/api/dashboard/staff/{ravi['id']}", headers=owner_h).json()
         assert len(staff_ws["behind_tasks"]) >= 1
+        # Verify Staff Workspace Item #2 (my_buyers_pos with tech pack details) & Item #3 (progress timeline on task cards)
+        assert len(staff_ws["my_buyers_pos"]) >= 1
+        assert "timeline_steps" in staff_ws["behind_tasks"][0]
+        assert len(staff_ws["behind_tasks"][0]["timeline_steps"]) >= 6
+        assert "completed_steps" in staff_ws["behind_tasks"][0]
+
+        # Verify Item #7: Stage Bottleneck Filter (GET /api/styles?stage_key=lab_dip)
+        lab_dip_filtered = client.get("/api/styles?stage_key=lab_dip&status=active", headers=owner_h).json()
+        assert lab_dip_filtered["total"] >= 1
+        for st_ld in lab_dip_filtered["styles"]:
+            assert any(cp["stage_key"] == "lab_dip" and cp["step_state"] == "current" for cp in st_ld["timeline_steps"])
+
+        # Verify Item #8: Dedicated Vendor Record & Track-Record Endpoint
+        murugan_dye = next(v for v in vendors_dist if "Sri Murugan Dyeing" in v["name"])
+        v_det_res = client.get(f"/api/vendors/{murugan_dye['id']}/detail", headers=owner_h)
+        assert v_det_res.status_code == 200, v_det_res.text
+        v_det = v_det_res.json()
+        assert v_det["vendor"]["name"] == murugan_dye["name"]
+        assert 0 <= v_det["record"]["on_time_rate_pct"] <= 100
+        assert v_det["record"]["impression_label"]
+        assert isinstance(v_det["active_jobs"], list) and isinstance(v_det["completed_history"], list)
+        assert any(vw.get("vendor_id") for vw in analytics.get("vendor_workload", []))
+
+        # Verify Item #9: Strict 3-Tier Role Hierarchy — Manager Priya Dharshini ONLY sees her own team & styles!
+        priya_styles = client.get("/api/styles?status=active", headers=priya_h).json()
+        assert 0 < priya_styles["total"] < styles_res["total"]
+        priya_team = client.get("/api/team", headers=priya_h).json()["users"]
+        assert 0 < len(priya_team) < len(team)
+        assert all(u["name"] in {"Priya Dharshini", "Suresh Babu", "Kavitha M", "Prakash R"} for u in priya_team)
+        priya_analytics = client.get("/api/dashboard/analytics", headers=priya_h).json()
+        assert priya_analytics["summary"]["active_styles"] == priya_styles["total"]
+        assert priya_analytics["summary"]["pending_pos"] == 0
+        assert priya_analytics["scope"]["role"] == "manager"
+        assert "Priya" in priya_analytics["scope"]["title"]
+        priya_pending = client.get("/api/orders?status=pending_verification", headers=priya_h).json()["orders"]
+        assert priya_pending == []
+        priya_book = client.get("/api/orders/book", headers=priya_h).json()["orders"]
+        assert 0 < len(priya_book) < len(book["orders"])
+        # Priya MUST get 403 Forbidden trying to inspect Ravi Shankar (under Karthik) or Woolworth style!
+        assert client.get(f"/api/team/{ravi['id']}/performance", headers=priya_h).status_code == 403
+        assert client.get(f"/api/dashboard/staff/{ravi['id']}", headers=priya_h).status_code == 403
+        assert client.get(f"/api/styles/{first['id']}", headers=priya_h).status_code == 403
+        # Priya MUST get 403 Forbidden trying to upload a new PO (Owner/CEO intake only!)
+        assert (
+            client.post(
+                "/api/orders/upload",
+                files={"file": ("blocked.pdf", b"%PDF-1.4", "application/pdf")},
+                headers=priya_h,
+            ).status_code
+            == 403
+        )
 
         # DAG check: Real Tiruppur Merchandising flow — Fit Sample, Strike Off, Lab Dips & Yarn run in parallel on Day 1,
         # while PP Sample stays strictly locked (409) until Phase 2 completes!
@@ -117,7 +173,9 @@ def test_auth_rbac_dag_styles_vendors_and_analytics():
         assert client.patch(f"/api/checkpoints/{strike_off['id']}", json={"status": "approved"}, headers=owner_h).status_code == 422
 
         # Two-step Sample Sent -> Approved & Smart Date Sanity Guard (catches year typos & post-Handover dates!)
-        sent_res = client.patch(f"/api/checkpoints/{strike_off['id']}", json={"status": "waiting_external", "courier_awb": "DHL-9921"}, headers=merch_h)
+        # KiK Retail Pack is assigned to Kavitha M (under Priya Dharshini) — Ravi (Karthik's team) gets 403!
+        assert client.patch(f"/api/checkpoints/{strike_off['id']}", json={"status": "waiting_external"}, headers=merch_h).status_code == 403
+        sent_res = client.patch(f"/api/checkpoints/{strike_off['id']}", json={"status": "waiting_external", "courier_awb": "DHL-9921"}, headers=kavitha_h)
         assert sent_res.status_code == 200
         assert sent_res.json()["sent_at"] is not None
         assert "Sent" in sent_res.json()["timing_label"]
@@ -144,11 +202,11 @@ def test_auth_rbac_dag_styles_vendors_and_analytics():
         lic_det = client.get(f"/api/styles/{lic_style['id']}", headers=owner_h).json()
         lic_fit = next(c for c in lic_det["checkpoints"] if c["stage_key"] == "fit_sample")
         assert client.patch(f"/api/checkpoints/{lic_fit['id']}", json={"target_date": "2025-01-05"}, headers=owner_h).status_code == 422
-        # Merchandiser can update 5 Pre-Start Buyer Inputs (PO / PDM / Artwork / Main Label / Trims)
+        # Merchandiser assigned to Paw Patrol (Divya Bharathi) can update 5 Pre-Start Buyer Inputs (PO / PDM / Artwork / Main Label / Trims)
         inp_res = client.patch(
             f"/api/styles/{lic_style['id']}/inputs",
             json={"artwork": {"status": "recd", "note": "Fresh WeTransfer received from Sachin"}},
-            headers=merch_h,
+            headers=divya_h,
         )
         assert inp_res.status_code == 200
         assert inp_res.json()["inputs_readiness"]["artwork"]["status"] == "recd"
@@ -190,16 +248,18 @@ def test_auth_rbac_dag_styles_vendors_and_analytics():
         assert ca_fit_after["step_state"] == "current"
         assert ca_fit_after["target_date"] == suggested_dates["fit_sample"]
 
-        # Open Collaborative Comments on ANY step (CEO/Owner, Manager, and Merchandiser can all add & view!)
-        mgr_h = _login_headers(client, "karthik@wiintrackexports.com")
-        c1 = client.post(f"/api/checkpoints/{ca_fit_after['id']}/comments", json={"body": "Starting fit garment stitching today."}, headers=merch_h)
-        c2 = client.post(f"/api/checkpoints/{ca_fit_after['id']}/comments", json={"body": "Confirm rib elasticity before DHL dispatch."}, headers=mgr_h)
+        # Open Collaborative Comments on ANY step (CEO/Owner, assigned Manager Muruganandam S, and assigned Merchandiser Anitha P!)
+        # Another manager (Priya Dharshini) MUST be blocked (403) from commenting on or viewing CA-LN-89!
+        assert client.get(f"/api/styles/{ca_plan_style['id']}", headers=priya_h).status_code == 403
+        assert client.post(f"/api/checkpoints/{ca_fit_after['id']}/comments", json={"body": "Should be blocked"}, headers=priya_h).status_code == 403
+        c1 = client.post(f"/api/checkpoints/{ca_fit_after['id']}/comments", json={"body": "Starting fit garment stitching today."}, headers=anitha_h)
+        c2 = client.post(f"/api/checkpoints/{ca_fit_after['id']}/comments", json={"body": "Confirm rib elasticity before DHL dispatch."}, headers=murugan_h)
         c3 = client.post(f"/api/checkpoints/{ca_fit_after['id']}/comments", json={"body": "Keep me updated once dispatched."}, headers=owner_h)
         assert c1.status_code == 200 and c2.status_code == 200 and c3.status_code == 200
         assert c1.json()["author_role_label"] == "Merchandiser"
         assert c2.json()["author_role_label"] == "Manager"
         assert c3.json()["author_role_label"] == "CEO / Owner"
-        ca_refreshed = client.get(f"/api/styles/{ca_plan_style['id']}", headers=merch_h).json()
+        ca_refreshed = client.get(f"/api/styles/{ca_plan_style['id']}", headers=anitha_h).json()
         fit_comments = next(c for c in ca_refreshed["checkpoints"] if c["id"] == ca_fit_after["id"])["comments"]
         assert len(fit_comments) == 3 and {cm["author_role_label"] for cm in fit_comments} == {"Merchandiser", "Manager", "CEO / Owner"}
 
@@ -362,11 +422,11 @@ def test_auth_rbac_dag_styles_vendors_and_analytics():
             sin_ld = next(c for c in sin_st["checkpoints"] if c["stage_key"] == "lab_dip")
             assert {c["pantone_code"] for c in sin_ld["colorways"]} == {"13-0003 TCX", "11-0607 TCX"}
 
-            # 7. Attach Sinsay Tech Pack directly onto an existing style via POST /api/styles/{id}/tech-pack
+            # 7. Attach Sinsay Tech Pack directly onto an existing style via POST /api/styles/{id}/tech-pack (Kavitha M owns KiK Retail Pack)
             tp_attach = client.post(
                 f"/api/styles/{kik_style['id']}/tech-pack",
                 files={"file": ("Sinsay_176OJ_TP.pdf", (uploaded_dir / "media_1796797071397_83d832a9.pdf").read_bytes(), "application/pdf")},
-                headers=merch_h,
+                headers=kavitha_h,
             )
             assert tp_attach.status_code == 200, tp_attach.text
             assert tp_attach.json()["extracted"]["sample_size"] == "68"

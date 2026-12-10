@@ -45,6 +45,7 @@ import AlertHistoryView from "@/components/AlertHistoryView";
 import SettingsCleanView from "@/components/SettingsCleanView";
 import StaffWorkspaceView from "@/components/StaffWorkspaceView";
 import BuyerPoDetailView from "@/components/BuyerPoDetailView";
+import VendorDetailView from "@/components/VendorDetailView";
 
 type TabKey =
   | "dashboard"
@@ -63,6 +64,8 @@ interface NavLocation {
   selectedStyleId: number | null;
   selectedPersonId: number | null;
   selectedBuyerPo: { buyerName: string; poId: number | null } | null;
+  selectedVendorId: number | null;
+  stageFilter: { key: string; label: string } | null;
   stylesFilter: "all" | "late" | "on_time";
   label: string;
 }
@@ -97,6 +100,8 @@ export default function HomePage() {
   const [selectedStyleId, setSelectedStyleId] = useState<number | null>(null);
   const [selectedPersonId, setSelectedPersonId] = useState<number | null>(null);
   const [selectedBuyerPo, setSelectedBuyerPo] = useState<{ buyerName: string; poId: number | null } | null>(null);
+  const [selectedVendorId, setSelectedVendorId] = useState<number | null>(null);
+  const [stageFilter, setStageFilter] = useState<{ key: string; label: string } | null>(null);
   const [stylesFilter, setStylesFilter] = useState<"all" | "late" | "on_time">("all");
   const [navHistory, setNavHistory] = useState<NavLocation[]>([]);
 
@@ -170,7 +175,7 @@ export default function HomePage() {
       const [stRes, anRes, poRes, tmRes, vnRes, cfgRes] = await Promise.all([
         api.listStyles({ sort_by: sortBy, status: "active", page: stylesPage, page_size: 100 }),
         api.getAnalytics(),
-        api.listOrders("pending_verification"),
+        authUser.role === "owner" ? api.listOrders("pending_verification") : Promise.resolve({ orders: [] }),
         api.listTeam(),
         api.listVendors("All", "", "distance", "asc"),
         api.getSettings(),
@@ -186,9 +191,12 @@ export default function HomePage() {
       setError("");
       if (authUser.role === "merchandiser") {
         setSelectedStaffId(authUser.id);
-      } else if (tmRes.users.length > 0 && !tmRes.users.some((u) => u.id === selectedStaffId)) {
-        const ravi = tmRes.users.find((u) => u.name.includes("Ravi")) || tmRes.users.find((u) => u.role === "merchandiser");
-        if (ravi) setSelectedStaffId(ravi.id);
+      } else {
+        const merchList = tmRes.users.filter((u) => u.role === "merchandiser");
+        if (merchList.length > 0 && !merchList.some((u) => u.id === selectedStaffId)) {
+          const preferred = merchList.find((u) => u.name.includes("Ravi")) || merchList[0];
+          if (preferred) setSelectedStaffId(preferred.id);
+        }
       }
     } catch (e) {
       setError(`Could not reach backend server (${String(e).replace(/^ApiError:\s*|^Error:\s*/i, "")})`);
@@ -206,6 +214,10 @@ export default function HomePage() {
       const st = styles.find((s) => s.id === selectedStyleId);
       return st ? st.style_name : "Style";
     }
+    if (selectedVendorId) {
+      const vn = vendors.find((v) => v.id === selectedVendorId);
+      return vn ? vn.name : "Vendor Record";
+    }
     if (selectedBuyerPo) {
       return selectedBuyerPo.buyerName;
     }
@@ -214,8 +226,11 @@ export default function HomePage() {
       const p = users.find((u) => u.id === selectedPersonId);
       return p ? `Team · ${p.name}` : "Team Profile";
     }
+    if (activeTab === "styles" && stageFilter) {
+      return `Styles · ${stageFilter.label}`;
+    }
     return TAB_LABELS[activeTab] || "Overview";
-  }, [selectedStyleId, selectedBuyerPo, styles, workspaceMode, activeTab, selectedPersonId, users]);
+  }, [selectedStyleId, selectedVendorId, selectedBuyerPo, styles, vendors, workspaceMode, activeTab, selectedPersonId, stageFilter, users]);
 
   const applyLocation = useCallback((loc: NavLocation) => {
     setWorkspaceMode(loc.workspaceMode);
@@ -223,6 +238,8 @@ export default function HomePage() {
     setSelectedStyleId(loc.selectedStyleId);
     setSelectedPersonId(loc.selectedPersonId);
     setSelectedBuyerPo(loc.selectedBuyerPo ?? null);
+    setSelectedVendorId(loc.selectedVendorId ?? null);
+    setStageFilter(loc.stageFilter ?? null);
     setStylesFilter(loc.stylesFilter);
     setMobileMenuOpen(false);
     if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" });
@@ -236,6 +253,8 @@ export default function HomePage() {
         selectedStyleId,
         selectedPersonId,
         selectedBuyerPo,
+        selectedVendorId,
+        stageFilter,
         stylesFilter,
         label: currentLocationLabel(),
       };
@@ -249,11 +268,13 @@ export default function HomePage() {
         selectedStyleId: next.selectedStyleId !== undefined ? next.selectedStyleId : null,
         selectedPersonId: next.selectedPersonId !== undefined ? next.selectedPersonId : null,
         selectedBuyerPo: next.selectedBuyerPo !== undefined ? next.selectedBuyerPo : null,
+        selectedVendorId: next.selectedVendorId !== undefined ? next.selectedVendorId : null,
+        stageFilter: next.stageFilter !== undefined ? next.stageFilter : null,
         stylesFilter: next.stylesFilter ?? "all",
         label: "",
       });
     },
-    [workspaceMode, activeTab, selectedStyleId, selectedPersonId, selectedBuyerPo, stylesFilter, currentLocationLabel, applyLocation]
+    [workspaceMode, activeTab, selectedStyleId, selectedPersonId, selectedBuyerPo, selectedVendorId, stageFilter, stylesFilter, currentLocationLabel, applyLocation]
   );
 
   const goBack = useCallback(() => {
@@ -262,6 +283,8 @@ export default function HomePage() {
         setSelectedStyleId(null);
         setSelectedPersonId(null);
         setSelectedBuyerPo(null);
+        setSelectedVendorId(null);
+        setStageFilter(null);
         return prev;
       }
       const target = prev[prev.length - 1];
@@ -282,6 +305,8 @@ export default function HomePage() {
     setSelectedStyleId(null);
     setSelectedPersonId(null);
     setSelectedBuyerPo(null);
+    setSelectedVendorId(null);
+    setStageFilter(null);
     setNavHistory([]);
   };
 
@@ -331,7 +356,7 @@ export default function HomePage() {
 
   const openStyle = (styleId: number) => {
     setSearchQuery("");
-    pushAndNavigate({ selectedStyleId: styleId, selectedPersonId, selectedBuyerPo });
+    pushAndNavigate({ selectedStyleId: styleId, selectedPersonId, selectedBuyerPo, selectedVendorId, stageFilter });
   };
 
   const openBuyerPo = (buyerName: string, poId: number | null = null) => {
@@ -342,6 +367,35 @@ export default function HomePage() {
       selectedStyleId: null,
       selectedPersonId: null,
       selectedBuyerPo: { buyerName, poId },
+      selectedVendorId: null,
+      stageFilter: null,
+    });
+  };
+
+  const openVendor = (vendorId: number) => {
+    setSearchQuery("");
+    pushAndNavigate({
+      workspaceMode: "owner",
+      activeTab: "vendors",
+      selectedStyleId: null,
+      selectedPersonId: null,
+      selectedBuyerPo: null,
+      selectedVendorId: vendorId,
+      stageFilter: null,
+    });
+  };
+
+  const openStageFilter = (stageKey: string, stageLabel: string) => {
+    setSearchQuery("");
+    pushAndNavigate({
+      workspaceMode: "owner",
+      activeTab: "styles",
+      selectedStyleId: null,
+      selectedPersonId: null,
+      selectedBuyerPo: null,
+      selectedVendorId: null,
+      stageFilter: { key: stageKey, label: stageLabel },
+      stylesFilter: "all",
     });
   };
 
@@ -350,21 +404,33 @@ export default function HomePage() {
       goBack();
       return;
     }
-    pushAndNavigate({ workspaceMode: "owner", activeTab: "team", selectedStyleId: null, selectedPersonId: userId, selectedBuyerPo: null });
+    pushAndNavigate({
+      workspaceMode: "owner",
+      activeTab: "team",
+      selectedStyleId: null,
+      selectedPersonId: userId,
+      selectedBuyerPo: null,
+      selectedVendorId: null,
+      stageFilter: null,
+    });
   };
 
   const drillToTab = (tab: TabKey, opts?: { stylesFilter?: "all" | "late" | "on_time" }) => {
+    if ((tab === "new_pos" || tab === "settings") && !isOwner) return;
     pushAndNavigate({
       workspaceMode: "owner",
       activeTab: tab,
       selectedStyleId: null,
       selectedPersonId: null,
       selectedBuyerPo: null,
+      selectedVendorId: null,
+      stageFilter: null,
       stylesFilter: opts?.stylesFilter ?? "all",
     });
   };
 
   const switchSidebarTab = (tab: TabKey) => {
+    if ((tab === "new_pos" || tab === "settings") && !isOwner) return;
     setNavHistory([]);
     applyLocation({
       workspaceMode: "owner",
@@ -372,12 +438,21 @@ export default function HomePage() {
       selectedStyleId: null,
       selectedPersonId: null,
       selectedBuyerPo: null,
+      selectedVendorId: null,
+      stageFilter: null,
       stylesFilter: "all",
       label: TAB_LABELS[tab],
     });
   };
 
-  const primaryNav: Array<{ key: TabKey; label: string; icon: React.ReactNode; count?: number; countTone?: "orange" | "red" }> = [
+  const primaryNav: Array<{
+    key: TabKey;
+    label: string;
+    icon: React.ReactNode;
+    count?: number;
+    countTone?: "orange" | "red";
+    ownerOnly?: boolean;
+  }> = [
     { key: "dashboard", label: "Overview", icon: <LayoutGrid className="h-[17px] w-[17px]" /> },
     {
       key: "styles",
@@ -393,6 +468,7 @@ export default function HomePage() {
       icon: <Inbox className="h-[17px] w-[17px]" />,
       count: pendingOrders.length,
       countTone: "orange",
+      ownerOnly: true,
     },
   ];
 
@@ -404,10 +480,15 @@ export default function HomePage() {
     { key: "settings", label: "Settings", icon: <Settings className="h-[17px] w-[17px]" />, ownerOnly: true },
   ];
 
+  const visiblePrimaryNav = primaryNav.filter((item) => !item.ownerOnly || isOwner);
   const visibleOpsNav = opsNav.filter((item) => !item.ownerOnly || isOwner);
-  const allMobileNav = [...primaryNav, ...visibleOpsNav];
+  const allMobileNav = [...visiblePrimaryNav, ...visibleOpsNav];
   const showUniversalBackBar =
-    Boolean(prevLocation) && !selectedStyleId && !selectedBuyerPo && !(activeTab === "team" && selectedPersonId);
+    Boolean(prevLocation) &&
+    !selectedStyleId &&
+    !selectedBuyerPo &&
+    !selectedVendorId &&
+    !(activeTab === "team" && selectedPersonId);
 
   return (
     <div className="flex min-h-screen bg-transparent text-[#161514]">
@@ -439,6 +520,7 @@ export default function HomePage() {
                   setWorkspaceMode("owner");
                   setSelectedStyleId(null);
                   setSelectedBuyerPo(null);
+                  setSelectedVendorId(null);
                 }}
                 className={`rounded-lg py-1.5 transition ${
                   workspaceMode === "owner"
@@ -473,8 +555,8 @@ export default function HomePage() {
           {workspaceMode === "owner" && isManagerOrOwner ? (
             <div className="space-y-5">
               <div className="space-y-0.5">
-                {primaryNav.map((item) => {
-                  const active = activeTab === item.key && !selectedStyleId;
+                {visiblePrimaryNav.map((item) => {
+                  const active = activeTab === item.key && !selectedStyleId && !selectedVendorId;
                   return (
                     <button
                       key={item.key}
@@ -552,15 +634,15 @@ export default function HomePage() {
                   }}
                   className="w-full rounded-xl border border-[#ECEAE4] bg-[#FAF9F6] px-3 py-2.5 text-left font-semibold text-[#DC5F30] transition hover:border-[#DC5F30]/50"
                 >
-                  ← Back to Executive View
+                  ← Back to {isOwner ? "Executive" : "Manager"} View
                 </button>
               )}
             </div>
           )}
         </nav>
 
-        {/* Signature Dark Ambient-Glow Card (Ref 1 Novaire bottom rail card!) */}
-        {isManagerOrOwner && (
+        {/* Signature Dark Ambient-Glow Card (CEO/Owner Intake only!) */}
+        {isOwner && (
           <div className="px-3.5 pb-4">
             <div className="wt-dark-glow rounded-[18px] p-4 text-white shadow-[0_12px_28px_rgba(20,18,15,0.16)]">
               <div className="flex items-center justify-between">
@@ -706,11 +788,13 @@ export default function HomePage() {
                   setNavHistory([]);
                   setWorkspaceMode(workspaceMode === "owner" ? "staff" : "owner");
                   setSelectedStyleId(null);
+                  setSelectedBuyerPo(null);
+                  setSelectedVendorId(null);
                 }}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-[#ECEAE4] bg-[#FAF9F6] px-2.5 py-1.5 text-xs font-semibold text-[#161514] lg:hidden"
               >
                 <Smartphone className="h-3.5 w-3.5 text-[#DC5F30]" />
-                {workspaceMode === "owner" ? "Staff" : "Exec"}
+                {workspaceMode === "owner" ? "Staff" : isOwner ? "Exec" : "Mgr"}
               </button>
             )}
 
@@ -723,7 +807,9 @@ export default function HomePage() {
                 <div className="truncate text-xs font-semibold leading-tight text-[#161514]">
                   {authUser.name.replace(/\s*\(Owner\)\s*$/i, "")}
                 </div>
-                <div className="text-[10px] capitalize leading-tight text-[#8C8880]">{authUser.role}</div>
+                <div className="text-[10px] leading-tight text-[#8C8880]">
+                  {authUser.role === "owner" ? "CEO / Owner" : authUser.role === "manager" ? "Team Manager" : "Merchandiser"}
+                </div>
               </div>
               <button
                 type="button"
@@ -803,6 +889,13 @@ export default function HomePage() {
               onBack={goBack}
               onRefreshParent={loadAll}
             />
+          ) : selectedVendorId ? (
+            <VendorDetailView
+              vendorId={selectedVendorId}
+              backLabel={prevLocation ? `Back to ${prevLocation.label}` : "Back to Vendors"}
+              onBack={goBack}
+              onOpenStyle={openStyle}
+            />
           ) : selectedBuyerPo ? (
             <BuyerPoDetailView
               buyerName={selectedBuyerPo.buyerName}
@@ -828,8 +921,11 @@ export default function HomePage() {
                   data={analytics}
                   styles={styles}
                   ownerId={authUser.id}
+                  isOwner={isOwner}
                   onOpenStyle={openStyle}
                   onOpenPerson={openPerson}
+                  onOpenVendor={openVendor}
+                  onOpenStage={openStageFilter}
                   onGoToTab={(t, filter) => drillToTab(t as TabKey, filter ? { stylesFilter: filter } : undefined)}
                   onRefresh={loadAll}
                 />
@@ -842,7 +938,9 @@ export default function HomePage() {
                   totalPages={stylesTotalPages}
                   sortBy={sortBy}
                   initialFilter={stylesFilter}
+                  stageFilter={stageFilter}
                   canPin={isManagerOrOwner}
+                  onClearStageFilter={() => setStageFilter(null)}
                   onChangePage={setStylesPage}
                   onChangeSort={(s) => {
                     setSortBy(s);
@@ -860,7 +958,7 @@ export default function HomePage() {
                   onRefresh={loadAll}
                 />
               )}
-              {activeTab === "new_pos" && (
+              {activeTab === "new_pos" && isOwner && (
                 <NewPosView
                   pendingOrders={pendingOrders}
                   users={users}
@@ -905,6 +1003,7 @@ export default function HomePage() {
                   }
                   canAdd={isManagerOrOwner}
                   onOpenStyle={openStyle}
+                  onOpenVendor={openVendor}
                   onRefreshParent={loadAll}
                 />
               )}

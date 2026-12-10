@@ -22,7 +22,13 @@ from app.models import (
     Vendor,
 )
 from app.schemas import StyleCreate, StylePlanDatesRequest, StyleUpdate
-from app.services.auth import get_current_user, require_manager_or_owner
+from app.services.auth import (
+    ensure_style_access,
+    get_accessible_style_ids,
+    get_current_user,
+    get_manager_subordinate_ids,
+    require_manager_or_owner,
+)
 from app.services.escalation_engine import (
     compute_lag_hours,
     is_checkpoint_unlocked_dag,
@@ -542,6 +548,7 @@ def serialize_style(
                 "color": c["timeline_color"],
                 "is_current": c["step_state"] == "current",
                 "photo_count": c["photo_count"],
+                "vendor_id": c["vendor"]["id"] if c["vendor"] else None,
                 "vendor_name": c["vendor"]["name"] if c["vendor"] else None,
             }
             for idx, c in enumerate(enabled_cps)
@@ -639,6 +646,7 @@ def list_styles(
     status: Optional[str] = "active",
     q: Optional[str] = None,
     buyer: Optional[str] = None,
+    stage_key: Optional[str] = None,
     merchandiser_id: Optional[int] = None,
     page: int = 1,
     page_size: int = 50,
@@ -651,12 +659,18 @@ def list_styles(
     page = max(1, page)
     page_size = max(1, min(page_size, 200))
 
+    allowed_style_ids = get_accessible_style_ids(db, current_user)
+    if allowed_style_ids is not None and len(allowed_style_ids) == 0:
+        return {"styles": [], "total": 0, "page": page, "page_size": page_size, "total_pages": 1}
+
     # Eager-load po + checkpoints in just 2 SQL queries (eliminates 4,000+ N+1 queries at 250+ styles!)
     query = (
         db.query(Style)
         .options(selectinload(Style.po), selectinload(Style.checkpoints))
         .filter(Style.deleted_at.is_(None))
     )
+    if allowed_style_ids is not None:
+        query = query.filter(Style.id.in_(allowed_style_ids))
     if status and status != "all":
         query = query.filter(Style.status == status)
     if merchandiser_id:
@@ -678,6 +692,16 @@ def list_styles(
 
     if buyer:
         items = [i for i in items if i["buyer_name"].lower() == buyer.lower()]
+    if stage_key:
+        sk = stage_key.strip().lower()
+        items = [
+            i
+            for i in items
+            if any(
+                t.get("stage_key", "").lower() == sk and t.get("step_state") == "current"
+                for t in (i.get("timeline_steps") or [])
+            )
+        ]
     if q:
         ql = q.strip().lower()
         items = [
@@ -749,6 +773,7 @@ def get_style_detail(
     )
     if not style:
         raise HTTPException(status_code=404, detail="Style not found")
+    ensure_style_access(db, current_user, style.id)
     return serialize_style(style, db, include_full_po=True)
 
 
@@ -763,6 +788,14 @@ def update_style(
     style = db.query(Style).filter(Style.id == style_id, Style.deleted_at.is_(None)).first()
     if not style:
         raise HTTPException(status_code=404, detail="Style not found")
+    ensure_style_access(db, current_user, style.id)
+    if current_user.role == "manager" and payload.assigned_merchandiser_id is not None:
+        sub_ids = get_manager_subordinate_ids(db, current_user.id)
+        if payload.assigned_merchandiser_id not in sub_ids:
+            raise HTTPException(
+                status_code=403,
+                detail="Managers can only assign styles to merchandisers within their own team.",
+            )
     old_status = style.status
     if payload.pinned is not None:
         style.pinned = payload.pinned
@@ -836,6 +869,7 @@ def update_style_inputs_readiness(
     style = db.query(Style).filter(Style.id == style_id, Style.deleted_at.is_(None)).first()
     if not style:
         raise HTTPException(status_code=404, detail="Style not found")
+    ensure_style_access(db, current_user, style.id)
     try:
         current = default_inputs_readiness(json.loads(style.inputs_readiness_json or "{}"))
     except Exception:
@@ -877,6 +911,7 @@ async def upload_style_thumbnail(
     style = db.query(Style).filter(Style.id == style_id, Style.deleted_at.is_(None)).first()
     if not style:
         raise HTTPException(status_code=404, detail="Style not found")
+    ensure_style_access(db, current_user, style.id)
     data = await file.read()
     if not data:
         raise HTTPException(status_code=400, detail="Empty image")
@@ -902,6 +937,7 @@ def upload_style_tech_pack(
     style = db.query(Style).filter(Style.id == style_id, Style.deleted_at.is_(None)).first()
     if not style:
         raise HTTPException(status_code=404, detail="Style not found")
+    ensure_style_access(db, current_user, style.id)
     data = file.file.read()
     if not data:
         raise HTTPException(status_code=400, detail="Empty Tech Pack file")
@@ -1110,6 +1146,7 @@ def suggest_style_plan_dates(
     )
     if not style or not style.po:
         raise HTTPException(status_code=404, detail="Style not found")
+    ensure_style_access(db, current_user, style.id)
 
     enabled = [c for c in style.checkpoints if c.is_enabled and c.stage_key != "po_received"]
     existing = {c.stage_key: c.target_date for c in enabled if c.target_date}
@@ -1145,6 +1182,7 @@ def save_style_plan_dates(
     )
     if not style or not style.po:
         raise HTTPException(status_code=404, detail="Style not found")
+    ensure_style_access(db, current_user, style.id)
 
     now = datetime.now(timezone.utc)
     by_key = {c.stage_key: c for c in style.checkpoints}

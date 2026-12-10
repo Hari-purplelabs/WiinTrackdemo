@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
-import { ArrowRight, ChevronLeft, ChevronRight, FileText, Pin, SlidersHorizontal } from "lucide-react";
+import { ArrowRight, ChevronLeft, ChevronRight, FileText, GitBranch, Pin, SlidersHorizontal, X } from "lucide-react";
 import type { StyleItem } from "@/lib/types";
 import { api, mediaUrl } from "@/lib/api";
 import { formatMoney } from "@/lib/currency";
@@ -14,7 +14,9 @@ interface Props {
   totalPages: number;
   sortBy: string;
   initialFilter?: "all" | "late" | "on_time";
+  stageFilter?: { key: string; label: string } | null;
   canPin?: boolean;
+  onClearStageFilter?: () => void;
   onChangePage: (page: number) => void;
   onChangeSort: (sort: string) => void;
   onOpenStyle: (styleId: number) => void;
@@ -41,7 +43,9 @@ export default function StylesView({
   totalPages,
   sortBy,
   initialFilter = "all",
+  stageFilter = null,
   canPin = true,
+  onClearStageFilter,
   onChangePage,
   onChangeSort,
   onOpenStyle,
@@ -54,14 +58,24 @@ export default function StylesView({
     setFilter(initialFilter);
   }, [initialFilter]);
 
-  const filtered = useMemo(() => {
-    if (filter === "late") return styles.filter((s) => s.schedule_state === "late" || s.schedule_state === "attention");
-    if (filter === "on_time") return styles.filter((s) => s.schedule_state === "on_time" || s.schedule_state === "waiting");
-    return styles;
-  }, [styles, filter]);
+  const stageScoped = useMemo(() => {
+    if (!stageFilter) return styles;
+    const sk = stageFilter.key.trim().toLowerCase();
+    return styles.filter((s) =>
+      (s.timeline_steps || []).some(
+        (cp) => cp.stage_key.toLowerCase() === sk && cp.step_state === "current"
+      )
+    );
+  }, [styles, stageFilter]);
 
-  const lateCount = styles.filter((s) => s.schedule_state === "late" || s.schedule_state === "attention").length;
-  const onTimeCount = styles.filter((s) => s.schedule_state === "on_time" || s.schedule_state === "waiting").length;
+  const filtered = useMemo(() => {
+    if (filter === "late") return stageScoped.filter((s) => s.schedule_state === "late" || s.schedule_state === "attention");
+    if (filter === "on_time") return stageScoped.filter((s) => s.schedule_state === "on_time" || s.schedule_state === "waiting");
+    return stageScoped;
+  }, [stageScoped, filter]);
+
+  const lateCount = stageScoped.filter((s) => s.schedule_state === "late" || s.schedule_state === "attention").length;
+  const onTimeCount = stageScoped.filter((s) => s.schedule_state === "on_time" || s.schedule_state === "waiting").length;
 
   const handleTogglePin = async (e: React.MouseEvent, st: StyleItem) => {
     e.stopPropagation();
@@ -80,9 +94,13 @@ export default function StylesView({
       {/* Header Row */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-[26px] font-semibold tracking-[-0.025em] text-[#161514]">Styles</h1>
+          <h1 className="text-[26px] font-semibold tracking-[-0.025em] text-[#161514]">
+            {stageFilter ? `${stageFilter.label} — Active Styles` : "Styles"}
+          </h1>
           <p className="mt-0.5 text-xs text-[#8C8880]">
-            {total} active merchandising styles — click any card for parallel sampling, Pantone colorways, tech packs, and proof photos.
+            {stageFilter
+              ? `${stageScoped.length} active merchandising ${stageScoped.length === 1 ? "style" : "styles"} currently on ${stageFilter.label} — click any card for steps, colorways & proof photos.`
+              : `${total} active merchandising styles — click any card for parallel sampling, Pantone colorways, tech packs, and proof photos.`}
           </p>
         </div>
 
@@ -97,7 +115,7 @@ export default function StylesView({
                   : "text-[#64615B] hover:text-[#161514]"
               }`}
             >
-              All ({styles.length})
+              All ({stageScoped.length})
             </button>
             <button
               type="button"
@@ -142,6 +160,28 @@ export default function StylesView({
           </div>
         </div>
       </div>
+
+      {stageFilter && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#F2D3C2] bg-[#FFF6F0]/90 px-4 py-2.5 text-xs backdrop-blur-md">
+          <div className="flex items-center gap-2 text-[#A84820]">
+            <GitBranch className="h-3.5 w-3.5 text-[#DC5F30]" />
+            <span>
+              Filtered by bottleneck stage:{" "}
+              <strong className="font-semibold text-[#161514]">{stageFilter.label}</strong> ({stageScoped.length}{" "}
+              {stageScoped.length === 1 ? "style" : "styles"} currently on this step)
+            </span>
+          </div>
+          {onClearStageFilter && (
+            <button
+              type="button"
+              onClick={onClearStageFilter}
+              className="inline-flex items-center gap-1 rounded-full border border-[#EAC5B2] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#C25427] transition hover:bg-[#FFF3EC]"
+            >
+              Clear stage filter <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+      )}
 
       {filtered.length === 0 ? (
         <div className="wt-card p-12 text-center text-sm text-[#8C8880]">

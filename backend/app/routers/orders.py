@@ -27,7 +27,13 @@ from app.models import (
 )
 from app.routers.styles import serialize_style_checkpoint
 from app.schemas import AddCustomStageRequest, ReassignPORequest, SplitPOAssignmentsRequest, VerifyPORequest
-from app.services.auth import get_current_user, require_manager_or_owner, require_owner
+from app.services.auth import (
+    get_accessible_style_ids,
+    get_current_user,
+    get_manager_subordinate_ids,
+    require_manager_or_owner,
+    require_owner,
+)
 from app.services.currency import aggregate_currencies, get_fx_rates, to_inr
 from app.services.escalation_engine import (
     notify_order_assigned,
@@ -247,15 +253,24 @@ def order_book(
     cfg = db.query(AppSettings).first()
     rates = get_fx_rates(cfg)
     users_map = {u.id: u for u in db.query(User).all()}
+    allowed_style_ids = get_accessible_style_ids(db, current_user)
 
     po_q = db.query(PurchaseOrder).options(selectinload(PurchaseOrder.styles), selectinload(PurchaseOrder.sub_pos))
     if not include_deleted:
         po_q = po_q.filter(PurchaseOrder.deleted_at.is_(None))
+    if current_user.role != "owner":
+        po_q = po_q.filter(PurchaseOrder.status != "pending_verification")
     orders = po_q.all()
 
     rows = []
     for po in orders:
-        active_po_styles = [s for s in po.styles if s.deleted_at is None]
+        active_po_styles = [
+            s
+            for s in po.styles
+            if s.deleted_at is None and (allowed_style_ids is None or s.id in allowed_style_ids)
+        ]
+        if allowed_style_ids is not None and len(active_po_styles) == 0:
+            continue
         styles_list = []
         unique_merch_names: List[str] = []
         for s in active_po_styles:
@@ -280,7 +295,11 @@ def order_book(
                     "status": s.status,
                 }
             )
-        val_inr = to_inr(po.total_value or 0.0, po.currency, rates)
+        all_non_deleted_count = len([s for s in po.styles if s.deleted_at is None])
+        is_partial_po = allowed_style_ids is not None and all_non_deleted_count > len(active_po_styles)
+        scoped_pieces = sum(s.total_pieces or 0 for s in active_po_styles) if is_partial_po else (po.total_pieces or 0)
+        scoped_value = round(sum(s.total_value or 0.0 for s in active_po_styles), 2) if is_partial_po else round(po.total_value or 0.0, 2)
+        val_inr = to_inr(scoped_value, po.currency, rates)
         po_merch_label = (
             ", ".join(unique_merch_names)
             if unique_merch_names
@@ -303,8 +322,8 @@ def order_book(
                 "styles_count": len(styles_list) or 1,
                 "styles": styles_list,
                 "sub_pos_count": len(po.sub_pos),
-                "total_pieces": po.total_pieces,
-                "total_value": round(po.total_value or 0.0, 2),
+                "total_pieces": scoped_pieces,
+                "total_value": scoped_value,
                 "currency": po.currency or "USD",
                 "value_inr": val_inr,
                 "port_of_loading": po.port_of_loading,
@@ -379,8 +398,9 @@ def get_buyer_dossier(
     rates = get_fx_rates(cfg)
     users_map = {u.id: u for u in db.query(User).all()}
     vendors_map = {v.id: v for v in db.query(Vendor).all()}
+    allowed_style_ids = get_accessible_style_ids(db, current_user)
 
-    all_pos = (
+    po_query = (
         db.query(PurchaseOrder)
         .options(
             selectinload(PurchaseOrder.styles),
@@ -392,16 +412,23 @@ def get_buyer_dossier(
             selectinload(PurchaseOrder.checkpoints).selectinload(Checkpoint.colorways),
         )
         .filter(PurchaseOrder.deleted_at.is_(None))
-        .order_by(PurchaseOrder.earliest_shipment_date.asc(), PurchaseOrder.id.desc())
-        .all()
     )
+    if current_user.role != "owner":
+        po_query = po_query.filter(PurchaseOrder.status != "pending_verification")
+    all_pos = po_query.order_by(PurchaseOrder.earliest_shipment_date.asc(), PurchaseOrder.id.desc()).all()
 
     matched = [po for po in all_pos if (po.buyer_name or "").strip().lower() == target]
     if not matched:
         # Fallback substring match if buyer name casing/punctuation slightly differs
         matched = [po for po in all_pos if target in (po.buyer_name or "").strip().lower()]
+    if allowed_style_ids is not None:
+        matched = [
+            po
+            for po in matched
+            if any(s.deleted_at is None and s.id in allowed_style_ids for s in po.styles)
+        ]
     if not matched:
-        raise HTTPException(status_code=404, detail=f"No orders found for buyer '{buyer_name}'")
+        raise HTTPException(status_code=404, detail=f"No orders assigned to your team found for buyer '{buyer_name}'")
 
     canonical_name = matched[0].buyer_name
     serialized_orders = []
@@ -415,7 +442,19 @@ def get_buyer_dossier(
 
     for po in matched:
         s_po = serialize_po(po, db, users_map, vendors_map)
-        s_po["value_inr"] = to_inr(po.total_value or 0.0, po.currency or "USD", rates)
+        if allowed_style_ids is not None:
+            orig_cnt = len(s_po.get("styles_preview") or [])
+            scoped_preview = [sp for sp in (s_po.get("styles_preview") or []) if sp["id"] in allowed_style_ids]
+            s_po["styles_preview"] = scoped_preview
+            s_po["style_ids"] = [sp["id"] for sp in scoped_preview]
+            s_po["styles_count"] = len(scoped_preview)
+            s_po["merchandisers_list"] = list(
+                dict.fromkeys(sp.get("merchandiser_name") for sp in scoped_preview if sp.get("merchandiser_name") and sp.get("merchandiser_name") != "Unassigned")
+            )
+            if orig_cnt > len(scoped_preview):
+                s_po["total_pieces"] = sum(int(sp.get("total_pieces") or 0) for sp in scoped_preview)
+                s_po["total_value"] = round(sum(float(sp.get("total_value") or 0.0) for sp in scoped_preview), 2)
+        s_po["value_inr"] = to_inr(s_po.get("total_value") or 0.0, po.currency or "USD", rates)
         serialized_orders.append(s_po)
 
         is_rfq = bool(s_po.get("is_rfq"))
@@ -464,6 +503,11 @@ def list_orders(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    # Pending New PO approval queue is strictly CEO/Owner only
+    if status == "pending_verification" and current_user.role != "owner":
+        return {"orders": []}
+
+    allowed_style_ids = get_accessible_style_ids(db, current_user)
     query = db.query(PurchaseOrder).options(
         selectinload(PurchaseOrder.styles),
         selectinload(PurchaseOrder.sub_pos),
@@ -477,11 +521,19 @@ def list_orders(
         query = query.filter(PurchaseOrder.deleted_at.is_(None))
     if status:
         query = query.filter(PurchaseOrder.status == status)
+    elif current_user.role != "owner":
+        query = query.filter(PurchaseOrder.status != "pending_verification")
     if merchandiser_id:
         query = query.filter(PurchaseOrder.assigned_merchandiser_id == merchandiser_id)
     if manager_id:
         query = query.filter(PurchaseOrder.assigned_manager_id == manager_id)
     orders = query.order_by(PurchaseOrder.earliest_shipment_date.asc(), PurchaseOrder.id.desc()).all()
+    if allowed_style_ids is not None:
+        orders = [
+            po
+            for po in orders
+            if any(s.deleted_at is None and s.id in allowed_style_ids for s in po.styles)
+        ]
     users_map = {u.id: u for u in db.query(User).all()}
     vendors_map = {v.id: v for v in db.query(Vendor).all()}
     serialized = [serialize_po(po, db, users_map, vendors_map) for po in orders]
@@ -506,9 +558,13 @@ def get_order(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    po = db.query(PurchaseOrder).filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None)).first()
+    po = db.query(PurchaseOrder).options(selectinload(PurchaseOrder.styles)).filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None)).first()
     if not po:
         raise HTTPException(status_code=404, detail="Purchase Order not found")
+    allowed_style_ids = get_accessible_style_ids(db, current_user)
+    if allowed_style_ids is not None:
+        if po.status == "pending_verification" or not any(s.deleted_at is None and s.id in allowed_style_ids for s in po.styles):
+            raise HTTPException(status_code=403, detail="You do not have access to this Purchase Order.")
     return serialize_po(po, db)
 
 
@@ -520,7 +576,7 @@ def upload_and_extract_po(
     email_body: str = Form(""),
     pdf_password: Optional[str] = Form(None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_owner),
 ):
     """
     Runs synchronously inside FastAPI's AnyIO worker threadpool so CPU-bound PDF extraction
@@ -884,6 +940,8 @@ def split_po_style_assignments(
         raise HTTPException(status_code=404, detail="Purchase Order not found")
 
     users_by_id = {u.id: u for u in db.query(User).all()}
+    allowed_style_ids = get_accessible_style_ids(db, current_user)
+    sub_ids = get_manager_subordinate_ids(db, current_user.id) if current_user.role == "manager" else None
     updated_styles = 0
     newly_assigned_by_merch: Dict[int, List[Style]] = {}
 
@@ -893,6 +951,10 @@ def split_po_style_assignments(
         sa = payload.style_assignments.get(st.id)
         if not sa:
             continue
+        if allowed_style_ids is not None and st.id not in allowed_style_ids:
+            raise HTTPException(status_code=403, detail=f"Style {st.style_code} belongs to another manager's team.")
+        if sub_ids is not None and sa.assigned_merchandiser_id is not None and sa.assigned_merchandiser_id not in sub_ids:
+            raise HTTPException(status_code=403, detail="Managers can only assign styles to merchandisers reporting to them.")
         old_merch = st.assigned_merchandiser_id
         if sa.assigned_merchandiser_id is not None:
             st.assigned_merchandiser_id = sa.assigned_merchandiser_id

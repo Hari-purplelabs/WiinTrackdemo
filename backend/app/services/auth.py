@@ -148,3 +148,101 @@ def require_manager_or_owner(user: User = Depends(get_current_user)) -> User:
             detail="Manager or Owner permission required for this action.",
         )
     return user
+
+
+def get_manager_subordinate_ids(db: Session, manager_id: int) -> set[int]:
+    """Returns IDs of all merchandisers/staff reporting directly to this manager."""
+    rows = db.query(User.id).filter(User.manager_id == manager_id).all()
+    return {r[0] for r in rows}
+
+
+def get_accessible_user_ids(db: Session, user: User) -> Optional[set[int]]:
+    """
+    Returns None for Owner (full factory visibility),
+    {manager.id} | direct reports for Manager,
+    {merchandiser.id} for Merchandiser.
+    """
+    if user.role == "owner":
+        return None
+    if user.role == "manager":
+        return {user.id} | get_manager_subordinate_ids(db, user.id)
+    return {user.id}
+
+
+def get_accessible_style_ids(db: Session, user: User) -> Optional[set[int]]:
+    """
+    Strict 3-Tier Role-Based Data Scoping:
+    - Owner (CEO): None (sees ALL active/pending/completed styles across the factory).
+    - Manager: ONLY styles assigned to them or to their direct-report merchandisers (excluding pending CEO-only POs).
+    - Merchandiser: ONLY styles assigned to them (or actively covered by them while a colleague is on leave).
+    """
+    if user.role == "owner":
+        return None
+
+    from datetime import datetime, timezone
+    from app.models import PurchaseOrder, Style
+
+    now = datetime.now(timezone.utc)
+    rows = (
+        db.query(
+            Style.id,
+            Style.status,
+            Style.assigned_manager_id,
+            Style.assigned_merchandiser_id,
+            PurchaseOrder.status,
+            PurchaseOrder.assigned_manager_id,
+            PurchaseOrder.assigned_merchandiser_id,
+        )
+        .join(PurchaseOrder, Style.po_id == PurchaseOrder.id)
+        .filter(Style.deleted_at.is_(None), PurchaseOrder.deleted_at.is_(None))
+        .all()
+    )
+
+    if user.role == "manager":
+        sub_ids = get_manager_subordinate_ids(db, user.id)
+        allowed: set[int] = set()
+        for sid, st_status, st_mgr, st_merch, po_status, po_mgr, po_merch in rows:
+            # Pending New POs belong strictly to the CEO's approval queue
+            if po_status == "pending_verification" or st_status == "pending_verification":
+                continue
+            if st_mgr == user.id or (st_merch is not None and st_merch in sub_ids):
+                allowed.add(sid)
+            elif st_mgr is None and st_merch is None and po_mgr == user.id:
+                allowed.add(sid)
+        return allowed
+
+    # Merchandiser: own assigned styles + styles covered on active leave
+    all_users = {u.id: u for u in db.query(User).all()}
+    covered_orig_ids: set[int] = set()
+    for u in all_users.values():
+        if u.cover_user_id == user.id and u.on_leave_until:
+            le = u.on_leave_until if u.on_leave_until.tzinfo else u.on_leave_until.replace(tzinfo=timezone.utc)
+            if le > now:
+                covered_orig_ids.add(u.id)
+
+    allowed_m: set[int] = set()
+    for sid, st_status, st_mgr, st_merch, po_status, po_mgr, po_merch in rows:
+        if po_status == "pending_verification" or st_status == "pending_verification":
+            continue
+        eff_merch = st_merch if st_merch is not None else po_merch
+        if eff_merch == user.id or (eff_merch in covered_orig_ids):
+            allowed_m.add(sid)
+    return allowed_m
+
+
+def ensure_style_access(db: Session, user: User, style_id: int) -> None:
+    allowed = get_accessible_style_ids(db, user)
+    if allowed is not None and style_id not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have access to this style (assigned to another team).",
+        )
+
+
+def ensure_user_access(db: Session, user: User, target_user_id: int) -> None:
+    allowed = get_accessible_user_ids(db, user)
+    if allowed is not None and target_user_id not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only view performance or manage members within your own team.",
+        )

@@ -13,6 +13,7 @@ import type {
   StaffWorkspaceData,
   StyleItem,
   UserItem,
+  VendorDetailData,
   VendorItem,
 } from "./types";
 
@@ -137,12 +138,13 @@ export const api = {
     ),
 
   // Styles (Paginated!)
-  listStyles: (params?: { sort_by?: string; sort_dir?: string; status?: string; q?: string; page?: number; page_size?: number }) => {
+  listStyles: (params?: { sort_by?: string; sort_dir?: string; status?: string; q?: string; stage_key?: string; page?: number; page_size?: number }) => {
     const sp = new URLSearchParams();
     if (params?.sort_by) sp.set("sort_by", params.sort_by);
     if (params?.sort_dir) sp.set("sort_dir", params.sort_dir);
     if (params?.status) sp.set("status", params.status);
     if (params?.q) sp.set("q", params.q);
+    if (params?.stage_key) sp.set("stage_key", params.stage_key);
     if (params?.page) sp.set("page", String(params.page));
     if (params?.page_size) sp.set("page_size", String(params.page_size));
     return req<{ styles: StyleItem[]; total: number; page: number; page_size: number; total_pages: number }>(
@@ -374,6 +376,7 @@ export const api = {
   }) => req<VendorItem>("/api/vendors", { method: "POST", body: JSON.stringify(payload) }),
   updateVendor: (vendorId: number, payload: Partial<VendorItem>) =>
     req<VendorItem>(`/api/vendors/${vendorId}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  getVendorDetail: (vendorId: number) => req<VendorDetailData>(`/api/vendors/${vendorId}/detail`),
 
   // Alert History
   listNotifications: (channel?: string, recipientId?: number) => {

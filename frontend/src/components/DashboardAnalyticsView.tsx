@@ -27,8 +27,11 @@ interface Props {
   data: AnalyticsData;
   styles: StyleItem[];
   ownerId: number;
+  isOwner?: boolean;
   onOpenStyle: (styleId: number) => void;
   onOpenPerson: (userId: number) => void;
+  onOpenVendor: (vendorId: number) => void;
+  onOpenStage: (stageKey: string, stageLabel: string) => void;
   onGoToTab: (tab: string, stylesFilter?: "all" | "late" | "on_time") => void;
   onRefresh: () => void;
 }
@@ -139,8 +142,11 @@ export default function DashboardAnalyticsView({
   data,
   styles,
   ownerId,
+  isOwner = true,
   onOpenStyle,
   onOpenPerson,
+  onOpenVendor,
+  onOpenStage,
   onGoToTab,
   onRefresh,
 }: Props) {
@@ -241,11 +247,18 @@ export default function DashboardAnalyticsView({
       {/* Top Executive Title & Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-[26px] font-semibold tracking-[-0.025em] text-[#161514]">
-            Merchandising Overview
-          </h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-[26px] font-semibold tracking-[-0.025em] text-[#161514]">
+              {data.scope?.title || "Merchandising Overview"}
+            </h1>
+            {data.scope?.role === "manager" && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[#F2D5C5] bg-[#FFF4EE]/90 px-3 py-0.5 text-[11px] font-semibold text-[#C25427]">
+                Team Manager Scope
+              </span>
+            )}
+          </div>
           <p className="mt-0.5 text-xs text-[#8C8880]">
-            Pre-production tracking from PO &amp; PDM intake through Test Sample sent
+            {data.scope?.subtitle || "Pre-production tracking from PO & PDM intake through Test Sample sent"}
           </p>
         </div>
 
@@ -272,14 +285,16 @@ export default function DashboardAnalyticsView({
             Export Report
           </a>
 
-          <button
-            type="button"
-            onClick={() => onGoToTab("new_pos")}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-b from-[#EE7845] to-[#CE5224] px-4 py-2 text-xs font-semibold text-white shadow-[0_4px_14px_rgba(220,95,48,0.28)] transition hover:brightness-105"
-          >
-            <Upload className="h-3.5 w-3.5" />
-            {summary.pending_pos > 0 ? `Verify ${summary.pending_pos} New POs` : "Upload PO / PDM"}
-          </button>
+          {isOwner && (
+            <button
+              type="button"
+              onClick={() => onGoToTab("new_pos")}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-b from-[#EE7845] to-[#CE5224] px-4 py-2 text-xs font-semibold text-white shadow-[0_4px_14px_rgba(220,95,48,0.28)] transition hover:brightness-105"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              {summary.pending_pos > 0 ? `Verify ${summary.pending_pos} New POs` : "Upload PO / PDM"}
+            </button>
+          )}
         </div>
       </div>
 
@@ -349,23 +364,39 @@ export default function DashboardAnalyticsView({
           onClick={() => onGoToTab("styles", "late")}
         />
 
-        <KpiSparkCard
-          testId="kpi-pos-to-verify"
-          label="POs & PDMs to Verify"
-          value={String(summary.pending_pos)}
-          badge={summary.pending_pos > 0 ? "Action needed" : "All clear"}
-          badgeTone={summary.pending_pos > 0 ? "orange" : "green"}
-          sub={summary.pending_pieces ? `${summary.pending_pieces.toLocaleString()} pcs waiting` : "Queue empty"}
-          icon={<Inbox className="h-4 w-4 text-[#B45309]" />}
-          iconBg="bg-[#FFF6EB]"
-          sparkPoints={[2, 4, 3, 5, 4, 3, Math.max(summary.pending_pos, 1)]}
-          sparkColor="#D97706"
-          onClick={() => onGoToTab("new_pos")}
-        />
+        {isOwner ? (
+          <KpiSparkCard
+            testId="kpi-pos-to-verify"
+            label="POs & PDMs to Verify"
+            value={String(summary.pending_pos)}
+            badge={summary.pending_pos > 0 ? "Action needed" : "All clear"}
+            badgeTone={summary.pending_pos > 0 ? "orange" : "green"}
+            sub={summary.pending_pieces ? `${summary.pending_pieces.toLocaleString()} pcs waiting` : "Queue empty"}
+            icon={<Inbox className="h-4 w-4 text-[#B45309]" />}
+            iconBg="bg-[#FFF6EB]"
+            sparkPoints={[2, 4, 3, 5, 4, 3, Math.max(summary.pending_pos, 1)]}
+            sparkColor="#D97706"
+            onClick={() => onGoToTab("new_pos")}
+          />
+        ) : (
+          <KpiSparkCard
+            testId="kpi-styles-on-track"
+            label="Styles On Track"
+            value={String(summary.on_time_styles + summary.waiting_styles)}
+            badge={`${onTrackPct}% healthy`}
+            badgeTone="green"
+            sub={`${team_performance.length} team merchandisers`}
+            icon={<CheckCircle2 className="h-4 w-4 text-[#3F6951]" />}
+            iconBg="bg-[#EDF3EE]"
+            sparkPoints={[4, 5, 5, 6, 7, 7, Math.max(summary.on_time_styles + summary.waiting_styles, 1)]}
+            sparkColor="#5D896F"
+            onClick={() => onGoToTab("styles", "on_time")}
+          />
+        )}
 
         <KpiSparkCard
           testId="kpi-order-book"
-          label="Confirmed Order Book"
+          label={isOwner ? "Confirmed Order Book" : "My Team Order Book"}
           value={formatInrCompact(summary.total_value_inr)}
           badge={`${summary.total_orders} POs`}
           badgeTone="green"
@@ -380,8 +411,8 @@ export default function DashboardAnalyticsView({
 
       {/* ROW 2 (TOP CENTERPIECE): Active Styles Merchandising Table (8 cols) + Urgent Deadlines & On-Time Gauge (4 cols) */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        {/* Left 8 cols: Active Styles — Front and Center! */}
-        <section className="wt-card flex flex-col justify-between overflow-hidden p-6 lg:col-span-8">
+        {/* Left 8 cols: Active Styles — Calm Minimal Surface for Easy Reading */}
+        <section className="wt-calm-card flex flex-col justify-between overflow-hidden p-6 lg:col-span-8">
           <div>
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -503,9 +534,9 @@ export default function DashboardAnalyticsView({
           </div>
         </section>
 
-        {/* Right 4 cols: Upcoming & Overdue Deadlines + Team On-Time Rate */}
+        {/* Right 4 cols: Upcoming & Overdue Deadlines (calm) + Team On-Time Rate (rich glassmorphism) */}
         <div className="flex flex-col gap-5 lg:col-span-4">
-          <section className="wt-card p-5">
+          <section className="wt-calm-card p-5">
             <div className="mb-3.5 flex items-center justify-between">
               <h2 className="text-[15px] font-semibold text-[#161514]">Actionable Deadlines</h2>
               <button
@@ -598,7 +629,7 @@ export default function DashboardAnalyticsView({
             )}
           </section>
 
-          <section className="wt-card p-5" data-testid="kpi-on-track">
+          <section className="wt-hero-glass p-5" data-testid="kpi-on-track">
             <div className="mb-1 flex items-center justify-between">
               <div className="text-[13px] font-semibold text-[#161514]">Team On-Time Rate</div>
               <span className="text-[11px] font-medium text-[#3F6951]">
@@ -610,10 +641,10 @@ export default function DashboardAnalyticsView({
         </div>
       </div>
 
-      {/* ROW 3 (REPLACES DEADLINE PULSE & HR-STYLE GANTT): Stage Bottlenecks + Outside Vendor Workload */}
+      {/* ROW 3: Stage Bottlenecks (calm) + Outside Vendor Workload (calm) */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Left 6 cols: Merchandising Stage Bottlenecks */}
-        <section className="wt-card p-6 lg:col-span-6">
+        <section className="wt-calm-card p-6 lg:col-span-6">
           <div className="mb-4 flex items-center justify-between gap-2">
             <div>
               <h2 className="flex items-center gap-2 text-[16px] font-semibold tracking-[-0.015em] text-[#161514]">
@@ -646,8 +677,8 @@ export default function DashboardAnalyticsView({
                   <button
                     key={sb.stage_key}
                     type="button"
-                    onClick={() => onGoToTab("styles", sb.late_count > 0 ? "late" : "all")}
-                    className="group block w-full rounded-2xl border border-[#F2F0EB] bg-white/70 p-3.5 text-left transition hover:border-[#E5CFC2] hover:bg-white"
+                    onClick={() => onOpenStage(sb.stage_key, sb.stage_label)}
+                    className="group block w-full rounded-2xl border border-[#F2F0EB] bg-[#FCFBF8] p-3.5 text-left transition hover:border-[#E5CFC2] hover:bg-white"
                   >
                     <div className="flex items-center justify-between gap-2 text-xs">
                       <span className="font-semibold text-[#161514] group-hover:text-[#DC5F30]">
@@ -690,7 +721,7 @@ export default function DashboardAnalyticsView({
         </section>
 
         {/* Right 6 cols: Outside Vendor Workload (Tiruppur Job-Work Units) */}
-        <section className="wt-card p-6 lg:col-span-6">
+        <section className="wt-calm-card p-6 lg:col-span-6">
           <div className="mb-4 flex items-center justify-between gap-2">
             <div>
               <h2 className="flex items-center gap-2 text-[16px] font-semibold tracking-[-0.015em] text-[#161514]">
@@ -698,7 +729,7 @@ export default function DashboardAnalyticsView({
                 Tiruppur Outside Vendor Load
               </h2>
               <p className="mt-0.5 text-xs text-[#8C8880]">
-                Dyeing, printing, knitting, label &amp; testing units holding active merchandising steps
+                Click any vendor to inspect their active styles, past-due load &amp; on-time track record
               </p>
             </div>
             <button
@@ -720,10 +751,10 @@ export default function DashboardAnalyticsView({
                 const widthPct = Math.max(14, Math.round((vw.active_steps / maxVendorCount) * 100));
                 return (
                   <button
-                    key={vw.vendor_name}
+                    key={vw.vendor_id ?? vw.vendor_name}
                     type="button"
-                    onClick={() => onGoToTab("vendors")}
-                    className="group block w-full rounded-2xl border border-[#F2F0EB] bg-white/70 p-3.5 text-left transition hover:border-[#E5CFC2] hover:bg-white"
+                    onClick={() => (vw.vendor_id ? onOpenVendor(vw.vendor_id) : onGoToTab("vendors"))}
+                    className="group block w-full rounded-2xl border border-[#F2F0EB] bg-[#FCFBF8] p-3.5 text-left transition hover:border-[#E5CFC2] hover:bg-white"
                   >
                     <div className="flex items-center justify-between gap-2 text-xs">
                       <span className="truncate font-semibold text-[#161514] group-hover:text-[#DC5F30]">
@@ -760,9 +791,9 @@ export default function DashboardAnalyticsView({
         </section>
       </div>
 
-      {/* ROW 4 (SECONDARY BOTTOM SUMMARY): Shipment Runway & Export Value (8 cols) + Merchandisers Team Grid (4 cols) */}
+      {/* ROW 4 (VISUALIZATIONS — Elevated Glassmorphism): Shipment Runway & Export Value (8 cols) + Merchandisers Team Grid (4 cols) */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        <section className="wt-card flex flex-col justify-between p-6 lg:col-span-8">
+        <section className="wt-hero-glass flex flex-col justify-between p-6 lg:col-span-8">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <div className="text-[13px] font-semibold text-[#5B5852]">Shipment Runway &amp; Export Value</div>
@@ -913,8 +944,8 @@ export default function DashboardAnalyticsView({
           </div>
         </section>
 
-        {/* Right 4 cols: Merchandisers 2x2 Grid + Escalation Engine */}
-        <section className="wt-card flex flex-col justify-between p-5 lg:col-span-4">
+        {/* Right 4 cols: Merchandisers 2x2 Grid + Escalation Engine (Elevated Glassmorphism) */}
+        <section className="wt-hero-glass flex flex-col justify-between p-5 lg:col-span-4">
           <div>
             <div className="mb-3.5 flex items-center justify-between">
               <h2 className="text-[15px] font-semibold text-[#161514]">Merchandisers</h2>
@@ -1024,7 +1055,7 @@ function KpiSparkCard({
       type="button"
       data-testid={testId}
       onClick={onClick}
-      className="wt-card wt-card-hover group flex w-full flex-col justify-between p-5 text-left"
+      className="wt-hero-glass wt-hero-glass-hover group flex w-full flex-col justify-between p-5 text-left"
     >
       <div className="flex items-center justify-between gap-2">
         <span className="text-[13px] font-medium text-[#64615B] group-hover:text-[#161514]">{label}</span>

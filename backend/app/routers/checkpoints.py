@@ -28,7 +28,7 @@ from app.schemas import (
     DelayReasonRequest,
     RejectLoopRequest,
 )
-from app.services.auth import get_current_user
+from app.services.auth import ensure_style_access, get_current_user
 from app.services.escalation_engine import (
     format_short_date_str,
     get_owner,
@@ -151,6 +151,8 @@ def update_checkpoint(
     current_user: User = Depends(get_current_user),
 ):
     cp = _load_cp_full(db, checkpoint_id)
+    if cp.style_id:
+        ensure_style_access(db, current_user, cp.style_id)
     po = db.query(PurchaseOrder).filter(PurchaseOrder.id == cp.po_id).first()
     style = db.query(Style).filter(Style.id == cp.style_id).first() if cp.style_id else None
     cfg = db.query(AppSettings).first()
@@ -293,6 +295,8 @@ async def upload_checkpoint_photo(
     current_user: User = Depends(get_current_user),
 ):
     cp = _load_cp_full(db, checkpoint_id)
+    if cp.style_id:
+        ensure_style_access(db, current_user, cp.style_id)
     cfg = db.query(AppSettings).first()
     if cfg and cfg.live_camera_only and capture_source != "live_camera":
         raise HTTPException(
@@ -395,6 +399,8 @@ def attach_extra_vendor(
 ):
     """Attach multiple outside Tiruppur job-work vendors (e.g. Print + Embroidery + Washing) to a checkpoint."""
     cp = _load_cp_full(db, checkpoint_id)
+    if cp.style_id:
+        ensure_style_access(db, current_user, cp.style_id)
     vendor = db.query(Vendor).filter(Vendor.id == payload.vendor_id, Vendor.active == True).first()
     if not vendor:
         raise HTTPException(status_code=404, detail="Vendor not found")
@@ -450,6 +456,8 @@ def add_colorway_row(
     current_user: User = Depends(get_current_user),
 ):
     cp = _load_cp_full(db, checkpoint_id)
+    if cp.style_id:
+        ensure_style_access(db, current_user, cp.style_id)
     if not cp.style_id:
         raise HTTPException(status_code=400, detail="Checkpoint is not linked to a style")
     cw = ColorwayApproval(
@@ -538,6 +546,8 @@ def submit_delay_reason(
     current_user: User = Depends(get_current_user),
 ):
     cp = _load_cp_full(db, checkpoint_id)
+    if cp.style_id:
+        ensure_style_access(db, current_user, cp.style_id)
     cp.delay_reason_category = payload.delay_reason_category.strip()
     cp.delay_reason_note = payload.delay_reason_note.strip()
     cp.revised_eta = payload.revised_eta.strip() if payload.revised_eta else None
@@ -602,6 +612,8 @@ def reject_and_loop_checkpoint(
     current_user: User = Depends(get_current_user),
 ):
     cp = _load_cp_full(db, checkpoint_id)
+    if cp.style_id:
+        ensure_style_access(db, current_user, cp.style_id)
     old_status = cp.status
     cp.status = "rejected"
     cp.revision_round += 1
@@ -705,6 +717,8 @@ def list_checkpoint_comments(
     current_user: User = Depends(get_current_user),
 ):
     cp = _load_cp_full(db, checkpoint_id)
+    if cp.style_id:
+        ensure_style_access(db, current_user, cp.style_id)
     users_map = {u.id: u for u in db.query(User).all()}
     return {"comments": [_serialize_comment(cm, users_map) for cm in (cp.comments or [])]}
 
@@ -718,6 +732,8 @@ def add_checkpoint_comment(
 ):
     """Open collaborative comment thread on any step — freely added & seen by CEO, Manager, and Merchandiser."""
     cp = _load_cp_full(db, checkpoint_id)
+    if cp.style_id:
+        ensure_style_access(db, current_user, cp.style_id)
     text = payload.body.strip()
     if not text:
         raise HTTPException(status_code=422, detail="Comment cannot be empty.")

@@ -142,11 +142,15 @@ export default function TimelineBar({
                 key={st.id}
                 onMouseEnter={() => setHoveredId(st.id)}
                 onMouseLeave={() => setHoveredId((prev) => (prev === st.id ? null : prev))}
-                className="relative z-10 flex items-center justify-center"
+                className={`relative flex items-center justify-center ${isHovered ? "z-50" : "z-10"}`}
               >
-                {/* Tiny micro-label ONLY above red/late marks (green marks need no attention) */}
+                {/* Tiny micro-label ONLY above red/late marks (dims softly behind active neighbor tooltip!) */}
                 {late && (
-                  <span className="pointer-events-none absolute -top-[21px] left-1/2 -translate-x-1/2 whitespace-nowrap rounded bg-[#FBF1F0] px-1 py-0.5 text-[8.5px] font-semibold leading-none text-[#9E4742] ring-1 ring-[#E8C8C5]">
+                  <span
+                    className={`pointer-events-none absolute -top-[21px] left-1/2 z-0 -translate-x-1/2 whitespace-nowrap rounded bg-[#FBF1F0] px-1 py-0.5 text-[8.5px] font-semibold leading-none text-[#9E4742] ring-1 ring-[#E8C8C5] transition-opacity ${
+                      hoveredId !== null && hoveredId !== st.id ? "opacity-35" : "opacity-100"
+                    }`}
+                  >
                     {shortTag}
                   </span>
                 )}
@@ -186,10 +190,10 @@ export default function TimelineBar({
                   )}
                 </button>
 
-                {/* Instant Frosted-Glass Hover Tooltip Card */}
+                {/* Instant Frosted-Glass Hover Tooltip Card (elevated stacking layer z-50) */}
                 {isHovered && (
                   <div
-                    className={`wt-glass-pill pointer-events-none absolute bottom-full mb-2.5 z-40 w-60 rounded-2xl p-3 text-left shadow-[0_12px_32px_rgba(22,21,20,0.14)] ${tipAlign}`}
+                    className={`pointer-events-none absolute bottom-full mb-2.5 z-50 w-60 rounded-2xl border border-white/90 bg-white/95 p-3 text-left shadow-[0_14px_36px_rgba(22,21,20,0.16)] ring-1 ring-[#E2DDD3] backdrop-blur-xl ${tipAlign}`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[10px] font-semibold uppercase tracking-wider text-[#8C8880]">

@@ -5,6 +5,7 @@ import {
   AlertCircle,
   ArrowRight,
   Bell,
+  BookOpen,
   CalendarClock,
   Camera,
   Check,
@@ -12,18 +13,28 @@ import {
   ChevronDown,
   ChevronUp,
   CloudOff,
+  ExternalLink,
+  FileText,
+  Layers,
   MapPin,
   MessageSquare,
   Mic,
   Navigation,
+  Package,
   Phone,
   RefreshCw,
+  Ruler,
   Send,
+  ShieldAlert,
   Smartphone,
+  Sparkles,
 } from "lucide-react";
 import type { AppSettingsData, StaffTaskCard, StaffWorkspaceData, UserItem } from "@/lib/types";
 import { api, mediaUrl } from "@/lib/api";
 import { registerWebPushServiceWorker, startVoiceDictation } from "@/lib/native";
+import { formatProofTypeLabel, getProofTypesForStage } from "@/lib/proofTypes";
+import TimelineBar from "@/components/TimelineBar";
+import BuyerLogoBadge from "@/components/BuyerLogoBadge";
 import {
   dataUrlToFile,
   enqueueOfflinePhoto,
@@ -83,9 +94,11 @@ export default function StaffWorkspaceView({
   onRefreshParent,
 }: Props) {
   const [data, setData] = useState<StaffWorkspaceData | null>(null);
-  const [subTab, setSubTab] = useState<"tasks" | "alerts" | "record">("tasks");
+  const [subTab, setSubTab] = useState<"tasks" | "orders" | "alerts" | "record">("tasks");
+  const [buyerFilter, setBuyerFilter] = useState<string>("All");
+  const [expandedSpecStyleIds, setExpandedSpecStyleIds] = useState<Record<number, boolean>>({});
   const [msg, setMsg] = useState("");
-  const [photoType, setPhotoType] = useState("dc_photo");
+  const [photoTypeByCp, setPhotoTypeByCp] = useState<Record<number, string>>({});
   const [remarkDraft, setRemarkDraft] = useState<Record<number, string>>({});
   const [delayOpenId, setDelayOpenId] = useState<number | null>(null);
   const [delayCat, setDelayCat] = useState(DELAY_REASONS[0]);
@@ -154,7 +167,16 @@ export default function StaffWorkspaceView({
   const staffUsers = users.filter((u) => u.active && u.role !== "owner");
   const unreadAlerts = (data?.my_alerts || []).filter((a) => !a.acknowledged_at).length;
   const planningTasks = data?.planning_tasks || [];
+  const myBuyersPos = data?.my_buyers_pos || [];
+  const uniqueBuyers = Array.from(new Set(myBuyersPos.map((p) => p.buyer_name))).sort();
   const totalActionTasks = planningTasks.length + (data?.behind_tasks.length || 0) + (data?.active_tasks.length || 0);
+
+  const getSelectedProofType = (cpId: number, stageKey?: string, stageLabel?: string) => {
+    const opts = getProofTypesForStage(stageKey, stageLabel);
+    const chosen = photoTypeByCp[cpId];
+    if (chosen && opts.some((o) => o.value === chosen)) return chosen;
+    return opts[0].value;
+  };
 
   const handlePhotoComplete = async (
     card: StaffTaskCard,
@@ -162,14 +184,15 @@ export default function StaffWorkspaceView({
     targetStatus: "approved" | "waiting_external" = "approved"
   ) => {
     if (!file) return;
+    const chosenProof = getSelectedProofType(card.checkpoint.id, card.checkpoint.stage_key, card.checkpoint.stage_label);
     const caption =
       remarkDraft[card.checkpoint.id] ||
       (targetStatus === "waiting_external"
-        ? `Sent ${card.checkpoint.stage_label} to buyer/lab`
-        : `Completed ${card.checkpoint.stage_label}`);
+        ? `Sent ${card.checkpoint.stage_label} (${formatProofTypeLabel(chosenProof)})`
+        : `${card.checkpoint.stage_label} — ${formatProofTypeLabel(chosenProof)}`);
     try {
       await api.uploadCheckpointPhoto(card.checkpoint.id, file, {
-        photo_type: targetStatus === "waiting_external" ? "courier_slip" : photoType,
+        photo_type: chosenProof,
         caption,
         capture_source: "live_camera",
         uploaded_by_id: selectedStaffId,
@@ -177,8 +200,8 @@ export default function StaffWorkspaceView({
       });
       flash(
         targetStatus === "waiting_external"
-          ? `Proof photo uploaded & '${card.checkpoint.stage_label}' marked SENT (waiting on buyer/lab approval).`
-          : `Proof photo uploaded & '${card.checkpoint.stage_label}' completed. Owner notified.`
+          ? `${formatProofTypeLabel(chosenProof)} uploaded & '${card.checkpoint.stage_label}' marked SENT (waiting on buyer/lab approval).`
+          : `${formatProofTypeLabel(chosenProof)} uploaded & '${card.checkpoint.stage_label}' completed. Owner notified.`
       );
       await load();
       onRefreshParent();
@@ -192,7 +215,7 @@ export default function StaffWorkspaceView({
           checkpointId: card.checkpoint.id,
           styleName: card.style_name,
           stageLabel: card.checkpoint.stage_label,
-          photoType: targetStatus === "waiting_external" ? "courier_slip" : photoType,
+          photoType: chosenProof,
           caption,
           courierAwb: "",
           uploadedById: selectedStaffId,
@@ -302,6 +325,30 @@ export default function StaffWorkspaceView({
           </div>
         </div>
 
+        {/* Compact Style Step Progress & Mini Timeline right inside the Task Card */}
+        {(card.timeline_steps || []).length > 0 && (
+          <div className="mt-3.5 rounded-xl border border-[#ECEAE4]/80 bg-white/65 px-3.5 py-2.5">
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="font-semibold text-[#2F2D2A]">Style Timeline Progress</span>
+              <div className="flex flex-wrap items-center gap-2 font-medium tabular-nums">
+                <span className="text-[#2F5941]">{card.completed_steps ?? 0} done</span>
+                <span className="text-[#D4D0C8]">·</span>
+                <span className="text-[#C25427]">{card.active_steps_count ?? 0} active</span>
+                <span className="text-[#D4D0C8]">·</span>
+                <span className="text-[#64615B]">{card.pending_steps_count ?? 0} pending</span>
+                <span className="rounded-full bg-[#F4F2EC] px-2 py-0.5 text-[10px] font-bold text-[#161514]">
+                  {card.completed_steps ?? 0}/{card.total_steps} ({card.progress_percent ?? 0}%)
+                </span>
+              </div>
+            </div>
+            <TimelineBar
+              steps={card.timeline_steps || []}
+              compact
+              onSelectStep={() => onOpenStyle(card.style_id)}
+            />
+          </div>
+        )}
+
         {cp.owner_asked_reason_at && !cp.delay_reason_category && (
           <div className="mt-3 flex items-center gap-2 rounded-xl border border-[#E8C8C5] bg-[#FBF2F1] px-3.5 py-2.5 text-xs font-medium text-[#9E4742]">
             <AlertCircle className="h-4 w-4 shrink-0" />
@@ -361,16 +408,23 @@ export default function StaffWorkspaceView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={photoType}
-              onChange={(e) => setPhotoType(e.target.value)}
-              className="rounded-xl border border-[#E6E2D8] bg-white px-2.5 py-2 text-xs font-medium text-[#161514]"
-            >
-              <option value="dc_photo">DC Photo</option>
-              <option value="fabric_photo">Fabric Photo</option>
-              <option value="process_photo">Process Photo</option>
-              <option value="courier_slip">Courier Slip</option>
-            </select>
+            {(() => {
+              const stageOpts = getProofTypesForStage(cp.stage_key, cp.stage_label);
+              const val = getSelectedProofType(cp.id, cp.stage_key, cp.stage_label);
+              return (
+                <select
+                  value={val}
+                  onChange={(e) => setPhotoTypeByCp((p) => ({ ...p, [cp.id]: e.target.value }))}
+                  className="max-w-[230px] rounded-xl border border-[#E6E2D8] bg-white px-2.5 py-2 text-xs font-medium text-[#161514]"
+                >
+                  {stageOpts.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              );
+            })()}
 
             {cp.is_sample_stage && cp.status !== "waiting_external" ? (
               <label className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-gradient-to-b from-[#E57543] to-[#C85629] px-4 py-2 text-xs font-semibold text-white shadow-[0_2px_8px_rgba(200,86,41,0.2)] transition hover:brightness-105">
@@ -552,7 +606,7 @@ export default function StaffWorkspaceView({
   };
 
   return (
-    <div className="mx-auto max-w-3xl space-y-5">
+    <div className={`mx-auto space-y-5 ${subTab === "orders" ? "max-w-5xl" : "max-w-3xl"}`}>
       {/* Editorial Dark-Warm Ambient Hero Card */}
       <section className="wt-dark-glow relative overflow-hidden rounded-[26px] p-6 text-white shadow-[0_18px_48px_rgba(20,18,15,0.16)]">
         <div className="flex flex-wrap items-start justify-between gap-4">
@@ -598,8 +652,13 @@ export default function StaffWorkspaceView({
         </div>
 
         {/* Frosted Glass Metric Strip */}
-        <div className="mt-5 grid grid-cols-4 gap-2.5">
+        <div className="mt-5 grid grid-cols-2 gap-2.5 sm:grid-cols-5">
           {[
+            {
+              label: "Assigned POs",
+              val: myBuyersPos.length,
+              tone: "text-white",
+            },
             {
               label: "Overdue",
               val: data?.behind_tasks.length ?? 0,
@@ -662,7 +721,7 @@ export default function StaffWorkspaceView({
         </div>
       )}
 
-      <div className="inline-flex rounded-2xl border border-[#ECEAE4] bg-white p-1 text-xs font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+      <div className="inline-flex flex-wrap rounded-2xl border border-[#ECEAE4] bg-white/80 p-1 text-xs font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.02)] backdrop-blur-md">
         <button
           type="button"
           onClick={() => setSubTab("tasks")}
@@ -673,6 +732,18 @@ export default function StaffWorkspaceView({
           }`}
         >
           My Tasks ({totalActionTasks})
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubTab("orders")}
+          className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 transition ${
+            subTab === "orders"
+              ? "bg-gradient-to-b from-[#E57543] to-[#C85629] text-white shadow-xs"
+              : "text-[#64615B] hover:text-[#161514]"
+          }`}
+        >
+          <BookOpen className="h-3.5 w-3.5" />
+          My Buyers &amp; POs ({myBuyersPos.length})
         </button>
         <button
           type="button"
@@ -697,6 +768,410 @@ export default function StaffWorkspaceView({
           My Record
         </button>
       </div>
+
+      {/* NEW: MY BUYERS, POs & TECH PACK SPECS SECTION FOR MERCHANDISERS */}
+      {subTab === "orders" && data && (
+        <div className="space-y-5">
+          {/* Summary KPI Strip */}
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="wt-card p-4">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-[#64615B]">
+                <span>Total POs Assigned</span>
+                <BookOpen className="h-4 w-4 text-[#DC5F30]" />
+              </div>
+              <div className="mt-1.5 text-2xl font-bold tabular-nums text-[#161514]">{myBuyersPos.length}</div>
+            </div>
+            <div className="wt-card p-4">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-[#64615B]">
+                <span>Buyers Handled</span>
+                <ShieldAlert className="h-4 w-4 text-[#5B5852]" />
+              </div>
+              <div className="mt-1.5 text-2xl font-bold tabular-nums text-[#161514]">{uniqueBuyers.length}</div>
+            </div>
+            <div className="wt-card p-4">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-[#64615B]">
+                <span>Assigned Styles</span>
+                <Layers className="h-4 w-4 text-[#5B5852]" />
+              </div>
+              <div className="mt-1.5 text-2xl font-bold tabular-nums text-[#161514]">
+                {myBuyersPos.reduce((acc, p) => acc + p.styles.length, 0)}
+              </div>
+            </div>
+            <div className="wt-card p-4">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-[#64615B]">
+                <span>Total Pieces</span>
+                <Package className="h-4 w-4 text-[#3F6951]" />
+              </div>
+              <div className="mt-1.5 text-2xl font-bold tabular-nums text-[#161514]">
+                {myBuyersPos.reduce((acc, p) => acc + p.total_pieces, 0).toLocaleString()}
+              </div>
+            </div>
+          </div>
+
+          {/* Buyer Filter Pills */}
+          {uniqueBuyers.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="mr-1 font-semibold text-[#5B5852]">Filter by Buyer:</span>
+              {["All", ...uniqueBuyers].map((b) => (
+                <button
+                  key={b}
+                  type="button"
+                  onClick={() => setBuyerFilter(b)}
+                  className={`rounded-xl px-3 py-1.5 font-semibold transition ${
+                    buyerFilter === b
+                      ? "bg-[#161514] text-white"
+                      : "border border-[#E6E2D8] bg-white/80 text-[#5B5852] hover:border-[#DC5F30]/50 hover:text-[#161514]"
+                  }`}
+                >
+                  {b === "All" ? `All Buyers (${myBuyersPos.length} POs)` : b}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {myBuyersPos.length === 0 ? (
+            <div className="wt-card p-10 text-center text-sm text-[#8C8880]">
+              No active POs or styles assigned to {data.user?.name}.
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {myBuyersPos
+                .filter((po) => buyerFilter === "All" || po.buyer_name === buyerFilter)
+                .map((po) => (
+                  <section key={po.po_id} className="wt-card space-y-4 p-5">
+                    {/* PO Header */}
+                    <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#ECEAE4]/80 pb-3.5">
+                      <div className="flex items-start gap-3">
+                        <BuyerLogoBadge buyerName={po.buyer_name} size="md" />
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-base font-bold text-[#161514]">{po.buyer_name}</h3>
+                            <span className="rounded-md bg-[#FFF3EC] px-2 py-0.5 font-mono text-[11px] font-bold text-[#C25427]">
+                              PO {po.po_number}
+                            </span>
+                            <span className="rounded-full bg-[#F4F2EC] px-2.5 py-0.5 text-[11px] font-semibold text-[#4A4742]">
+                              {po.styles.length} assigned {po.styles.length === 1 ? "style" : "styles"}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#64615B] tabular-nums">
+                            {po.total_pieces > 0 && <span><strong>{po.total_pieces.toLocaleString()}</strong> pcs</span>}
+                            <span>Handover: <strong className="text-[#161514]">{formatDateShort(po.shipment_date)}</strong></span>
+                            {po.payment_terms && <span>Terms: {po.payment_terms}</span>}
+                            {po.port_of_loading && <span>Port: {po.port_of_loading}</span>}
+                          </div>
+                        </div>
+                      </div>
+
+                      {po.has_stored_pdf && (
+                        <a
+                          href={api.poPdfUrl(po.po_id)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-[#161514] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[#DC5F30]"
+                        >
+                          <FileText className="h-3.5 w-3.5" />
+                          Original PDF{po.pdf_page_count ? ` (${po.pdf_page_count}p)` : ""}
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                    </div>
+
+                    {/* PO-Level Compliance, Testing & Label Notes */}
+                    {(po.testing_requirements || po.packing_and_label_notes || po.penalty_warnings.length > 0) && (
+                      <div className="grid grid-cols-1 gap-2.5 text-xs md:grid-cols-2">
+                        {(po.testing_requirements || po.packing_and_label_notes) && (
+                          <div className="wt-glass-subcard space-y-1.5 rounded-xl p-3">
+                            {po.testing_requirements && (
+                              <div>
+                                <span className="font-bold text-[#2F2D2A]">Testing &amp; Lab: </span>
+                                <span className="text-[#5B5852]">{po.testing_requirements}</span>
+                              </div>
+                            )}
+                            {po.packing_and_label_notes && (
+                              <div>
+                                <span className="font-bold text-[#2F2D2A]">Packing &amp; Labels: </span>
+                                <span className="text-[#5B5852]">{po.packing_and_label_notes}</span>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                        {po.penalty_warnings.length > 0 && (
+                          <div className="rounded-xl border border-[#E8C8C5]/75 bg-[#FBF2F1]/60 p-3">
+                            <div className="font-bold text-[#9E4742]">
+                              Buyer Clauses ({po.penalty_warnings.length})
+                            </div>
+                            <ul className="mt-1 space-y-1 text-[11px] text-[#57534E]">
+                              {po.penalty_warnings.slice(0, 3).map((pw, idx) => (
+                                <li key={idx}>
+                                  <strong className="text-[#161514]">{pw.title}:</strong> {pw.clause}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Styles Inside This PO with Inline Tech Pack, Measurements & Prints Drawer */}
+                    <div className="space-y-3">
+                      {po.styles.map((st) => {
+                        const specOpen = Boolean(expandedSpecStyleIds[st.id]);
+                        const hasSpecs =
+                          st.components.length > 0 ||
+                          st.size_spec_chart.length > 0 ||
+                          st.artwork_specs.length > 0 ||
+                          st.trims_bom.length > 0 ||
+                          st.compliance_checklist.length > 0;
+                        return (
+                          <div key={st.id} className="wt-glass-subcard rounded-2xl p-4">
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                              <div className="flex min-w-0 flex-1 items-start gap-3">
+                                {st.thumbnail_url && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenStyle(st.id)}
+                                    className="wt-garment-frame h-16 w-16 shrink-0 overflow-hidden rounded-xl p-1"
+                                  >
+                                    <img src={mediaUrl(st.thumbnail_url)} alt={st.style_name} className="h-full w-full object-contain" />
+                                  </button>
+                                )}
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                    <span className="font-mono font-bold text-[#DC5F30]">{st.style_code}</span>
+                                    {st.sample_size && (
+                                      <span className="rounded bg-[#FFF3EC] px-1.5 py-0.5 font-semibold text-[#C25427]">
+                                        Sample: {st.sample_size}
+                                      </span>
+                                    )}
+                                    {st.is_covered_on_leave && (
+                                      <span className="rounded-full bg-[#FFF3EC] px-2 py-0.5 text-[10px] font-semibold text-[#C25427]">
+                                        Covering for {st.original_merchandiser_name}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenStyle(st.id)}
+                                    className="mt-0.5 block truncate text-left text-sm font-bold text-[#161514] hover:text-[#DC5F30]"
+                                  >
+                                    {st.style_name}
+                                  </button>
+                                  <div className="mt-0.5 line-clamp-1 text-xs text-[#64615B]">
+                                    {st.fabric_description || "Verify fabric from tech pack"}
+                                  </div>
+                                  <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] font-medium text-[#5B5852]">
+                                    <span className="text-[#2F5941] font-semibold">{st.completed_steps}/{st.total_steps} done</span>
+                                    <span>· {st.active_steps_count} active · {st.pending_steps_count} pending</span>
+                                    {st.size_spec_chart.length > 0 && (
+                                      <span className="rounded-full bg-[#EDF3EE] px-2 py-0.5 text-[10px] font-semibold text-[#2F5941]">
+                                        {st.size_spec_chart.length} measurements
+                                      </span>
+                                    )}
+                                    {st.artwork_specs.length > 0 && (
+                                      <span className="rounded-full bg-[#FFF3EC] px-2 py-0.5 text-[10px] font-semibold text-[#C25427]">
+                                        {st.artwork_specs.length} prints/artwork
+                                      </span>
+                                    )}
+                                    {st.trims_bom.length > 0 && (
+                                      <span className="rounded-full bg-[#F4F2EC] px-2 py-0.5 text-[10px] font-semibold text-[#5B5852]">
+                                        {st.trims_bom.length} trims
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                {hasSpecs && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedSpecStyleIds((p) => ({ ...p, [st.id]: !p[st.id] }))
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-xl border border-[#E2DDD3] bg-white px-3 py-1.5 text-xs font-semibold text-[#161514] transition hover:border-[#DC5F30] hover:text-[#DC5F30]"
+                                  >
+                                    <Ruler className="h-3.5 w-3.5 text-[#DC5F30]" />
+                                    {specOpen ? "Hide Specs" : "Tech Pack, Prints & Measurements"}
+                                    {specOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenStyle(st.id)}
+                                  className="inline-flex items-center gap-1 rounded-xl bg-[#DC5F30] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#C25427]"
+                                >
+                                  Open Style <ArrowRight className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Compact Timeline Strip right on each style */}
+                            {st.timeline_steps.length > 0 && (
+                              <div className="mt-3 border-t border-[#ECEAE4]/70 pt-2">
+                                <TimelineBar
+                                  steps={st.timeline_steps}
+                                  compact
+                                  onSelectStep={() => onOpenStyle(st.id)}
+                                />
+                              </div>
+                            )}
+
+                            {/* Inline Tech Pack, Measurement Chart, Prints & Trims Drawer */}
+                            {specOpen && (
+                              <div className="mt-3.5 space-y-3 border-t border-[#E6E2D8] pt-3.5 text-xs">
+                                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                  {st.components.length > 0 && (
+                                    <div className="rounded-xl bg-white/85 p-3 ring-1 ring-[#ECEAE4]">
+                                      <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-[#5B5852]">
+                                        Fabrics &amp; Components ({st.components.length})
+                                      </div>
+                                      <div className="space-y-1.5">
+                                        {st.components.map((c, i) => (
+                                          <div key={i} className="rounded-lg bg-[#FAF9F6] px-2.5 py-1.5">
+                                            <div className="font-semibold text-[#161514]">{c.name || `Component ${i + 1}`}</div>
+                                            <div className="text-[11px] text-[#5B5852]">{c.fabric} {c.gsm || ""}</div>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {st.artwork_specs.length > 0 && (
+                                    <div className="rounded-xl bg-white/85 p-3 ring-1 ring-[#ECEAE4]">
+                                      <div className="mb-1.5 flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-[#5B5852]">
+                                        <span>Prints, Dimensions &amp; Pantone TCX</span>
+                                        {st.artwork_specs.some((a) => a.source === "gemini_vision") && (
+                                          <span className="inline-flex items-center gap-0.5 text-[#3F6951]">
+                                            <Sparkles className="h-2.5 w-2.5" /> Vision OCR
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="space-y-1.5">
+                                        {st.artwork_specs.map((a, i) => (
+                                          <div key={i} className="rounded-lg bg-[#FAF9F6] px-2.5 py-2">
+                                            <div className="font-semibold text-[#161514]">
+                                              {a.placement || a.combo || `Print ${i + 1}`}
+                                            </div>
+                                            {a.print_type && <div className="font-medium text-[#DC5F30]">{a.print_type}</div>}
+                                            <div className="mt-1 flex flex-wrap gap-1.5">
+                                              {a.dimensions && (
+                                                <span className="rounded bg-[#FFF3EC] px-1.5 py-0.5 text-[10px] font-semibold text-[#C25427]">
+                                                  Size: {a.dimensions}
+                                                </span>
+                                              )}
+                                              {a.placement_measurements && (
+                                                <span className="rounded bg-[#EDF3EE] px-1.5 py-0.5 text-[10px] font-semibold text-[#2F5941]">
+                                                  Placement: {a.placement_measurements}
+                                                </span>
+                                              )}
+                                            </div>
+                                            {(a.print_colors || []).length > 0 && (
+                                              <div className="mt-1 flex flex-wrap gap-1">
+                                                {(a.print_colors || []).map((pc, k) => (
+                                                  <span key={k} className="rounded-full bg-white px-2 py-0.5 text-[10px] ring-1 ring-[#ECEAE4]">
+                                                    {pc.color_name} {pc.pantone_code || ""}
+                                                  </span>
+                                                ))}
+                                              </div>
+                                            )}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {st.trims_bom.length > 0 && (
+                                    <div className="rounded-xl bg-white/85 p-3 ring-1 ring-[#ECEAE4]">
+                                      <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-[#5B5852]">
+                                        Trims &amp; Labels BOM ({st.trims_bom.length})
+                                      </div>
+                                      <div className="max-h-40 space-y-1 overflow-y-auto pr-1">
+                                        {st.trims_bom.map((t, i) => (
+                                          <div key={i} className="flex justify-between gap-2 rounded-lg bg-[#FAF9F6] px-2.5 py-1.5">
+                                            <span className="font-medium text-[#161514]">{t.description}</span>
+                                            {t.code && <span className="shrink-0 font-mono text-[10px] text-[#64615B]">{t.code}</span>}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {st.compliance_checklist.length > 0 && (
+                                    <div className="rounded-xl bg-white/85 p-3 ring-1 ring-[#ECEAE4]">
+                                      <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-[#5B5852]">
+                                        Safety, Stitch &amp; Lab Rules ({st.compliance_checklist.length})
+                                      </div>
+                                      <div className="max-h-40 space-y-1.5 overflow-y-auto pr-1">
+                                        {st.compliance_checklist.map((c, i) => (
+                                          <div key={i} className="rounded-lg bg-[#FFF9F5] px-2.5 py-1.5">
+                                            <div className="font-semibold text-[#161514]">{c.title}</div>
+                                            <div className="text-[11px] text-[#5B5852]">{c.detail}</div>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+
+                                {/* Inline Garment Measurement Chart */}
+                                {st.size_spec_chart.length > 0 && (() => {
+                                  const reserved = new Set(["code", "measurement", "point", "tolerance"]);
+                                  const cols: string[] = [];
+                                  for (const r of st.size_spec_chart) {
+                                    for (const k of Object.keys(r)) {
+                                      if (!reserved.has(k) && !cols.includes(k)) cols.push(k);
+                                    }
+                                  }
+                                  const hasCode = st.size_spec_chart.some((r) => Boolean(r.code));
+                                  const hasTol = st.size_spec_chart.some((r) => Boolean(r.tolerance));
+                                  return (
+                                    <div className="overflow-x-auto rounded-xl border border-[#ECEAE4] bg-white">
+                                      <div className="border-b border-[#EFECE4] px-3 py-2 text-[10px] font-bold uppercase tracking-wider text-[#2A2825]">
+                                        Garment Measurement Spec Chart ({st.size_spec_chart.length} points)
+                                      </div>
+                                      <table className="w-full text-left text-[11px]">
+                                        <thead>
+                                          <tr className="border-b border-[#E5E1D8] bg-white/70 font-bold text-[#2A2825]">
+                                            {hasCode && <th className="px-2.5 py-2">Code</th>}
+                                            <th className="px-2.5 py-2">Measurement Point</th>
+                                            {hasTol && <th className="px-2.5 py-2">Tol</th>}
+                                            {cols.map((c) => (
+                                              <th key={c} className="px-2.5 py-2 text-right tabular-nums">
+                                                {c}
+                                              </th>
+                                            ))}
+                                          </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-[#F3F0EA]">
+                                          {st.size_spec_chart.map((r, idx) => (
+                                            <tr key={idx}>
+                                              {hasCode && <td className="px-2.5 py-1.5 font-mono font-semibold text-[#DC5F30]">{r.code || "—"}</td>}
+                                              <td className="px-2.5 py-1.5 font-medium text-[#161514]">{r.measurement || r.point || "—"}</td>
+                                              {hasTol && <td className="px-2.5 py-1.5 tabular-nums text-[#64615B]">{r.tolerance || "—"}</td>}
+                                              {cols.map((c) => (
+                                                <td key={c} className="px-2.5 py-1.5 text-right font-semibold tabular-nums text-[#161514]">
+                                                  {r[c] || "—"}
+                                                </td>
+                                              ))}
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  );
+                                })()}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {subTab === "tasks" && data && (
         <div className="space-y-6">

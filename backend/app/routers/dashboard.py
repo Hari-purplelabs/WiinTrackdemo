@@ -12,7 +12,12 @@ from app.models import AppSettings, Checkpoint, ColorwayApproval, NotificationLo
 from app.routers.orders import serialize_po
 from app.routers.styles import serialize_style
 from app.routers.team import compute_user_timeliness
-from app.services.auth import get_current_user
+from app.services.auth import (
+    ensure_user_access,
+    get_accessible_style_ids,
+    get_accessible_user_ids,
+    get_current_user,
+)
 from app.services.currency import aggregate_currencies, get_fx_rates, to_inr
 from app.services.scheduler import scheduler
 
@@ -37,14 +42,17 @@ def dashboard_analytics(
     users = db.query(User).filter(User.active == True).all()
     users_map = {u.id: u for u in users}
     vendors_map = {v.id: v for v in db.query(Vendor).all()}
+    allowed_style_ids = get_accessible_style_ids(db, current_user)
+    allowed_user_ids = get_accessible_user_ids(db, current_user)
 
-    all_styles = (
+    style_q = (
         db.query(Style)
         .options(selectinload(Style.po), selectinload(Style.checkpoints))
         .filter(Style.deleted_at.is_(None))
-        .all()
     )
-    all_styles = [s for s in all_styles if s.po and s.po.deleted_at is None]
+    if allowed_style_ids is not None:
+        style_q = style_q.filter(Style.id.in_(allowed_style_ids)) if allowed_style_ids else style_q.filter(Style.id == -1)
+    all_styles = [s for s in style_q.all() if s.po and s.po.deleted_at is None]
     ser_styles = [
         serialize_style(s, db, users_map, vendors_map, include_full_po=False, photo_counts_by_cp={}, now=now)
         for s in all_styles
@@ -58,12 +66,32 @@ def dashboard_analytics(
         .filter(PurchaseOrder.deleted_at.is_(None))
         .all()
     )
+    if allowed_style_ids is not None:
+        all_pos = [
+            p
+            for p in all_pos
+            if p.status != "pending_verification"
+            and any(s.deleted_at is None and s.id in allowed_style_ids for s in p.styles)
+        ]
+
     confirmed_pos = [p for p in all_pos if not getattr(p, "is_rfq", False)]
     rfq_pos = [p for p in all_pos if getattr(p, "is_rfq", False)]
-    pending_pos_list = [p for p in all_pos if p.status == "pending_verification"]
+    # Pending New POs belong strictly to CEO/Owner approval queue
+    pending_pos_list = [p for p in all_pos if p.status == "pending_verification"] if current_user.role == "owner" else []
     pending_pos = len(pending_pos_list)
     pending_pieces = sum(p.total_pieces or 0 for p in pending_pos_list)
-    rejected_shades_count = db.query(ColorwayApproval).filter(ColorwayApproval.status == "rejected").count()
+    if allowed_style_ids is not None:
+        rejected_shades_count = (
+            db.query(ColorwayApproval)
+            .join(Checkpoint, ColorwayApproval.checkpoint_id == Checkpoint.id)
+            .filter(
+                ColorwayApproval.status == "rejected",
+                Checkpoint.style_id.in_(allowed_style_ids) if allowed_style_ids else Checkpoint.style_id == -1,
+            )
+            .count()
+        )
+    else:
+        rejected_shades_count = db.query(ColorwayApproval).filter(ColorwayApproval.status == "rejected").count()
 
     # 1. Schedule health counts
     health = {"on_time": 0, "late": 0, "attention": 0, "waiting": 0}
@@ -71,9 +99,22 @@ def dashboard_analytics(
         k = s["schedule_state"]
         health[k] = health.get(k, 0) + 1
 
-    # 2. Orders, Pieces & Multi-Currency Value by Buyer (Confirmed orders only; RfQs tracked separately!)
+    # 2. Orders, Pieces & Multi-Currency Value by Buyer (Confirmed orders only; scoped to user's styles when non-owner!)
     buyer_agg: Dict[str, Dict[str, Any]] = {}
+    po_scoped_totals: List[tuple[str, float]] = []
     for po in confirmed_pos:
+        scoped_po_styles = [
+            s
+            for s in po.styles
+            if s.deleted_at is None and (allowed_style_ids is None or s.id in allowed_style_ids)
+        ]
+        all_non_del = len([s for s in po.styles if s.deleted_at is None])
+        is_partial = allowed_style_ids is not None and all_non_del > len(scoped_po_styles)
+        po_pcs = sum(s.total_pieces or 0 for s in scoped_po_styles) if is_partial else (po.total_pieces or 0)
+        po_val = float(sum(s.total_value or 0.0 for s in scoped_po_styles)) if is_partial else float(po.total_value or 0.0)
+        curr = (po.currency or "USD").upper()
+        po_scoped_totals.append((curr, po_val))
+
         b = buyer_agg.setdefault(
             po.buyer_name,
             {
@@ -86,12 +127,10 @@ def dashboard_analytics(
             },
         )
         b["orders"] += 1
-        b["styles"] += len([s for s in po.styles if s.deleted_at is None]) or 1
-        b["pieces"] += po.total_pieces or 0
-        curr = (po.currency or "USD").upper()
-        val = float(po.total_value or 0.0)
-        b["by_currency"][curr] = round(b["by_currency"].get(curr, 0.0) + val, 2)
-        b["value_inr"] = round(b["value_inr"] + to_inr(val, curr, rates), 2)
+        b["styles"] += len(scoped_po_styles) or 1
+        b["pieces"] += po_pcs
+        b["by_currency"][curr] = round(b["by_currency"].get(curr, 0.0) + po_val, 2)
+        b["value_inr"] = round(b["value_inr"] + to_inr(po_val, curr, rates), 2)
     by_buyer = sorted(buyer_agg.values(), key=lambda x: -x["value_inr"])
 
     # 3. Monthly Shipment Forecast (confirmed orders only, normalized INR + pieces)
@@ -128,7 +167,12 @@ def dashboard_analytics(
             orm_styles_by_merch.setdefault(st.assigned_merchandiser_id, []).append(st)
 
     team_perf = []
-    for u in [x for x in users if x.role == "merchandiser"]:
+    scoped_merchs = [
+        x
+        for x in users
+        if x.role == "merchandiser" and (allowed_user_ids is None or x.id in allowed_user_ids)
+    ]
+    for u in scoped_merchs:
         u_styles = styles_by_merch.get(u.id, [])
         tm = compute_user_timeliness(u, orm_styles_by_merch.get(u.id, []), now)
         team_perf.append(
@@ -163,10 +207,20 @@ def dashboard_analytics(
                 if tstep["color"] == "red":
                     sc["late_count"] += 1
 
-                # Track Tiruppur vendor load
+                # Track Tiruppur vendor load (with vendor_id for direct drill-down to Vendor Record page!)
                 if tstep.get("vendor_name"):
                     vn = tstep["vendor_name"]
-                    va = vendor_active_styles.setdefault(vn, {"vendor_name": vn, "active_steps": 0, "late_steps": 0})
+                    va = vendor_active_styles.setdefault(
+                        vn,
+                        {
+                            "vendor_id": tstep.get("vendor_id"),
+                            "vendor_name": vn,
+                            "active_steps": 0,
+                            "late_steps": 0,
+                        },
+                    )
+                    if not va.get("vendor_id") and tstep.get("vendor_id"):
+                        va["vendor_id"] = tstep.get("vendor_id")
                     va["active_steps"] += 1
                     if tstep["color"] == "red":
                         va["late_steps"] += 1
@@ -235,16 +289,28 @@ def dashboard_analytics(
     push_off_users = [
         {"user_id": u.id, "name": u.name, "role": u.role, "platform": u.platform}
         for u in users
-        if u.role != "owner" and u.push_permission_status == "denied"
+        if u.role != "owner"
+        and u.push_permission_status == "denied"
+        and (allowed_user_ids is None or u.id in allowed_user_ids)
     ]
 
-    total_money = aggregate_currencies(((po.currency or "USD", po.total_value or 0.0) for po in confirmed_pos), rates)
+    total_money = aggregate_currencies(po_scoped_totals, rates)
     at_risk_money = aggregate_currencies(
         ((s["currency"], s["total_value"]) for s in active_styles if s["schedule_state"] in ("late", "attention") and not s.get("is_rfq")),
         rates,
     )
 
     return {
+        "scope": {
+            "role": current_user.role,
+            "user_name": current_user.name,
+            "title": "Merchandising Overview" if current_user.role == "owner" else f"Team Overview · {current_user.name}",
+            "subtitle": (
+                "Factory-wide pre-production merchandising health, active styles & buyer pipeline."
+                if current_user.role == "owner"
+                else f"Strictly scoped to styles, POs & merchandisers assigned to {current_user.name}'s team."
+            ),
+        },
         "summary": {
             "active_styles": len(active_styles),
             "cleared_styles": len(cleared_styles),
@@ -419,8 +485,10 @@ def staff_workspace(
     """
     Dedicated Staff Workspace (Merchandiser / Manager floor app):
     Shows all UNLOCKED DAG active tasks for assigned styles (including parallel tracks!),
-    never locked future downstream gates!
+    compact per-style progress/mini-timelines on every task card, AND full My Buyers & POs
+    dossier (PO terms, compliance clauses, Tech Pack specs, measurement charts & prints).
     """
+    ensure_user_access(db, current_user, user_id)
     user = db.query(User).filter(User.id == user_id).first()
     users_map = {u.id: u for u in db.query(User).all()}
     vendors_map = {v.id: v for v in db.query(Vendor).all()}
@@ -462,7 +530,77 @@ def staff_workspace(
     waiting_tasks = []
     recent_completed = []
 
+    # Group styles by Buyer -> PO for the Merchandiser's 'My Buyers & POs' tab!
+    po_groups_map: Dict[int, Dict[str, Any]] = {}
+
     for st in my_styles:
+        t_steps = st.get("timeline_steps") or []
+        completed_cnt = int(st.get("completed_steps") or 0)
+        total_cnt = int(st.get("total_steps") or len(t_steps))
+        active_cnt = sum(1 for t in t_steps if t.get("step_state") == "current")
+        pending_cnt = max(0, total_cnt - completed_cnt - active_cnt)
+        progress_pct = int(st.get("progress_percent") or 0)
+
+        # Populate My Buyers & POs group for this style
+        pid = int(st["po_id"])
+        if pid not in po_groups_map:
+            po_groups_map[pid] = {
+                "po_id": pid,
+                "buyer_name": st["buyer_name"],
+                "brand_name": st.get("brand_name") or "",
+                "po_number": st["po_number"],
+                "order_date": st.get("order_date"),
+                "shipment_date": st.get("shipment_date"),
+                "currency": st.get("currency") or "USD",
+                "payment_terms": st.get("payment_terms") or "",
+                "port_of_loading": st.get("port_of_loading") or "",
+                "forwarder": st.get("forwarder") or "",
+                "testing_requirements": st.get("testing_requirements") or "",
+                "packing_and_label_notes": st.get("packing_and_label_notes") or "",
+                "penalty_warnings": st.get("penalty_warnings") or [],
+                "has_stored_pdf": bool(st.get("has_stored_pdf")),
+                "source_filename": st.get("source_filename") or "",
+                "pdf_page_count": int(st.get("pdf_page_count") or 0),
+                "total_pieces": 0,
+                "total_value": 0.0,
+                "styles": [],
+            }
+        pg = po_groups_map[pid]
+        pg["total_pieces"] += int(st.get("total_pieces") or 0)
+        pg["total_value"] = round(pg["total_value"] + float(st.get("total_value") or 0.0), 2)
+        pg["styles"].append(
+            {
+                "id": st["id"],
+                "po_id": pid,
+                "style_code": st.get("style_code") or "",
+                "style_name": st["style_name"],
+                "thumbnail_url": st.get("thumbnail_url") or "",
+                "fabric_description": st.get("fabric_description") or "",
+                "sample_size": st.get("sample_size") or "",
+                "spec_status": st.get("spec_status") or "complete",
+                "total_pieces": int(st.get("total_pieces") or 0),
+                "shipment_date": st.get("shipment_date"),
+                "schedule_state": st.get("schedule_state") or "on_time",
+                "schedule_summary": st.get("schedule_summary") or "On time",
+                "completed_steps": completed_cnt,
+                "active_steps_count": active_cnt,
+                "pending_steps_count": pending_cnt,
+                "total_steps": total_cnt,
+                "progress_percent": progress_pct,
+                "timeline_steps": t_steps,
+                "components": st.get("components") or [],
+                "trims_bom": st.get("trims_bom") or [],
+                "artwork_specs": st.get("artwork_specs") or [],
+                "compliance_checklist": st.get("compliance_checklist") or [],
+                "size_spec_chart": st.get("size_spec_chart") or [],
+                "has_stored_pdf": bool(st.get("has_stored_pdf")),
+                "style_pdf_pages": st.get("style_pdf_pages") or [],
+                "pdf_page_count": int(st.get("pdf_page_count") or 0),
+                "is_covered_on_leave": bool(st.get("is_covered_on_leave")),
+                "original_merchandiser_name": st.get("assigned_merchandiser_name"),
+            }
+        )
+
         if not st.get("planning_complete", True):
             planning_tasks.append(
                 {
@@ -477,7 +615,12 @@ def staff_workspace(
                     "is_covered_on_leave": st["is_covered_on_leave"],
                     "original_merchandiser_name": st["assigned_merchandiser_name"],
                     "missing_count": len(st.get("missing_plan_stages") or []),
-                    "total_steps": st["total_steps"],
+                    "total_steps": total_cnt,
+                    "completed_steps": completed_cnt,
+                    "active_steps_count": active_cnt,
+                    "pending_steps_count": pending_cnt,
+                    "progress_percent": progress_pct,
+                    "timeline_steps": t_steps,
                 }
             )
         cps = [c for c in (st.get("checkpoints") or []) if c["is_enabled"]]
@@ -494,7 +637,12 @@ def staff_workspace(
                 "is_covered_on_leave": st["is_covered_on_leave"],
                 "original_merchandiser_name": st["assigned_merchandiser_name"],
                 "step_index": cp["sort_order"],
-                "total_steps": st["total_steps"],
+                "total_steps": total_cnt,
+                "completed_steps": completed_cnt,
+                "active_steps_count": active_cnt,
+                "pending_steps_count": pending_cnt,
+                "progress_percent": progress_pct,
+                "timeline_steps": t_steps,
                 "checkpoint": cp,
             }
             if cp.get("step_state") == "current":
@@ -506,6 +654,8 @@ def staff_workspace(
                     active_tasks.append(card)
             elif cp.get("step_state") == "completed" and cp["stage_key"] != "po_received" and cp["status"] != "not_applicable":
                 recent_completed.append(card)
+
+    my_buyers_pos = sorted(po_groups_map.values(), key=lambda x: (x["buyer_name"].lower(), x["shipment_date"] or "9999-12-31"))
 
     behind_tasks.sort(key=lambda x: -x["checkpoint"]["lag_hours"])
 
@@ -544,6 +694,7 @@ def staff_workspace(
         "waiting_tasks": waiting_tasks,
         "recent_completed": recent_completed[:8],
         "my_styles": my_styles,
+        "my_buyers_pos": my_buyers_pos,
         "my_alerts": [
             {
                 "id": a.id,

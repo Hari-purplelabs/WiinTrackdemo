@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import Checkpoint, CheckpointHistory, NotificationLog, PurchaseOrder, Style, User
 from app.schemas import OwnerAskReasonRequest
-from app.services.auth import get_current_user, require_manager_or_owner
+from app.services.auth import get_accessible_style_ids, get_accessible_user_ids, get_current_user, require_manager_or_owner
 from app.services.escalation_engine import (
     compute_lag_hours,
     format_duration_human,
@@ -39,6 +39,16 @@ def list_notification_proof_ledger(
     current_user: User = Depends(get_current_user),
 ):
     q = db.query(NotificationLog)
+    allowed_uids = get_accessible_user_ids(db, current_user)
+    allowed_sids = get_accessible_style_ids(db, current_user)
+    if allowed_uids is not None:
+        if allowed_sids:
+            q = q.filter(
+                (NotificationLog.recipient_id.in_(allowed_uids))
+                | (NotificationLog.style_id.in_(allowed_sids))
+            )
+        else:
+            q = q.filter(NotificationLog.recipient_id.in_(allowed_uids))
     if channel:
         q = q.filter(NotificationLog.channel == channel)
     if recipient_id:

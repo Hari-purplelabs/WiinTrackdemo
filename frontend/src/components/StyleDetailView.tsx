@@ -37,6 +37,7 @@ import type { AppSettingsData, CheckpointItem, ColorwayItem, StyleItem, VendorIt
 import { api, mediaUrl } from "@/lib/api";
 import { formatMoney, formatUnitPrice } from "@/lib/currency";
 import { startVoiceDictation } from "@/lib/native";
+import { formatProofTypeLabel, getProofTypesForStage } from "@/lib/proofTypes";
 import TimelineBar from "@/components/TimelineBar";
 
 interface Props {
@@ -136,8 +137,8 @@ export default function StyleDetailView({
   const [editingInputKey, setEditingInputKey] = useState<string | null>(null);
   const [inputNoteDraft, setInputNoteDraft] = useState("");
 
-  // Form states
-  const [photoType, setPhotoType] = useState("dc_photo");
+  // Form states (proofType tracks stage-specific proof selection)
+  const [photoType, setPhotoType] = useState("");
   const [photoCaption, setPhotoCaption] = useState("");
   const [photoAwb, setPhotoAwb] = useState("");
   const [delayCat, setDelayCat] = useState(DELAY_REASONS[0]);
@@ -379,9 +380,16 @@ export default function StyleDetailView({
   const handlePhotoUpload = async (cp: CheckpointItem, file: File | null, markStatus: "" | "waiting_external" | "approved") => {
     if (!file) return;
     try {
+      const stageOpts = getProofTypesForStage(cp.stage_key, cp.stage_label);
+      const chosenType =
+        photoType && stageOpts.some((o) => o.value === photoType)
+          ? photoType
+          : markStatus === "waiting_external" && stageOpts.some((o) => o.value === "courier_slip")
+          ? "courier_slip"
+          : stageOpts[0].value;
       await api.uploadCheckpointPhoto(cp.id, file, {
-        photo_type: markStatus === "waiting_external" ? "courier_slip" : photoType,
-        caption: photoCaption || `${cp.stage_label} — ${markStatus === "waiting_external" ? "sent proof" : photoType.replace("_", " ")}`,
+        photo_type: chosenType,
+        caption: photoCaption || `${cp.stage_label} — ${formatProofTypeLabel(chosenType)}`,
         courier_awb: photoAwb,
         capture_source: "live_camera",
         uploaded_by_id: actorId,
@@ -1864,12 +1872,23 @@ export default function StyleDetailView({
                       Upload proof photo (DC, fabric swatch, or courier slip) for {cp.stage_label}
                     </div>
                     <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                      <select value={photoType} onChange={(e) => setPhotoType(e.target.value)} className="rounded-lg border border-[#E6E2D8] bg-white px-3 py-2 font-medium">
-                        <option value="dc_photo">DC (Delivery Challan) Photo</option>
-                        <option value="fabric_photo">Fabric / Swatch Photo</option>
-                        <option value="process_photo">Process / Sample Photo</option>
-                        <option value="courier_slip">Courier Slip / AWB</option>
-                      </select>
+                      {(() => {
+                        const stageOpts = getProofTypesForStage(cp.stage_key, cp.stage_label);
+                        const currentVal = stageOpts.some((o) => o.value === photoType) ? photoType : stageOpts[0].value;
+                        return (
+                          <select
+                            value={currentVal}
+                            onChange={(e) => setPhotoType(e.target.value)}
+                            className="rounded-lg border border-[#E6E2D8] bg-white px-3 py-2 font-medium"
+                          >
+                            {stageOpts.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        );
+                      })()}
                       <input value={photoAwb} onChange={(e) => setPhotoAwb(e.target.value)} placeholder="DC number or AWB" className="rounded-lg border border-[#E6E2D8] bg-white px-3 py-2" />
                       <input value={photoCaption} onChange={(e) => setPhotoCaption(e.target.value)} placeholder="Short note (optional)" className="rounded-lg border border-[#E6E2D8] bg-white px-3 py-2" />
                     </div>

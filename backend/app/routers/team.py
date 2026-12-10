@@ -9,7 +9,14 @@ from app.database import get_db
 from app.models import Style, User, Vendor
 from app.routers.styles import serialize_style
 from app.schemas import LeaveCoverRequest, UserCreate, UserUpdate
-from app.services.auth import get_current_user, hash_password, require_manager_or_owner, require_owner
+from app.services.auth import (
+    ensure_user_access,
+    get_accessible_user_ids,
+    get_current_user,
+    hash_password,
+    require_manager_or_owner,
+    require_owner,
+)
 from app.services.escalation_engine import compute_lag_hours, is_checkpoint_unlocked_dag, parse_target_datetime
 
 router = APIRouter(prefix="/api/team", tags=["team"])
@@ -115,9 +122,12 @@ def list_team(
 ):
     """Fast O(N) team roster (< 30ms even with 300+ active styles — zero N+1 serialization!)."""
     now = datetime.now(timezone.utc)
+    allowed_user_ids = get_accessible_user_ids(db, current_user)
     q = db.query(User)
     if not include_inactive:
         q = q.filter(User.active == True)
+    if allowed_user_ids is not None:
+        q = q.filter(User.id.in_(allowed_user_ids))
     users = q.order_by(User.role.asc(), User.name.asc()).all()
     all_users = {u.id: u for u in db.query(User).all()}
 
@@ -186,6 +196,7 @@ def get_person_performance(
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="Team member not found")
+    ensure_user_access(db, current_user, user.id)
 
     now = datetime.now(timezone.utc)
     all_users = {u.id: u for u in db.query(User).all()}
@@ -316,6 +327,9 @@ def update_member(
     u = db.query(User).filter(User.id == user_id).first()
     if not u:
         raise HTTPException(status_code=404, detail="Team member not found")
+    ensure_user_access(db, current_user, u.id)
+    if current_user.role == "manager" and payload.cover_user_id is not None:
+        ensure_user_access(db, current_user, payload.cover_user_id)
     data = payload.model_dump(exclude_unset=True)
     if "password" in data and data["password"]:
         u.password_hash = hash_password(data.pop("password"))
@@ -339,6 +353,9 @@ def set_temporary_leave_cover(
     u = db.query(User).filter(User.id == user_id).first()
     if not u:
         raise HTTPException(status_code=404, detail="Team member not found")
+    ensure_user_access(db, current_user, u.id)
+    if current_user.role == "manager" and payload.cover_user_id is not None:
+        ensure_user_access(db, current_user, payload.cover_user_id)
     if not payload.on_leave_until:
         u.on_leave_until = None
         u.cover_user_id = None
