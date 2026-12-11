@@ -336,6 +336,60 @@ def test_auth_rbac_dag_styles_vendors_and_analytics():
         )
         assert comment_exec.status_code == 200 and comment_exec.json()["ok"] is True
 
+        # 7. Studio Human Voices Catalog, Natural Speech Normalizer & Live Voice WebSocket RBAC/Handshake!
+        from starlette.websockets import WebSocketDisconnect as _WsDisconnect
+        from app.services.jarvis_engine import (
+            _normalize_for_human_speech,
+            build_live_jarvis_config,
+            execute_live_tool_call,
+        )
+
+        voices_res = client.get("/api/jarvis/voices", headers=owner_h)
+        assert voices_res.status_code == 200
+        assert voices_res.json()["default"] == "Algieba"
+        assert len(voices_res.json()["voices"]) >= 5
+        assert client.get("/api/jarvis/voices", headers=priya_h).status_code == 403
+
+        spoken_test = _normalize_for_human_speech("**Woolworth** · ₹6.48 Cr — 11d late · 49,920 pcs")
+        assert "crore rupees" in spoken_test and "11 days" in spoken_test and "pieces" in spoken_test
+        assert "**" not in spoken_test and "·" not in spoken_test
+
+        # Validate LiveConnectConfig Pydantic schema & live async tool executor
+        owner_u = next(u for u in team if u["role"] == "owner")
+        _db2 = _TestSessionLocal()
+        try:
+            from app.models import User as _UserModel
+            db_owner = _db2.query(_UserModel).filter(_UserModel.id == owner_u["id"]).first()
+            live_cfg = build_live_jarvis_config(_db2, db_owner, voice="Sulafat")
+            assert len(live_cfg.tools[0].function_declarations) >= 15
+        finally:
+            _db2.close()
+
+        live_sum, _, _ = execute_live_tool_call(owner_u["id"], "get_factory_summary", {})
+        assert live_sum["active_styles"] >= 5
+        live_mtg_res, live_mtg_acts, _ = execute_live_tool_call(
+            owner_u["id"],
+            "propose_meeting",
+            {"title": "Live Voice Urgent Review", "attendee_names": ["Priya", "Ravi"], "scheduled_time_ist": "in 2 hours"},
+        )
+        assert live_mtg_res["action_card_prepared"] is True
+        assert len(live_mtg_acts) == 1 and live_mtg_acts[0]["type"] == "schedule_meeting"
+
+        # WebSocket RBAC: Manager Priya MUST be rejected (4403), CEO gets clean no_api_key JSON in offline test!
+        priya_tok = priya_h["Authorization"].replace("Bearer ", "")
+        owner_tok = owner_h["Authorization"].replace("Bearer ", "")
+        rejected_priya = False
+        try:
+            with client.websocket_connect(f"/api/jarvis/live?token={priya_tok}") as ws_p:
+                ws_p.receive_json()
+        except Exception:
+            rejected_priya = True
+        assert rejected_priya is True
+
+        with client.websocket_connect(f"/api/jarvis/live?token={owner_tok}&voice=Algieba") as ws_ceo:
+            first_msg = ws_ceo.receive_json()
+            assert first_msg["type"] == "error" and first_msg["code"] == "no_api_key"
+
         # Verify Escalation Sweep generates human-readable durations (never raw '.0h' / '94.3h') and timely Due Soon alerts!
         sweep_res = client.post("/api/notifications/run-sweep", headers=owner_h)
         assert sweep_res.status_code == 200

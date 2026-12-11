@@ -22,8 +22,10 @@ import {
   Mic,
   MicOff,
   PhoneCall,
+  PhoneOff,
   Pin,
   Plus,
+  Radio,
   RefreshCw,
   Send,
   Sparkles,
@@ -45,6 +47,7 @@ import type {
   JarvisSessionSummary,
 } from "@/lib/types";
 import { api, API_BASE } from "@/lib/api";
+import { LiveMicStreamer, LivePcmPlayer } from "@/lib/jarvisLiveAudio";
 
 interface Props {
   ownerName: string;
@@ -57,6 +60,7 @@ interface Props {
 }
 
 type DrawerTab = "chat" | "radar" | "meetings" | "memory";
+type LiveCallState = "idle" | "connecting" | "active";
 
 interface BrowserSpeechRecognition {
   lang: string;
@@ -68,6 +72,16 @@ interface BrowserSpeechRecognition {
   onerror: ((ev: { error: string }) => void) | null;
   onend: (() => void) | null;
 }
+
+const DEFAULT_VOICES = [
+  { id: "Algieba", label: "Algieba · Smooth & Executive" },
+  { id: "Sulafat", label: "Sulafat · Warm & Natural" },
+  { id: "Umbriel", label: "Umbriel · Relaxed & Easy-going" },
+  { id: "Charon", label: "Charon · Calm & Informative" },
+  { id: "Orus", label: "Orus · Firm & Decisive" },
+  { id: "Aoede", label: "Aoede · Breezy & Conversational" },
+  { id: "Kore", label: "Kore · Crisp & Clear" },
+];
 
 const QUICK_PROMPTS = [
   {
@@ -91,6 +105,32 @@ const QUICK_PROMPTS = [
     prompt: "Break down our confirmed order book by buyer and show how much money in INR and foreign currency is tied up in delayed styles.",
   },
 ];
+
+const TOOL_FRIENDLY_NAMES: Record<string, string> = {
+  get_factory_summary: "Checking live factory summary…",
+  search_styles: "Inspecting active styles…",
+  get_style_details: "Reading style timeline & proofs…",
+  get_order_book: "Checking confirmed order book…",
+  get_team_workload: "Reviewing merchandiser workload…",
+  get_vendor_performance: "Checking Tiruppur vendor records…",
+  get_recent_alerts: "Reviewing alert history…",
+  get_shipment_risks_and_ideas: "Scanning shipment-date threats…",
+  list_scheduled_meetings: "Checking scheduled meetings…",
+  propose_call: "Preparing 1-tap Call Bridge card…",
+  propose_meeting: "Preparing Meeting Invite card…",
+  propose_ask_reason_nudge: "Preparing CEO Follow-Up card…",
+  propose_step_comment: "Preparing CEO Step Comment…",
+  propose_reassign_style: "Preparing Reassignment card…",
+  propose_pin_style: "Preparing Pin Style action…",
+  propose_escalation_sweep: "Preparing Escalation Check…",
+  save_executive_memory: "Saving to Executive Memory…",
+};
+
+function fmtCallDuration(secs: number): string {
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
 
 function renderInlineMarkdown(text: string): React.ReactNode[] {
   const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
@@ -186,11 +226,31 @@ export default function JarvisDrawer({
   const [chatError, setChatError] = useState<string | null>(null);
   const [executingActionId, setExecutingActionId] = useState<string | null>(null);
 
-  // Voice Input & Spoken Voice Output state
-  const [autoSpeak, setAutoSpeak] = useState(true);
+  // Voice Persona + Turn-by-Turn Studio Voice (Gemini 3.8 Flash TTS)
+  const [voices, setVoices] = useState(DEFAULT_VOICES);
+  const [selectedVoice, setSelectedVoice] = useState<string>(() => {
+    if (typeof window !== "undefined") {
+      return localStorage.getItem("wiintrack_jarvis_voice") || "Algieba";
+    }
+    return "Algieba";
+  });
+  const [autoSpeak, setAutoSpeak] = useState(false);
   const [listening, setListening] = useState(false);
   const [speakingMsgId, setSpeakingMsgId] = useState<number | null>(null);
+  const [loadingTtsId, setLoadingTtsId] = useState<number | null>(null);
   const [voiceStatus, setVoiceStatus] = useState<string | null>(null);
+
+  // True Real-Time Bidirectional Live Voice Call (Gemini 3.8 Live)
+  const [liveState, setLiveState] = useState<LiveCallState>("idle");
+  const [liveMuted, setLiveMuted] = useState(false);
+  const [liveSeconds, setLiveSeconds] = useState(0);
+  const [micLevel, setMicLevel] = useState(0);
+  const [jarvisSpeaking, setJarvisSpeaking] = useState(false);
+  const [liveToolLabel, setLiveToolLabel] = useState<string | null>(null);
+  const [liveUserTranscript, setLiveUserTranscript] = useState("");
+  const [liveAsstTranscript, setLiveAsstTranscript] = useState("");
+  const [liveActions, setLiveActions] = useState<JarvisActionCard[]>([]);
+  const [liveRefs, setLiveRefs] = useState<JarvisReference[]>([]);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
@@ -199,12 +259,16 @@ export default function JarvisDrawer({
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
+  const wsRef = useRef<WebSocket | null>(null);
+  const micStreamerRef = useRef<LiveMicStreamer | null>(null);
+  const pcmPlayerRef = useRef<LivePcmPlayer | null>(null);
+
   const loadRadar = useCallback(async () => {
     try {
       const r = await api.getJarvisRadar();
       setRadar(r);
     } catch {
-      // Silently ignore if backend is waking up
+      // ignore
     }
   }, []);
 
@@ -235,43 +299,67 @@ export default function JarvisDrawer({
     }
   }, []);
 
-  // Poll zero-token radar on mount & periodically so the CEO orb badge stays live
+  const loadVoices = useCallback(async () => {
+    try {
+      const res = await api.listJarvisVoices();
+      if (res.voices?.length) setVoices(res.voices);
+    } catch {
+      // keep defaults
+    }
+  }, []);
+
   useEffect(() => {
     loadRadar();
     const timer = setInterval(loadRadar, 90_000);
     return () => clearInterval(timer);
   }, [loadRadar]);
 
-  // Refresh drawer data whenever opened
   useEffect(() => {
     if (open) {
       loadRadar();
       loadSessions();
       loadMeetings();
       loadMemories();
+      loadVoices();
       setTimeout(() => inputRef.current?.focus(), 180);
     }
-  }, [open, loadRadar, loadSessions, loadMeetings, loadMemories]);
+  }, [open, loadRadar, loadSessions, loadMeetings, loadMemories, loadVoices]);
 
-  // Cmd+J / Ctrl+J global shortcut for Jarvis
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      localStorage.setItem("wiintrack_jarvis_voice", selectedVoice);
+    }
+  }, [selectedVoice]);
+
+  // Call duration timer
+  useEffect(() => {
+    if (liveState !== "active") {
+      setLiveSeconds(0);
+      return;
+    }
+    const id = setInterval(() => setLiveSeconds((s) => s + 1), 1000);
+    return () => clearInterval(id);
+  }, [liveState]);
+
+  // Cmd+J / Ctrl+J global shortcut
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "j") {
         e.preventDefault();
         setOpen((v) => !v);
-      } else if (e.key === "Escape" && open) {
+      } else if (e.key === "Escape" && open && liveState === "idle") {
         setOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open]);
+  }, [open, liveState]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, sending]);
+  }, [messages, sending, liveAsstTranscript, liveUserTranscript, liveActions]);
 
-  // Stop any playing voice audio cleanly
+  // Stop turn-by-turn TTS audio cleanly
   const stopSpeaking = useCallback(() => {
     if (audioRef.current) {
       try {
@@ -286,49 +374,224 @@ export default function JarvisDrawer({
       URL.revokeObjectURL(audioUrlRef.current);
       audioUrlRef.current = null;
     }
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+    setSpeakingMsgId(null);
+    setLoadingTtsId(null);
+  }, []);
+
+  // End Live Voice Call cleanly (releases mic, speaker, and WebSocket)
+  const endLiveCall = useCallback(() => {
+    if (wsRef.current) {
       try {
-        window.speechSynthesis.cancel();
+        if (wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: "end" }));
+        }
+        wsRef.current.close();
       } catch {
         // ignore
       }
+      wsRef.current = null;
     }
-    setSpeakingMsgId(null);
-  }, []);
+    if (micStreamerRef.current) {
+      micStreamerRef.current.stop();
+      micStreamerRef.current = null;
+    }
+    if (pcmPlayerRef.current) {
+      pcmPlayerRef.current.close();
+      pcmPlayerRef.current = null;
+    }
+    setLiveState("idle");
+    setLiveMuted(false);
+    setMicLevel(0);
+    setJarvisSpeaking(false);
+    setLiveToolLabel(null);
+    setLiveUserTranscript("");
+    setLiveAsstTranscript("");
+    setLiveActions([]);
+    setLiveRefs([]);
+    loadSessions();
+    loadRadar();
+  }, [loadRadar, loadSessions]);
 
   useEffect(() => {
     return () => {
       stopSpeaking();
+      endLiveCall();
       try {
         recognitionRef.current?.stop();
       } catch {
         // ignore
       }
     };
-  }, [stopSpeaking]);
+  }, [stopSpeaking, endLiveCall]);
 
-  // Spoken Jarvis reply (Gemini 3.8 Flash-Lite TTS with graceful browser speechSynthesis fallback)
+  // Start Real-Time Bidirectional Live Voice Call (Gemini 3.8 Live)
+  const startLiveCall = useCallback(async () => {
+    if (liveState !== "idle") return;
+    stopSpeaking();
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      // ignore
+    }
+    setListening(false);
+    setChatError(null);
+    setVoiceStatus(null);
+    setTab("chat");
+    setLiveState("connecting");
+    setLiveMuted(false);
+    setLiveUserTranscript("");
+    setLiveAsstTranscript("");
+    setLiveActions([]);
+    setLiveRefs([]);
+    setLiveToolLabel(null);
+
+    const player = new LivePcmPlayer((sp) => setJarvisSpeaking(sp));
+    pcmPlayerRef.current = player;
+
+    const mic = new LiveMicStreamer();
+    micStreamerRef.current = mic;
+
+    try {
+      // Request microphone first so permission dialog happens immediately on user gesture
+      await mic.start(
+        (b64Pcm16) => {
+          const ws = wsRef.current;
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "audio", data: b64Pcm16 }));
+          }
+        },
+        (lvl) => setMicLevel(lvl)
+      );
+    } catch (err) {
+      endLiveCall();
+      setChatError(
+        err instanceof Error
+          ? `Microphone required for Live Voice Call: ${err.message}`
+          : "Could not access microphone for Live Voice Call."
+      );
+      return;
+    }
+
+    const url = api.jarvisLiveWsUrl(selectedVoice, activeSessionId);
+    const ws = new WebSocket(url);
+    wsRef.current = ws;
+
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        switch (msg.type) {
+          case "ready":
+            setLiveState("active");
+            if (msg.session_id) setActiveSessionId(Number(msg.session_id));
+            break;
+          case "audio":
+            if (msg.data) pcmPlayerRef.current?.enqueueBase64Pcm24k(msg.data);
+            break;
+          case "interrupted":
+            pcmPlayerRef.current?.interrupt();
+            break;
+          case "input_transcript":
+            if (msg.text) setLiveUserTranscript((prev) => `${prev}${msg.text}`);
+            break;
+          case "output_transcript":
+            if (msg.text) setLiveAsstTranscript((prev) => `${prev}${msg.text}`);
+            break;
+          case "tool_activity":
+            if (msg.status === "running") {
+              setLiveToolLabel(TOOL_FRIENDLY_NAMES[msg.tool] || `Checking ${msg.tool}…`);
+            } else {
+              setLiveToolLabel(null);
+            }
+            break;
+          case "action_cards":
+            if (Array.isArray(msg.actions) && msg.actions.length > 0) {
+              setLiveActions((prev) => [...prev, ...msg.actions]);
+            }
+            if (Array.isArray(msg.references) && msg.references.length > 0) {
+              setLiveRefs((prev) => {
+                const next = [...prev];
+                for (const r of msg.references) {
+                  if (!next.some((x) => x.kind === r.kind && String(x.id) === String(r.id))) {
+                    next.push(r);
+                  }
+                }
+                return next;
+              });
+            }
+            break;
+          case "turn_complete": {
+            const appended: JarvisMessageItem[] = [];
+            if (msg.user_message) appended.push(msg.user_message);
+            if (msg.assistant_message) appended.push(msg.assistant_message);
+            if (appended.length > 0) {
+              setMessages((prev) => [...prev, ...appended]);
+            }
+            setLiveUserTranscript("");
+            setLiveAsstTranscript("");
+            setLiveActions([]);
+            setLiveRefs([]);
+            setLiveToolLabel(null);
+            loadSessions();
+            loadRadar();
+            loadMemories();
+            break;
+          }
+          case "error":
+            setChatError(msg.message || "Live Voice Call error.");
+            endLiveCall();
+            break;
+        }
+      } catch {
+        // ignore malformed packet
+      }
+    };
+
+    ws.onerror = () => {
+      setChatError("Could not reach Jarvis Live Voice server. Verify your Gemini API key in Settings and retry.");
+      endLiveCall();
+    };
+
+    ws.onclose = (ev) => {
+      if (wsRef.current === ws) {
+        if (ev.code === 4403) {
+          setChatError("Live Voice Call is restricted to the CEO account.");
+        } else if (ev.code === 4401) {
+          setChatError("Session expired — please sign in again.");
+        }
+        endLiveCall();
+      }
+    };
+  }, [activeSessionId, endLiveCall, liveState, loadMemories, loadRadar, loadSessions, selectedVoice, stopSpeaking]);
+
+  const toggleLiveMute = () => {
+    const next = !liveMuted;
+    setLiveMuted(next);
+    micStreamerRef.current?.setMuted(next);
+    if (next && wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: "audio_end" }));
+    }
+  };
+
+  // Studio-Grade Human Spoken Reply via Flagship Gemini 3.8 Flash TTS (NEVER silent Windows robot!)
   const speakMessage = useCallback(
     async (msgId: number, rawText: string) => {
-      if (speakingMsgId === msgId) {
+      if (speakingMsgId === msgId || loadingTtsId === msgId) {
         stopSpeaking();
         return;
       }
       stopSpeaking();
-      const plain = (rawText || "")
-        .replace(/[*_`#>]+/g, "")
-        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-        .replace(/\s+/g, " ")
-        .trim();
-      if (!plain) return;
+      if (!rawText?.trim()) return;
 
-      setSpeakingMsgId(msgId);
+      setLoadingTtsId(msgId);
+      setVoiceStatus(null);
       try {
-        const blob = await api.jarvisSpeakBlob(plain);
+        const blob = await api.jarvisSpeakBlob(rawText, selectedVoice);
         const url = URL.createObjectURL(blob);
         audioUrlRef.current = url;
         const audio = new Audio(url);
         audioRef.current = audio;
+        setLoadingTtsId(null);
+        setSpeakingMsgId(msgId);
         audio.onended = () => {
           setSpeakingMsgId(null);
           if (audioUrlRef.current) {
@@ -340,40 +603,37 @@ export default function JarvisDrawer({
           setSpeakingMsgId(null);
         };
         await audio.play();
-      } catch {
-        // Fallback cleanly to browser Web Speech Synthesis so spoken voice always works!
-        if (typeof window !== "undefined" && "speechSynthesis" in window) {
-          try {
-            const utter = new SpeechSynthesisUtterance(plain.slice(0, 800));
-            utter.lang = "en-IN";
-            utter.rate = 1.04;
-            const voices = window.speechSynthesis.getVoices();
-            const preferred =
-              voices.find((v) => /en-(IN|GB|US)/i.test(v.lang) && /Daniel|Google UK English Male|Rishi|Samantha|Google/i.test(v.name)) ||
-              voices.find((v) => v.lang.toLowerCase().startsWith("en"));
-            if (preferred) utter.voice = preferred;
-            utter.onend = () => setSpeakingMsgId(null);
-            utter.onerror = () => setSpeakingMsgId(null);
-            window.speechSynthesis.speak(utter);
-          } catch {
-            setSpeakingMsgId(null);
-          }
-        } else {
-          setSpeakingMsgId(null);
-        }
+      } catch (err) {
+        setLoadingTtsId(null);
+        setSpeakingMsgId(null);
+        const detail = err instanceof Error ? err.message : "Studio Voice unavailable";
+        setVoiceStatus(
+          detail.toLowerCase().includes("api key")
+            ? "Studio Voice needs your Gemini API key saved in Settings → FX, Email & APIs."
+            : `Studio Voice unavailable right now (${detail}).`
+        );
+        setTimeout(() => setVoiceStatus(null), 5500);
       }
     },
-    [speakingMsgId, stopSpeaking]
+    [loadingTtsId, selectedVoice, speakingMsgId, stopSpeaking]
   );
 
   const sendMessage = useCallback(
     async (textOverride?: string) => {
       const text = (textOverride !== undefined ? textOverride : input).trim();
       if (!text || sending) return;
+      if (textOverride === undefined) setInput("");
+
+      // If CEO is currently inside an active Live Voice Call, inject text directly into the live call!
+      if (liveState === "active" && wsRef.current?.readyState === WebSocket.OPEN) {
+        setLiveUserTranscript((prev) => (prev ? `${prev} ${text}` : text));
+        wsRef.current.send(JSON.stringify({ type: "text", text }));
+        return;
+      }
+
       stopSpeaking();
       setChatError(null);
       setTab("chat");
-      if (textOverride === undefined) setInput("");
 
       const tempUserMsg: JarvisMessageItem = {
         id: -Date.now(),
@@ -395,7 +655,7 @@ export default function JarvisDrawer({
         if (res.message.tools_used?.includes("save_executive_memory")) {
           loadMemories();
         }
-        if (autoSpeak && res.message.content) {
+        if (autoSpeak && res.message.content && res.model_used !== "offline_fallback") {
           speakMessage(res.message.id, res.message.content);
         }
       } catch (err) {
@@ -404,11 +664,12 @@ export default function JarvisDrawer({
         setSending(false);
       }
     },
-    [activeSessionId, autoSpeak, input, loadMemories, loadRadar, loadSessions, sending, speakMessage, stopSpeaking]
+    [activeSessionId, autoSpeak, input, liveState, loadMemories, loadRadar, loadSessions, sending, speakMessage, stopSpeaking]
   );
 
-  // Voice Input via Web Speech API (en-IN)
-  const toggleVoiceInput = () => {
+  // Quick single-turn Voice Dictation (for typing mode when Live Call is off)
+  const toggleVoiceDictation = () => {
+    if (liveState !== "idle") return;
     if (listening) {
       try {
         recognitionRef.current?.stop();
@@ -426,7 +687,7 @@ export default function JarvisDrawer({
     };
     const SpeechRec = w.SpeechRecognition || w.webkitSpeechRecognition;
     if (!SpeechRec) {
-      setVoiceStatus("Voice microphone requires Chrome, Edge, or Safari.");
+      setVoiceStatus("Voice dictation requires Chrome, Edge, or Safari — or tap Live Call above!");
       setTimeout(() => setVoiceStatus(null), 4000);
       return;
     }
@@ -436,7 +697,7 @@ export default function JarvisDrawer({
     rec.interimResults = true;
     rec.continuous = false;
     transcriptRef.current = "";
-    setVoiceStatus("Listening… speak your command to Jarvis");
+    setVoiceStatus("Dictating… speak your message (or tap Live Call above for real-time voice)");
     setListening(true);
 
     rec.onresult = (ev) => {
@@ -490,6 +751,7 @@ export default function JarvisDrawer({
 
   const startNewChat = () => {
     stopSpeaking();
+    if (liveState !== "idle") endLiveCall();
     setActiveSessionId(null);
     setMessages([]);
     setChatError(null);
@@ -508,32 +770,36 @@ export default function JarvisDrawer({
     loadSessions();
   };
 
-  const handleExecuteAction = async (msgId: number, action: JarvisActionCard) => {
+  const handleExecuteAction = async (msgId: number | null, action: JarvisActionCard) => {
     setExecutingActionId(action.id);
     try {
       const res = await api.executeJarvisAction({
-        message_id: msgId > 0 ? msgId : undefined,
+        message_id: msgId && msgId > 0 ? msgId : undefined,
         action_id: action.id,
         action_type: action.type,
         payload: action.payload || {},
       });
-      setMessages((prev) =>
-        prev.map((m) => {
-          if (m.id !== msgId) return m;
-          return {
-            ...m,
-            proposed_actions: m.proposed_actions.map((a) =>
-              a.id === action.id ? { ...a, status: res.ok ? "executed" : "failed", result: res } : a
-            ),
-          };
-        })
-      );
+      if (msgId === null) {
+        setLiveActions((prev) =>
+          prev.map((a) => (a.id === action.id ? { ...a, status: res.ok ? "executed" : "failed", result: res } : a))
+        );
+      } else {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id !== msgId
+              ? m
+              : {
+                  ...m,
+                  proposed_actions: m.proposed_actions.map((a) =>
+                    a.id === action.id ? { ...a, status: res.ok ? "executed" : "failed", result: res } : a
+                  ),
+                }
+          )
+        );
+      }
       loadRadar();
       loadMeetings();
       onRefreshParent();
-      if (res.ok && action.type === "initiate_call" && res.tel_url && res.mode !== "live") {
-        // Do not hijack desktop tab automatically — clear Dial Now & WhatsApp buttons are rendered right on the card!
-      }
     } catch (err) {
       setChatError(err instanceof Error ? err.message : "Action execution failed.");
     } finally {
@@ -541,7 +807,11 @@ export default function JarvisDrawer({
     }
   };
 
-  const handleDismissAction = (msgId: number, actionId: string) => {
+  const handleDismissAction = (msgId: number | null, actionId: string) => {
+    if (msgId === null) {
+      setLiveActions((prev) => prev.map((a) => (a.id === actionId ? { ...a, status: "dismissed" } : a)));
+      return;
+    }
     setMessages((prev) =>
       prev.map((m) =>
         m.id !== msgId
@@ -557,16 +827,16 @@ export default function JarvisDrawer({
   const handleJumpReference = (ref: JarvisReference) => {
     if (ref.kind === "style" && ref.id) {
       onOpenStyle(Number(ref.id));
-      setOpen(false);
+      if (liveState === "idle") setOpen(false);
     } else if (ref.kind === "buyer") {
       onOpenBuyer(String(ref.id || ref.label), null);
-      setOpen(false);
+      if (liveState === "idle") setOpen(false);
     } else if (ref.kind === "vendor" && ref.id) {
       onOpenVendor(Number(ref.id));
-      setOpen(false);
+      if (liveState === "idle") setOpen(false);
     } else if (ref.kind === "user" && ref.id) {
       onOpenPerson(Number(ref.id));
-      setOpen(false);
+      if (liveState === "idle") setOpen(false);
     }
   };
 
@@ -615,8 +885,12 @@ export default function JarvisDrawer({
           }`}
         >
           <span className="relative flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br from-[#F3A85A] via-[#DC5F30] to-[#8C2F12] shadow-inner">
-            <Sparkles className="h-4 w-4 text-white" />
-            {riskCount > 0 && (
+            {liveState === "active" ? (
+              <Radio className="h-4 w-4 animate-pulse text-white" />
+            ) : (
+              <Sparkles className="h-4 w-4 text-white" />
+            )}
+            {riskCount > 0 && liveState === "idle" && (
               <span className="absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#E11D48] px-1 text-[9.5px] font-bold text-white ring-2 ring-[#1A1816]">
                 {riskCount}
               </span>
@@ -626,11 +900,15 @@ export default function JarvisDrawer({
             <div className="flex items-center gap-1.5 text-[12.5px] font-semibold tracking-[-0.01em] text-white">
               Jarvis
               <span className="rounded bg-white/15 px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wider text-[#F7D7A8]">
-                CEO AI
+                {liveState === "active" ? "LIVE" : "CEO AI"}
               </span>
             </div>
             <div className="text-[10px] text-white/70">
-              {riskCount > 0 ? `${riskCount} priority risk${riskCount > 1 ? "s" : ""} · ⌘J` : "Chief of Staff · ⌘J"}
+              {liveState === "active"
+                ? `Voice call · ${fmtCallDuration(liveSeconds)}`
+                : riskCount > 0
+                  ? `${riskCount} priority risk${riskCount > 1 ? "s" : ""} · ⌘J`
+                  : "Chief of Staff · ⌘J"}
             </div>
           </div>
         </button>
@@ -647,7 +925,7 @@ export default function JarvisDrawer({
       {/* Slide-Over Apple Liquid Glass Jarvis Drawer */}
       <aside
         aria-label="Jarvis CEO Assistant"
-        className={`wt-jarvis-drawer fixed bottom-0 right-0 top-0 z-50 flex w-full max-w-[520px] flex-col transition-transform duration-300 ease-out ${
+        className={`wt-jarvis-drawer fixed bottom-0 right-0 top-0 z-50 flex w-full max-w-[530px] flex-col transition-transform duration-300 ease-out ${
           open ? "translate-x-0" : "translate-x-full pointer-events-none"
         }`}
       >
@@ -657,7 +935,11 @@ export default function JarvisDrawer({
             <div className="flex items-center gap-3 min-w-0">
               <div className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-[#262320] via-[#171615] to-[#3B2114] text-[#F5B971] shadow-md ring-1 ring-[#F5C989]/30">
                 <Sparkles className="h-5 w-5" />
-                <span className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-[#34B772] ring-2 ring-white" />
+                <span
+                  className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-white ${
+                    liveState === "active" ? "bg-[#E11D48] animate-pulse" : "bg-[#34B772]"
+                  }`}
+                />
               </div>
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
@@ -677,23 +959,28 @@ export default function JarvisDrawer({
             </div>
 
             <div className="flex items-center gap-1.5">
-              {/* Auto-Speak Voice Reply Toggle */}
-              <button
-                type="button"
-                onClick={() => {
-                  if (autoSpeak) stopSpeaking();
-                  setAutoSpeak((v) => !v);
-                }}
-                title={autoSpeak ? "Spoken Voice Reply ON (click to mute)" : "Spoken Voice Reply OFF (click to enable)"}
-                className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition ${
-                  autoSpeak
-                    ? "border-[#E9C99E] bg-[#FFF8EB] text-[#8E5D0C]"
-                    : "border-[#E5E0D6] bg-white/75 text-[#7A756D] hover:text-[#161514]"
-                }`}
-              >
-                {autoSpeak ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
-                <span className="hidden sm:inline">{autoSpeak ? "Voice On" : "Muted"}</span>
-              </button>
+              {/* Real-Time Live Voice Call Toggle (Gemini 3.8 Live) */}
+              {liveState === "idle" ? (
+                <button
+                  type="button"
+                  onClick={startLiveCall}
+                  title="Start a real-time hands-free voice call with Jarvis (Gemini 3.8 Live)"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-b from-[#2A7F54] to-[#1E6340] px-3 py-1.5 text-[11.5px] font-semibold text-white shadow-sm transition hover:brightness-110"
+                >
+                  <Radio className="h-3.5 w-3.5" />
+                  Live Call
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={endLiveCall}
+                  title="End Live Voice Call"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#C23B35] px-3 py-1.5 text-[11.5px] font-semibold text-white shadow-sm transition hover:bg-[#A72F2A]"
+                >
+                  <PhoneOff className="h-3.5 w-3.5" />
+                  End {liveState === "active" ? fmtCallDuration(liveSeconds) : "…"}
+                </button>
+              )}
 
               {/* New Chat */}
               <button
@@ -705,14 +992,14 @@ export default function JarvisDrawer({
                 <MessageSquarePlus className="h-4 w-4" />
               </button>
 
-              {/* Close */}
+              {/* Close (keeps Live Call running if active!) */}
               <button
                 type="button"
                 onClick={() => {
                   stopSpeaking();
                   setOpen(false);
                 }}
-                title="Close Jarvis (Esc)"
+                title="Minimize Jarvis (Esc)"
                 className="rounded-xl border border-[#E5E0D6] bg-white/75 p-1.5 text-[#57534E] hover:bg-white hover:text-[#161514]"
               >
                 <X className="h-4 w-4" />
@@ -777,46 +1064,208 @@ export default function JarvisDrawer({
         </div>
 
         {/* ================================================================ */}
-        {/* TAB 1: EXECUTIVE CHAT + VOICE + 1-TAP ACTION CARDS               */}
+        {/* TAB 1: EXECUTIVE CHAT + LIVE VOICE CALL + 1-TAP ACTION CARDS     */}
         {/* ================================================================ */}
         {tab === "chat" && (
           <div className="flex min-h-0 flex-1 flex-col">
-            {/* Compact Session Switcher Bar */}
-            {sessions.length > 0 && (
-              <div className="relative flex items-center justify-between border-b border-[#ECE8DF] bg-white/45 px-5 py-2 text-[11px]">
+            {/* Compact Voice Persona + Session History Strip */}
+            <div className="relative flex flex-wrap items-center justify-between gap-2 border-b border-[#ECE8DF] bg-white/50 px-5 py-2 text-[11px]">
+              <div className="flex items-center gap-2 min-w-0">
                 <button
                   type="button"
                   onClick={() => setShowSessionsMenu((v) => !v)}
                   className="inline-flex items-center gap-1.5 font-medium text-[#5B5852] hover:text-[#161514]"
                 >
                   <History className="h-3.5 w-3.5 text-[#8C8880]" />
-                  <span className="max-w-[280px] truncate">
+                  <span className="max-w-[140px] truncate">
                     {activeSessionId
-                      ? sessions.find((s) => s.id === activeSessionId)?.title || "Active conversation"
-                      : `Recent conversations (${sessions.length})`}
+                      ? sessions.find((s) => s.id === activeSessionId)?.title || "Active chat"
+                      : sessions.length > 0
+                        ? `History (${sessions.length})`
+                        : "New chat"}
                   </span>
                 </button>
-                <span className="text-[10px] text-[#8C8880]">Stateful memory active</span>
+              </div>
 
-                {showSessionsMenu && (
-                  <div className="absolute left-4 right-4 top-9 z-20 max-h-56 overflow-y-auto rounded-2xl border border-[#E6E2D8] bg-white/96 p-1.5 shadow-xl backdrop-blur-xl">
-                    {sessions.map((s) => (
-                      <div
-                        key={s.id}
-                        onClick={() => openSession(s.id)}
-                        className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs transition ${
-                          activeSessionId === s.id ? "bg-[#FFF3EC] font-semibold text-[#B5471F]" : "hover:bg-[#F6F5F1]"
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={selectedVoice}
+                  disabled={liveState !== "idle"}
+                  onChange={(e) => setSelectedVoice(e.target.value)}
+                  title="Choose Jarvis Studio Human Voice (used for both Live Call & Listen)"
+                  className="rounded-lg border border-[#E5E0D6] bg-white/90 px-2 py-1 text-[10.5px] font-medium text-[#2B2926] disabled:opacity-50"
+                >
+                  {voices.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (autoSpeak) stopSpeaking();
+                    setAutoSpeak((v) => !v);
+                  }}
+                  title={autoSpeak ? "Auto-read text replies with Gemini Studio Voice ON" : "Auto-read text replies OFF"}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10.5px] font-semibold transition ${
+                    autoSpeak
+                      ? "border-[#E9C99E] bg-[#FFF8EB] text-[#8E5D0C]"
+                      : "border-[#E5E0D6] bg-white/80 text-[#7A756D] hover:text-[#161514]"
+                  }`}
+                >
+                  {autoSpeak ? <Volume2 className="h-3 w-3" /> : <VolumeX className="h-3 w-3" />}
+                  {autoSpeak ? "Auto" : "Manual"}
+                </button>
+              </div>
+
+              {showSessionsMenu && sessions.length > 0 && (
+                <div className="absolute left-4 right-4 top-9 z-20 max-h-56 overflow-y-auto rounded-2xl border border-[#E6E2D8] bg-white/96 p-1.5 shadow-xl backdrop-blur-xl">
+                  {sessions.map((s) => (
+                    <div
+                      key={s.id}
+                      onClick={() => openSession(s.id)}
+                      className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs transition ${
+                        activeSessionId === s.id ? "bg-[#FFF3EC] font-semibold text-[#B5471F]" : "hover:bg-[#F6F5F1]"
+                      }`}
+                    >
+                      <span className="truncate">{s.title}</span>
+                      <button
+                        type="button"
+                        onClick={(e) => handleDeleteSession(s.id, e)}
+                        className="shrink-0 rounded p-1 text-[#A29D94] hover:bg-[#FBF1F0] hover:text-[#B84A45]"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* ============================================================ */}
+            {/* ACTIVE LIVE VOICE CALL STAGE (GEMINI 3.8 LIVE)               */}
+            {/* ============================================================ */}
+            {liveState !== "idle" && (
+              <div className="shrink-0 border-b border-[#E5DEC9] bg-gradient-to-br from-[#1C1A18] via-[#171615] to-[#2B1B12] px-5 py-4 text-white shadow-inner">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3.5">
+                    {/* Animated Stark Voice Core */}
+                    <div className="relative flex h-12 w-12 items-center justify-center">
+                      <span
+                        className="absolute inset-0 rounded-full transition-transform duration-150"
+                        style={{
+                          transform: `scale(${jarvisSpeaking ? 1.24 : 1 + micLevel * 0.45})`,
+                          background: jarvisSpeaking
+                            ? "radial-gradient(circle, rgba(245,185,113,0.45) 0%, rgba(220,95,48,0.12) 70%)"
+                            : "radial-gradient(circle, rgba(52,183,114,0.42) 0%, rgba(52,183,114,0.08) 70%)",
+                        }}
+                      />
+                      <span
+                        className={`relative flex h-9 w-9 items-center justify-center rounded-full shadow-lg ${
+                          jarvisSpeaking
+                            ? "bg-gradient-to-br from-[#F6C27A] via-[#DC5F30] to-[#983415]"
+                            : liveMuted
+                              ? "bg-[#3A3734]"
+                              : "bg-gradient-to-br from-[#4FD48D] to-[#238350]"
                         }`}
                       >
-                        <span className="truncate">{s.title}</span>
-                        <button
-                          type="button"
-                          onClick={(e) => handleDeleteSession(s.id, e)}
-                          className="shrink-0 rounded p-1 text-[#A29D94] hover:bg-[#FBF1F0] hover:text-[#B84A45]"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
+                        {liveMuted ? <MicOff className="h-4 w-4 text-white/80" /> : <Radio className="h-4 w-4 text-white" />}
+                      </span>
+                    </div>
+
+                    <div>
+                      <div className="flex items-center gap-2 text-[13px] font-bold tracking-[-0.01em]">
+                        {liveState === "connecting"
+                          ? "Connecting Live Voice…"
+                          : jarvisSpeaking
+                            ? "Jarvis is speaking"
+                            : liveMuted
+                              ? "Microphone muted"
+                              : "Listening — speak naturally"}
+                        <span className="rounded-full bg-white/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#F7D7A8]">
+                          {fmtCallDuration(liveSeconds)}
+                        </span>
                       </div>
+                      <div className="mt-0.5 text-[11px] text-white/70">
+                        {liveToolLabel
+                          ? liveToolLabel
+                          : jarvisSpeaking
+                            ? "Speak anytime to interrupt naturally · Gemini 3.8 Live"
+                            : `Human voice: ${selectedVoice} · Hands-free bidirectional audio`}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Live Call Controls */}
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={toggleLiveMute}
+                      title={liveMuted ? "Unmute microphone" : "Mute microphone"}
+                      className={`flex h-9 w-9 items-center justify-center rounded-xl border transition ${
+                        liveMuted
+                          ? "border-[#E6A34B]/60 bg-[#E6A34B]/20 text-[#F7CA82]"
+                          : "border-white/15 bg-white/10 text-white hover:bg-white/20"
+                      }`}
+                    >
+                      {liveMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={endLiveCall}
+                      title="End Live Voice Call"
+                      className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#C23B35] text-white hover:bg-[#A62D27]"
+                    >
+                      <PhoneOff className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Live Rolling Transcript Strip */}
+                {(liveUserTranscript || liveAsstTranscript) && (
+                  <div className="mt-3 space-y-1 rounded-xl border border-white/10 bg-white/6 px-3 py-2 text-[11.5px] leading-relaxed">
+                    {liveUserTranscript && (
+                      <div className="text-white/75">
+                        <span className="font-semibold text-[#6FE3A4]">You: </span>
+                        {liveUserTranscript}
+                      </div>
+                    )}
+                    {liveAsstTranscript && (
+                      <div className="text-white">
+                        <span className="font-semibold text-[#F6C27A]">Jarvis: </span>
+                        {liveAsstTranscript}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Instant 1-Tap Action Cards & Chips Triggered Mid-Call */}
+                {(liveActions.length > 0 || liveRefs.length > 0) && (
+                  <div className="mt-3 space-y-2 text-[#161514]">
+                    {liveRefs.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {liveRefs.slice(0, 5).map((r, idx) => (
+                          <button
+                            key={`live-ref-${idx}`}
+                            type="button"
+                            onClick={() => handleJumpReference(r)}
+                            className="inline-flex items-center gap-1 rounded-full border border-white/20 bg-white/12 px-2.5 py-1 text-[10.5px] font-medium text-white hover:bg-white/22"
+                          >
+                            <span className="max-w-[155px] truncate">{r.label}</span>
+                            <ArrowRight className="h-2.5 w-2.5" />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {liveActions.map((act) => (
+                      <ActionConfirmationCard
+                        key={act.id}
+                        action={act}
+                        busy={executingActionId === act.id}
+                        onConfirm={() => handleExecuteAction(null, act)}
+                        onDismiss={() => handleDismissAction(null, act.id)}
+                      />
                     ))}
                   </div>
                 )}
@@ -825,27 +1274,35 @@ export default function JarvisDrawer({
 
             {/* Chat Messages Scroll Region */}
             <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
-              {messages.length === 0 ? (
+              {messages.length === 0 && liveState === "idle" ? (
                 <div className="space-y-4">
-                  {/* Executive Greeting Hero */}
+                  {/* Executive Greeting Hero with Direct Live Voice Call CTA */}
                   <div className="wt-gold-glass rounded-2xl p-4">
                     <div className="flex items-start gap-3">
                       <div className="wt-gold-icon flex h-9 w-9 shrink-0 items-center justify-center rounded-xl">
                         <Sparkles className="h-4.5 w-4.5" />
                       </div>
-                      <div className="space-y-1">
+                      <div className="space-y-2">
                         <div className="text-[13.5px] font-bold text-[#161514]">
                           At your service, {firstName}.
                         </div>
                         <p className="text-[12px] leading-relaxed text-[#5B5852]">
-                          I operate strictly on live Wiintrack Exports merchandising data — orders, money, managers,
-                          merchandisers, checkpoints, and Tiruppur vendors. Ask by typing or tap the mic to speak.
+                          Start a real-time hands-free voice call with Jarvis (native human voice, instant interruption)
+                          or type any business command below.
                         </p>
+                        <button
+                          type="button"
+                          onClick={startLiveCall}
+                          className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-b from-[#2A7F54] to-[#1E6340] px-3.5 py-2 text-[12px] font-semibold text-white shadow-sm transition hover:brightness-110"
+                        >
+                          <Radio className="h-3.5 w-3.5" />
+                          Start Live Voice Call ({selectedVoice})
+                        </button>
                       </div>
                     </div>
                   </div>
 
-                  {/* Top Proactive Shipment Threat Banner (if any) */}
+                  {/* Top Proactive Shipment Threat Banner */}
                   {radar && radar.alerts.length > 0 && (
                     <div className="rounded-2xl border border-[#F0D4CF] bg-[#FFF8F7]/90 p-3.5 shadow-xs">
                       <div className="flex items-center justify-between gap-2">
@@ -914,17 +1371,24 @@ export default function JarvisDrawer({
                               )}
                             </span>
 
-                            {/* Listen / Stop Spoken Voice Button */}
+                            {/* Studio Human Voice Listen / Stop Button */}
                             <button
                               type="button"
                               onClick={() => speakMessage(msg.id, msg.content)}
                               className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10.5px] font-semibold transition ${
                                 speakingMsgId === msg.id
                                   ? "bg-[#DC5F30] text-white"
-                                  : "bg-[#F5F2EB] text-[#5B5852] hover:bg-[#ECE7DD] hover:text-[#161514]"
+                                  : loadingTtsId === msg.id
+                                    ? "bg-[#FFF3EC] text-[#B5471F]"
+                                    : "bg-[#F5F2EB] text-[#5B5852] hover:bg-[#ECE7DD] hover:text-[#161514]"
                               }`}
                             >
-                              {speakingMsgId === msg.id ? (
+                              {loadingTtsId === msg.id ? (
+                                <>
+                                  <RefreshCw className="h-3 w-3 animate-spin" />
+                                  Voice…
+                                </>
+                              ) : speakingMsgId === msg.id ? (
                                 <>
                                   <Square className="h-2.5 w-2.5 fill-current" />
                                   Stop
@@ -940,7 +1404,7 @@ export default function JarvisDrawer({
 
                           <FormattedJarvisText content={msg.content} />
 
-                          {/* Clickable Deep-Link Chips to Jump Straight Into Wiintrack */}
+                          {/* Clickable Deep-Link Chips */}
                           {msg.references && msg.references.length > 0 && (
                             <div className="mt-3 flex flex-wrap gap-1.5 border-t border-[#F0ECE4] pt-2.5">
                               {msg.references.slice(0, 6).map((r, idx) => (
@@ -1014,22 +1478,36 @@ export default function JarvisDrawer({
               >
                 <button
                   type="button"
-                  onClick={toggleVoiceInput}
-                  title={listening ? "Stop voice listening" : "Speak to Jarvis (Voice Command)"}
+                  onClick={liveState === "idle" ? toggleVoiceDictation : toggleLiveMute}
+                  title={
+                    liveState !== "idle"
+                      ? liveMuted
+                        ? "Unmute Live Call"
+                        : "Mute Live Call"
+                      : listening
+                        ? "Stop dictation"
+                        : "Quick voice dictate (or use Live Call button above for full voice chat)"
+                  }
                   className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border transition ${
-                    listening
-                      ? "border-[#DC5F30] bg-[#DC5F30] text-white shadow-md"
-                      : "border-[#E4DFD5] bg-[#FAF8F4] text-[#5B5852] hover:border-[#DC5F30]/60 hover:text-[#DC5F30]"
+                    listening || (liveState === "active" && !liveMuted)
+                      ? "border-[#2A7F54] bg-[#2A7F54] text-white shadow-md"
+                      : liveMuted
+                        ? "border-[#E6A34B] bg-[#FFF8EB] text-[#9B630B]"
+                        : "border-[#E4DFD5] bg-[#FAF8F4] text-[#5B5852] hover:border-[#DC5F30]/60 hover:text-[#DC5F30]"
                   }`}
                 >
-                  {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                  {listening || liveMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
                 </button>
                 <input
                   ref={inputRef}
                   type="text"
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
-                  placeholder="Ask Jarvis, call staff, or schedule a meeting…"
+                  placeholder={
+                    liveState === "active"
+                      ? "Speak aloud or type a message into the live call…"
+                      : "Ask Jarvis, call staff, or schedule a meeting…"
+                  }
                   className="h-10 flex-1 rounded-xl border border-[#E4DFD5] bg-white px-3.5 text-[13px] text-[#161514] placeholder:text-[#9A958C] focus:border-[#DC5F30] focus:outline-none"
                 />
                 <button
@@ -1211,7 +1689,6 @@ export default function JarvisDrawer({
 
                     {m.agenda && <p className="mt-2 text-[11.5px] text-[#5B5852]">{m.agenda}</p>}
 
-                    {/* Attendees */}
                     <div className="mt-2.5 flex flex-wrap gap-1.5">
                       {m.attendees.map((att) => (
                         <span
@@ -1225,7 +1702,6 @@ export default function JarvisDrawer({
                       ))}
                     </div>
 
-                    {/* Reminder Status + Calendar Actions */}
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#F0ECE4] pt-2.5">
                       <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[#7A756D]">
                         <Bell className="h-3 w-3 text-[#C96442]" />
@@ -1436,7 +1912,6 @@ function ActionConfirmationCard({
             </div>
           )}
 
-          {/* Pending State: 1-Tap Confirm or Dismiss */}
           {action.status === "pending" && (
             <div className="mt-3 flex flex-wrap items-center gap-2">
               <button
@@ -1459,7 +1934,6 @@ function ActionConfirmationCard({
             </div>
           )}
 
-          {/* Executed State: Instant Result + Call/Calendar Buttons */}
           {isDone && action.result && (
             <div className="mt-2.5 space-y-2">
               <div className="text-[11.5px] font-semibold text-[#1F5B3B]">{action.result.message}</div>

@@ -1638,7 +1638,7 @@ def send_due_meeting_reminders(db: Session) -> int:
 # MAIN JARVIS CONVERSATION ORCHESTRATOR (GEMINI INTERACTIONS API)
 # ---------------------------------------------------------------------------
 
-def _build_system_instruction(db: Session, owner: User) -> str:
+def _build_system_instruction(db: Session, owner: User, live_voice: bool = False) -> str:
     memories = (
         db.query(JarvisMemory)
         .filter(JarvisMemory.owner_id == owner.id, JarvisMemory.active == True)
@@ -1652,6 +1652,21 @@ def _build_system_instruction(db: Session, owner: User) -> str:
         else "- No custom CEO standing rules saved yet."
     )
     now_ist_str = _format_ist_human(_utcnow())
+    ceo_first = (owner.name or "Boss").replace(" (Owner)", "").split()[0]
+    voice_guidance = (
+        "\nLIVE VOICE CALL STYLE (CRITICAL):\n"
+        "- You are on a real-time phone-call style voice conversation with the CEO. Sound genuinely human, warm, sharp, and conversational — never robotic, stiff, or like someone reading a spreadsheet.\n"
+        "- Keep each spoken reply tight and natural (2 to 4 flowing sentences unless the CEO asks for a full breakdown).\n"
+        "- Speak numbers naturally in plain English (say 'six point four eight crore rupees', 'eleven days late', 'forty-nine thousand pieces' — never read slashes, pipes, bullets, or symbols aloud).\n"
+        "- When running a live database lookup tool, briefly say something natural like 'Let me check Woolworth for you' or 'Pulling up Ravi's workload right now'.\n"
+        "- Whenever you prepare a 1-tap Call Bridge or Schedule Meeting card via a `propose_*` tool, mention casually that the confirmation card is right on their screen.\n"
+        if live_voice
+        else "\nCONVERSATIONAL HUMAN STYLE:\n"
+        "- Talk like a trusted, intelligent human Chief of Staff speaking directly to "
+        f"{ceo_first} — warm, calm, crisp, and natural (never robotic bullet-list dumps or raw database readouts).\n"
+        "- Lead with a natural spoken takeaway sentence first, then only the essential numbers, names, and your sharp recommendation.\n"
+        "- Avoid cryptic shorthand like '11d' or 'pcs' or pipe separators — write natural human language ('11 days late', '49,920 pieces', '₹6.48 crore') so your replies read smoothly AND sound genuinely human when spoken aloud.\n"
+    )
     return (
         "You are JARVIS, the private executive AI Chief of Staff built exclusively for the CEO of Wiintrack Exports "
         "(a Tiruppur knitted garment export company tracking merchandising pre-production from Step 0 PO/PDM intake "
@@ -1661,7 +1676,7 @@ def _build_system_instruction(db: Session, owner: User) -> str:
         "STRICT OPERATING RULES:\n"
         "1. ECOSYSTEM BOUNDARY: You live strictly inside Wiintrack Exports' business and merchandising operations. "
         "Politely decline unrelated general-knowledge trivia, personal coding, entertainment, or outside web topics — "
-        "remind the CEO you operate strictly on Wiintrack Exports data and operations.\n"
+        "remind the CEO warmly that you focus exclusively on Wiintrack Exports operations.\n"
         "2. ZERO HALLUCINATION — LIVE TOOLS ONLY: Never invent or guess order numbers, money figures, dates, staff counts, "
         "or vendor records. Always call the appropriate live tool (`get_factory_summary`, `search_styles`, `get_style_details`, "
         "`get_order_book`, `get_team_workload`, `get_vendor_performance`, `get_recent_alerts`, `get_shipment_risks_and_ideas`, "
@@ -1670,11 +1685,11 @@ def _build_system_instruction(db: Session, owner: User) -> str:
         "add a step comment, reassign a style, pin a style, or run an escalation check — OR when you spot a serious shipment-date "
         "threat and recommend a meeting or call — call the matching `propose_*` tool so the UI renders a 1-tap Confirm card! "
         "Never claim an external call/meeting/reassignment already happened before the CEO clicks Confirm on the card.\n"
-        "4. PROACTIVE CHIEF-OF-STAFF VOICE: Be sharp, confident, concise, and numbers-first (like Tony Stark's Jarvis for a garment CEO). "
-        "Quote currency cleanly (INR Cr/L + native USD/EUR/GBP when relevant). Proactively flag shipment-date threats, overloaded merchandisers, "
+        "4. PROACTIVE CHIEF-OF-STAFF INSIGHT: Proactively flag shipment-date threats, overloaded merchandisers, "
         "push-off phones, and concrete ideas to speed up Lab Dips, Strike-Offs, Fit Samples, and Test Sample handoffs.\n"
         "5. LONG-TERM MEMORY: If the CEO gives a standing preference, escalation rule, or watchlist directive ('remember that...', "
-        "'always flag...'), call `save_executive_memory` immediately.\n\n"
+        "'always flag...'), call `save_executive_memory` immediately.\n"
+        f"{voice_guidance}\n"
         f"CEO LONG-TERM EXECUTIVE MEMORY:\n{mem_block}\n"
     )
 
@@ -1838,61 +1853,170 @@ def serialize_jarvis_message(msg: JarvisMessage) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# GEMINI 3.8 FLASH-LITE TTS (NATURAL SPOKEN JARVIS VOICE!)
+# HUMAN STUDIO VOICE (GEMINI 3.8 FLASH TTS + GEMINI 3.8 LIVE REAL-TIME VOICE)
 # ---------------------------------------------------------------------------
 
-def synthesize_jarvis_speech(text: str) -> Tuple[bytes, str]:
-    """Converts Jarvis reply text into crisp executive speech WAV via Gemini 3.8 Flash-Lite TTS."""
+JARVIS_VOICES: List[Dict[str, str]] = [
+    {"id": "Algieba", "label": "Algieba · Smooth & Executive"},
+    {"id": "Sulafat", "label": "Sulafat · Warm & Natural"},
+    {"id": "Umbriel", "label": "Umbriel · Relaxed & Easy-going"},
+    {"id": "Charon", "label": "Charon · Calm & Informative"},
+    {"id": "Orus", "label": "Orus · Firm & Decisive"},
+    {"id": "Aoede", "label": "Aoede · Breezy & Conversational"},
+    {"id": "Kore", "label": "Kore · Crisp & Clear"},
+]
+VALID_JARVIS_VOICES = {v["id"] for v in JARVIS_VOICES}
+DEFAULT_JARVIS_VOICE = "Algieba"
+
+
+def _resolve_jarvis_voice(voice: Optional[str]) -> str:
+    v = (voice or "").strip()
+    return v if v in VALID_JARVIS_VOICES else DEFAULT_JARVIS_VOICE
+
+
+def _normalize_for_human_speech(text: str) -> str:
+    """Turns written merchandising summaries into smooth, natural human speech (no robotic symbols/abbreviations)."""
+    s = text or ""
+    # Strip markdown links, headings, bold/italic/code, list bullets
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = re.sub(r"^\s*#{1,4}\s*", "", s, flags=re.MULTILINE)
+    s = re.sub(r"^\s*[-•*]\s+", "", s, flags=re.MULTILINE)
+    s = re.sub(r"[`*_>]+", "", s)
+    # Replace table / divider symbols with natural breathing pauses
+    s = s.replace("·", ", ").replace("—", ", ").replace("–", ", ").replace("|", ", ")
+    # Expand Indian & export currency shorthand into natural spoken English
+    s = re.sub(r"₹\s*([0-9,.]+)\s*Cr\b", r"\1 crore rupees", s, flags=re.IGNORECASE)
+    s = re.sub(r"₹\s*([0-9,.]+)\s*L\b", r"\1 lakh rupees", s, flags=re.IGNORECASE)
+    s = re.sub(r"₹\s*([0-9,.]+)", r"\1 rupees", s)
+    s = re.sub(r"\$\s*([0-9,.]+)\s*USD\b", r"\1 US dollars", s, flags=re.IGNORECASE)
+    s = re.sub(r"\$\s*([0-9,.]+)", r"\1 dollars", s)
+    s = re.sub(r"€\s*([0-9,.]+)\s*EUR\b", r"\1 euros", s, flags=re.IGNORECASE)
+    s = re.sub(r"€\s*([0-9,.]+)", r"\1 euros", s)
+    s = re.sub(r"£\s*([0-9,.]+)\s*GBP\b", r"\1 pounds", s, flags=re.IGNORECASE)
+    s = re.sub(r"£\s*([0-9,.]+)", r"\1 pounds", s)
+    # Expand compact time/quantity abbreviations so voice sounds human, not machinery
+    s = re.sub(r"\b(\d+)\s*d\b", lambda m: f"{m.group(1)} {'day' if m.group(1) == '1' else 'days'}", s)
+    s = re.sub(r"\b(\d+)\s*h\b", lambda m: f"{m.group(1)} {'hour' if m.group(1) == '1' else 'hours'}", s)
+    s = re.sub(r"\bpcs\b", "pieces", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bGmbH\b", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s*,\s*,\s*", ", ", s)
+    # Convert line breaks into sentence pauses
+    s = re.sub(r"\n+", ". ", s)
+    s = re.sub(r"\.\s*\.", ".", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > 1050:
+        cut = s[:1020]
+        s = (cut.rsplit(".", 1)[0] + ".") if "." in cut else cut
+    return s
+
+
+def synthesize_jarvis_speech(text: str, voice: Optional[str] = None) -> Tuple[bytes, str]:
+    """Converts Jarvis reply text into warm, natural human speech WAV via flagship Gemini 3.8 Flash TTS."""
     api_key = get_effective_gemini_api_key()
     if not api_key:
         raise ValueError("Gemini API key is not configured.")
 
-    # Strip markdown symbols so spoken voice sounds natural and clean
-    clean = re.sub(r"[`*_#>]+", "", text or "")
-    clean = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", clean)
-    clean = re.sub(r"\s+", " ", clean).strip()
-    if not clean:
+    spoken = _normalize_for_human_speech(text)
+    if not spoken:
         raise ValueError("No text to speak.")
-    # Keep TTS crisp & snappy (first ~900 chars)
-    if len(clean) > 950:
-        clean = clean[:940].rsplit(".", 1)[0] + "."
 
+    chosen_voice = _resolve_jarvis_voice(voice)
     from google import genai  # type: ignore
 
     client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
-    interaction = client.interactions.create(
-        model="gemini-3.8-flash-lite-tts",
-        input=[
-            {
-                "type": "user_input",
-                "content": [
+    last_err: Optional[Exception] = None
+    for tts_model in ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"):
+        try:
+            interaction = client.interactions.create(
+                model=tts_model,
+                input=[
                     {
-                        "type": "text",
-                        "text": clean,
-                        "annotations": [
+                        "type": "user_input",
+                        "content": [
                             {
-                                "type": "speech_metadata",
-                                "speaker": "Jarvis",
-                                "style": "calm, articulate, confident executive chief-of-staff — crisp, warm, and concise",
+                                "type": "text",
+                                "text": spoken,
+                                "annotations": [
+                                    {
+                                        "type": "speech_metadata",
+                                        "style": (
+                                            "warm, relaxed, natural human executive chief-of-staff having a friendly "
+                                            "one-on-one conversation with the CEO — smooth pacing, natural inflections "
+                                            "and gentle pauses, never robotic or stiff"
+                                        ),
+                                    }
+                                ],
                             }
                         ],
                     }
                 ],
-            }
-        ],
-        response_format={"type": "audio"},
-        generation_config={
-            "speech_config": {
-                "speakers": [
-                    {"speaker": "Jarvis", "voice": "Charon"},
-                ],
-            }
-        },
-        store=False,
+                response_format={"type": "audio"},
+                generation_config={
+                    "speech_config": [
+                        {"voice": chosen_voice},
+                    ]
+                },
+                store=False,
+            )
+            out_audio = getattr(interaction, "output_audio", None)
+            if out_audio and getattr(out_audio, "data", None):
+                wav_bytes = base64.b64decode(out_audio.data)
+                mime = getattr(out_audio, "mime_type", None) or "audio/wav"
+                return wav_bytes, mime
+        except Exception as exc:
+            last_err = exc
+            continue
+    raise RuntimeError(f"Gemini TTS did not return audio data ({last_err}).")
+
+
+def build_live_jarvis_config(db: Session, owner: User, voice: Optional[str] = None):
+    """Builds the Gemini 3.8 Live (`gemini-3.8-live`) LiveConnectConfig with all 17 live Wiintrack DB tools."""
+    from google.genai import types  # type: ignore
+
+    chosen_voice = _resolve_jarvis_voice(voice)
+    fn_decls = [
+        types.FunctionDeclaration(
+            name=t["name"],
+            description=t["description"],
+            behavior="NON_BLOCKING",
+            parameters_json_schema=t["parameters"],
+        )
+        for t in JARVIS_TOOLS
+    ]
+    sys_text = _build_system_instruction(db, owner, live_voice=True)
+    return types.LiveConnectConfig(
+        response_modalities=[types.Modality.AUDIO],
+        speech_config=types.SpeechConfig(
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=chosen_voice)
+            )
+        ),
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+        context_window_compression=types.ContextWindowCompressionConfig(
+            sliding_window=types.SlidingWindow(),
+        ),
+        system_instruction=types.Content(parts=[types.Part(text=sys_text)]),
+        tools=[types.Tool(function_declarations=fn_decls)],
     )
-    out_audio = getattr(interaction, "output_audio", None)
-    if not out_audio or not getattr(out_audio, "data", None):
-        raise RuntimeError("Gemini TTS did not return audio data.")
-    wav_bytes = base64.b64decode(out_audio.data)
-    mime = getattr(out_audio, "mime_type", None) or "audio/wav"
-    return wav_bytes, mime
+
+
+def execute_live_tool_call(
+    owner_id: int,
+    fn_name: str,
+    fn_args: Dict[str, Any],
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Thread-safe live DB tool execution used by the WebSocket Gemini 3.8 Live voice bridge."""
+    from app.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        owner = db.query(User).filter(User.id == owner_id).first()
+        if not owner:
+            return {"error": "Owner not found"}, [], []
+        proposed: List[Dict[str, Any]] = []
+        refs: List[Dict[str, Any]] = []
+        res = _execute_tool(db, owner, fn_name, fn_args or {}, proposed, refs)
+        return res, proposed, refs
+    finally:
+        db.close()

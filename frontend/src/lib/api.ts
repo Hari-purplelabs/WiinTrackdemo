@@ -453,7 +453,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  jarvisSpeakBlob: async (text: string): Promise<Blob> => {
+  listJarvisVoices: () => req<{ default: string; voices: Array<{ id: string; label: string }> }>("/api/jarvis/voices"),
+  jarvisSpeakBlob: async (text: string, voice?: string): Promise<Blob> => {
     const token = getAuthToken();
     const res = await fetch(`${API_BASE}/api/jarvis/speak`, {
       method: "POST",
@@ -461,12 +462,26 @@ export const api = {
         "Content-Type": "application/json",
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text, voice: voice || undefined }),
     });
     if (!res.ok) {
-      throw new ApiError("TTS unavailable", res.status);
+      let detail = "Studio Voice unavailable";
+      try {
+        const j = await res.json();
+        if (j?.detail) detail = String(j.detail);
+      } catch {
+        // ignore
+      }
+      throw new ApiError(detail, res.status);
     }
     return res.blob();
+  },
+  jarvisLiveWsUrl: (voice: string, sessionId?: number | null): string => {
+    const token = getAuthToken() || "";
+    const wsBase = API_BASE.replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
+    const sp = new URLSearchParams({ token, voice });
+    if (sessionId) sp.set("session_id", String(sessionId));
+    return `${wsBase}/api/jarvis/live?${sp.toString()}`;
   },
   listJarvisMemories: () => req<{ memories: JarvisMemoryItem[] }>("/api/jarvis/memories"),
   createJarvisMemory: (content: string, category = "standing_rule") =>
