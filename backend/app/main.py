@@ -31,7 +31,7 @@ from app.routers import (
     team,
     vendors,
 )
-from app.seed import seed_database
+from app.seed import migrate_missing_local_media_to_cloud, seed_database
 from app.services.auth import get_current_user
 from app.services.scheduler import scheduler
 
@@ -43,6 +43,10 @@ async def lifespan(app: FastAPI):
     db = SessionLocal()
     try:
         seed_database(db)
+        try:
+            migrate_missing_local_media_to_cloud(db)
+        except Exception as _mig_exc:
+            print(f"[startup] R2 media backfill skipped: {_mig_exc}")
         from app.models import AppSettings
         from app.routers.settings import sync_gemini_override_from_cfg
 

@@ -774,7 +774,7 @@ def _attach_real_tech_pack_thumbnails(db: Session) -> None:
                         thumb_cache[p_idx] = saved_thumb_url
                 if p_idx in thumb_cache:
                     st.thumbnail_url = thumb_cache[p_idx]
-                    if not st.tech_pack_filename:
+                    if not st.tech_pack_filename or (st.tech_pack_url or "").startswith("/media/tech_packs/"):
                         st.tech_pack_filename = fname
                         st.tech_pack_url = saved_tp_url
         except Exception:
@@ -1638,3 +1638,81 @@ def _seed_rich_tiruppur_portfolio(
         assigned_manager_id=managers[0].id,
         assigned_merchandiser_id=merchs[3].id,
     )
+
+
+def migrate_missing_local_media_to_cloud(db: Session) -> dict:
+    """
+    One-time idempotent backfill: when Cloudflare R2 / S3 cloud storage is active on a database
+    that was previously seeded in local-disk mode, automatically uploads missing garment thumbnails,
+    seeded tech packs, proof photos, and sample PO PDFs into R2 and updates DB URLs to `/media/r2/...`.
+    Runs as a <5ms no-op once all rows point to cloud storage.
+    """
+    from pathlib import Path
+    from app.services.po_factory import generate_style_thumbnail_png
+    from app.services.storage import is_cloud_storage_active
+
+    if not is_cloud_storage_active():
+        return {"skipped": True}
+
+    stale_styles = (
+        db.query(Style)
+        .filter(Style.deleted_at.is_(None), Style.thumbnail_url.like("/media/photos/%"))
+        .all()
+    )
+    stale_photos = (
+        db.query(CheckpointPhoto)
+        .filter(CheckpointPhoto.public_url.like("/media/photos/%"))
+        .all()
+    )
+    stale_pos = (
+        db.query(PurchaseOrder)
+        .filter(
+            PurchaseOrder.deleted_at.is_(None),
+            PurchaseOrder.stored_pdf_path != "",
+            ~PurchaseOrder.stored_pdf_path.like("r2://%"),
+            ~PurchaseOrder.stored_pdf_path.like("demo://%"),
+        )
+        .all()
+    )
+    stale_pos = [p for p in stale_pos if not Path(p.stored_pdf_path or "").is_file()]
+
+    if not stale_styles and not stale_photos and not stale_pos:
+        return {"migrated": 0}
+
+    migrated_styles = 0
+    migrated_photos = 0
+    migrated_pos = 0
+
+    # 1. Re-extract real buyer tech-pack garment sketches straight into R2
+    if stale_styles:
+        _attach_real_tech_pack_thumbnails(db)
+        for st in stale_styles:
+            if (st.thumbnail_url or "").startswith("/media/photos/"):
+                buyer = st.po.buyer_name if st.po else "Wiintrack"
+                st.thumbnail_url = generate_style_thumbnail_png(st.style_name, buyer, st.garment_category or "")
+            migrated_styles += 1
+
+    # 2. Re-upload seeded proof PNGs straight into R2
+    for ph in stale_photos:
+        cp = ph.checkpoint
+        title = (cp.stage_label if cp else "VERIFIED PROOF").upper()[:22]
+        sub = (ph.caption or (cp.remarks if cp else "") or "Wiintrack Merchandising Proof")[:36]
+        png = _generate_sample_proof_png(title, sub, (193, 95, 60))
+        fp, url = save_checkpoint_photo(png, ph.original_filename or f"proof_{ph.id}.png", "image/png")
+        ph.file_path = fp
+        ph.public_url = url
+        ph.file_size_bytes = len(png)
+        migrated_photos += 1
+
+    # 3. Re-upload real sample PO PDFs from sample_pos/ into R2 so PDF viewer & Vision OCR work from cloud
+    for po in stale_pos:
+        fname = (po.source_filename or "").strip()
+        cand = SAMPLE_POS_DIR / fname if fname else None
+        if cand and cand.is_file():
+            stored_path, _ = save_uploaded_pdf(cand.read_bytes(), fname)
+            po.stored_pdf_path = stored_path
+            migrated_pos += 1
+
+    db.commit()
+    release_pdf_memory()
+    return {"styles": migrated_styles, "photos": migrated_photos, "pos": migrated_pos}
