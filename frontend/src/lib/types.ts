@@ -627,7 +627,53 @@ export interface AnalyticsData {
     rejected_shades_count?: number;
     missing_dates_styles?: number;
     vendors_count: number;
+    monthly_capacity_pcs?: number;
   };
+  executive_kpis?: {
+    avg_fob_usd: number;
+    first_pass_approval_pct: number;
+    buyer_aging_48h_count: number;
+    at_risk_value_inr: number;
+    monthly_capacity_pcs: number;
+  };
+  capacity_runway?: Array<{
+    month_key: string;
+    short_label: string;
+    label: string;
+    booked_pcs: number;
+    capacity_pcs: number;
+    utilization_pct: number;
+    open_pcs: number;
+    est_open_revenue_inr: number;
+    buyers: string[];
+  }>;
+  revenue_metrics?: {
+    focus_month_label: string;
+    this_month_inr: number;
+    this_month_pcs: number;
+    this_month_by_currency: Record<string, number>;
+    this_week_inr: number;
+    this_week_pcs: number;
+    fy_total_inr: number;
+    fy_total_pcs: number;
+    fy_by_currency: Record<string, number>;
+    mom_growth_pct: number;
+    monthly_series: Array<{
+      month_key: string;
+      label: string;
+      pieces: number;
+      value_inr: number;
+      by_currency: Record<string, number>;
+    }>;
+    weekly_series: Array<{
+      week_key: string;
+      label: string;
+      pieces: number;
+      value_inr: number;
+      top_buyer: string;
+    }>;
+  };
+  global_routes?: GlobalRouteItem[];
   schedule_health: { on_time: number; late: number; attention: number; waiting: number };
   upcoming_deadlines?: UpcomingDeadlineItem[];
   stage_bottlenecks?: Array<{ stage_key: string; stage_label: string; active_count: number; late_count: number }>;
@@ -1150,6 +1196,71 @@ export interface CeoQuickTaskItem {
   created_at: string | null;
 }
 
+export interface GlobalRouteItem {
+  po_id: number;
+  po_number: string;
+  buyer_name: string;
+  style_name: string;
+  styles_count: number;
+  total_pieces: number;
+  total_value: number;
+  currency: string;
+  value_inr: number;
+  shipment_date: string | null;
+  status: string;
+  forwarder: string;
+  origin_port: string;
+  origin_lat: number;
+  origin_lon: number;
+  dest_country: string;
+  dest_port: string;
+  dest_lat: number;
+  dest_lon: number;
+  transit_days: number;
+  corridor: string;
+  color: string;
+}
+
+export interface CalendarMilestoneItem {
+  date: string;
+  kind: "fit" | "lab" | "fabric" | "ship" | "delay" | string;
+  label: string;
+  stage_key: string;
+  style_id: number | null;
+  style_name: string;
+}
+
+export interface CalendarOrderEvent {
+  po_id: number;
+  po_number: string;
+  buyer_name: string;
+  style_name: string;
+  first_style_id: number | null;
+  styles_count: number;
+  total_pieces: number;
+  total_value: number;
+  currency: string;
+  status: string;
+  start_date: string;
+  end_date: string;
+  health: "green" | "orange" | "red" | "upcoming" | string;
+  late_stages: number;
+  completed_steps: number;
+  total_steps: number;
+  progress_pct: number;
+  buyer_color: string;
+  origin_port: string;
+  dest_port: string;
+  dest_country: string;
+  milestones: CalendarMilestoneItem[];
+}
+
+export interface CalendarFeedData {
+  today: string;
+  year: number;
+  orders: CalendarOrderEvent[];
+}
+
 export interface WaitingExternalItem {
   checkpoint_id: number;
   style_id: number;
@@ -1241,4 +1352,69 @@ export interface MerchandiserHandoverItem {
   briefings: HandoverStyleBriefing[];
   completed_at: string | null;
   created_at: string | null;
+}
+
+export interface GlobalRouteItem {
+  po_id: number;
+  po_number: string;
+  buyer_name: string;
+  style_name: string;
+  styles_count: number;
+  total_pieces: number;
+  total_value: number;
+  currency: string;
+  value_inr: number;
+  shipment_date: string | null;
+  status: string;
+  forwarder: string;
+  origin_port: string;
+  origin_lat: number;
+  origin_lon: number;
+  dest_country: string;
+  dest_port: string;
+  dest_lat: number;
+  dest_lon: number;
+  transit_days: number;
+  corridor: string;
+  color: string;
+}
+
+export interface CalendarMilestoneItem {
+  date: string;
+  kind: "fit" | "lab" | "fabric" | "ship" | "delay" | string;
+  label: string;
+  stage_key: string;
+  style_id: number | null;
+  style_name: string;
+}
+
+export interface CalendarOrderEvent {
+  po_id: number;
+  po_number: string;
+  buyer_name: string;
+  style_name: string;
+  first_style_id: number | null;
+  styles_count: number;
+  total_pieces: number;
+  total_value: number;
+  currency: string;
+  status: string;
+  start_date: string;
+  end_date: string;
+  health: "green" | "orange" | "red" | "upcoming" | string;
+  late_stages: number;
+  completed_steps: number;
+  total_steps: number;
+  progress_pct: number;
+  buyer_color: string;
+  origin_port: string;
+  dest_port: string;
+  dest_country: string;
+  milestones: CalendarMilestoneItem[];
+}
+
+export interface CalendarFeedData {
+  today: string;
+  year: number;
+  orders: CalendarOrderEvent[];
 }

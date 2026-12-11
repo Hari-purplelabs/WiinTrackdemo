@@ -44,6 +44,8 @@ def _serialize_settings(cfg: AppSettings):
     safe_integ["gemini_source"] = eff_source
     if "style_risk_row_tints" not in safe_integ:
         safe_integ["style_risk_row_tints"] = False
+    if "monthly_capacity_pcs" not in safe_integ:
+        safe_integ["monthly_capacity_pcs"] = 500000
 
     return {
         "company_name": cfg.company_name,

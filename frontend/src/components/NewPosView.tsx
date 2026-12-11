@@ -234,6 +234,106 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
   const [addingCustomStage, setAddingCustomStage] = useState(false);
   const [visionScanningPoId, setVisionScanningPoId] = useState<number | null>(null);
 
+  // 3-Way Intake: Tech Pack / Artwork modal (Attach to Existing PO vs. Pre-PO Tech Pack)
+  const [techPackModalOpen, setTechPackModalOpen] = useState(false);
+  const [techPackMode, setTechPackMode] = useState<"attach_existing" | "pre_po">("attach_existing");
+  const [allOrdersForAttach, setAllOrdersForAttach] = useState<PurchaseOrderItem[]>([]);
+  const [attachTargetPoId, setAttachTargetPoId] = useState<number | "">("");
+  const [linkingCommercial, setLinkingCommercial] = useState(false);
+  const [suggestingPoDates, setSuggestingPoDates] = useState(false);
+
+  const openTechPackModal = async () => {
+    setTechPackModalOpen(true);
+    try {
+      const res = await api.listOrders();
+      const nonTech = (res.orders || []).filter(
+        (o) => o.status !== "archived" && o.document_type !== "tech_pack"
+      );
+      setAllOrdersForAttach(nonTech);
+      if (nonTech.length > 0) {
+        setAttachTargetPoId(nonTech[0].id);
+        setTechPackMode("attach_existing");
+      } else {
+        setTechPackMode("pre_po");
+      }
+    } catch {
+      setAllOrdersForAttach([]);
+      setTechPackMode("pre_po");
+    }
+  };
+
+  const handleAttachTechPackFile = async (file: File | null) => {
+    if (!file) return;
+    if (techPackMode === "pre_po" || !attachTargetPoId) {
+      setTechPackModalOpen(false);
+      await handleUpload(file);
+      return;
+    }
+    setUploading(true);
+    setBanner(null);
+    try {
+      const res = await api.linkTechPackToPo(Number(attachTargetPoId), file);
+      setTechPackModalOpen(false);
+      setBanner({
+        kind: "ok",
+        text: `Attached Tech Pack (${res.filename}) to PO ${res.order.po_number} — ${res.styles_updated} style(s) updated.`,
+      });
+      onRefresh();
+    } catch (e) {
+      setBanner({
+        kind: "err",
+        text: `Attach failed: ${String(e).replace(/^ApiError:\s*|^Error:\s*/i, "")}`,
+      });
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleLinkCommercialPo = async (po: PurchaseOrderItem, file: File | null) => {
+    if (!file) return;
+    setLinkingCommercial(true);
+    setBanner(null);
+    try {
+      const res = await api.linkCommercialPoToTechPack(po.id, file);
+      setBanner({
+        kind: "ok",
+        text: `Linked Commercial PO ${res.po_number} (${res.total_pieces.toLocaleString()} pcs) onto this Pre-PO Tech Pack.`,
+      });
+      onRefresh();
+    } catch (e) {
+      setBanner({
+        kind: "err",
+        text: `Link failed: ${String(e).replace(/^ApiError:\s*|^Error:\s*/i, "")}`,
+      });
+    } finally {
+      setLinkingCommercial(false);
+    }
+  };
+
+  const handleSuggestPoDates = async (po: PurchaseOrderItem) => {
+    setSuggestingPoDates(true);
+    setBanner(null);
+    try {
+      const d = getDraft(po);
+      const res = await api.suggestPoDates(po.id);
+      patchDraft(po, {
+        clearImportedDates: false,
+        dates: { ...d.dates, ...res.suggested_dates },
+      });
+      setBanner({
+        kind: "ok",
+        text: `Auto-filled recommended Tiruppur merchandising dates${res.earliest_shipment_date ? ` from handover ${res.earliest_shipment_date}` : ""} — review any date below before approving.`,
+      });
+    } catch (e) {
+      setBanner({
+        kind: "err",
+        text: String(e).replace(/^ApiError:\s*|^Error:\s*/i, ""),
+      });
+    } finally {
+      setSuggestingPoDates(false);
+    }
+  };
+
   const handleRunVisionOcr = async (po: PurchaseOrderItem) => {
     setConfirmRescanPoId(null);
     setVisionScanningPoId(po.id);
@@ -536,6 +636,7 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
         checkpoint_target_dates: d.clearImportedDates ? {} : d.dates,
         preserve_per_style_dates: isMultiStyle && !d.clearImportedDates,
         clear_imported_dates: Boolean(d.clearImportedDates),
+        require_dates_mode: d.clearImportedDates ? "merchandiser_plan_24h" : "strict",
         verified_by_id: ownerId,
       });
       const distinctCount = d.splitMode
@@ -763,12 +864,13 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
             <Calendar className="h-3.5 w-3.5" />
             <span>{importDatesOnUpload ? "Import dates from sheet" : "Skip sheet dates (blank)"}</span>
           </label>
-          <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-gradient-to-b from-[#EE7845] to-[#CE5224] px-4 py-2 text-xs font-semibold text-white shadow-[0_4px_12px_rgba(220,95,48,0.26)] transition hover:brightness-105">
-            <FileUp className="h-4 w-4" />
-            {uploading ? "Extracting..." : "Upload PO / Tech Pack / Excel"}
+          {/* 3 Clear Intake Actions: Commercial PO · Excel Tracker · Tech Pack / Artwork */}
+          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-gradient-to-b from-[#EE7845] to-[#CE5224] px-3.5 py-2 text-xs font-semibold text-white shadow-[0_4px_12px_rgba(220,95,48,0.26)] transition hover:brightness-105">
+            <FileUp className="h-3.5 w-3.5" />
+            {uploading ? "Extracting..." : "Upload Commercial PO"}
             <input
               type="file"
-              accept=".pdf,.xlsx,.xlsm,.csv"
+              accept=".pdf"
               disabled={uploading}
               className="hidden"
               onChange={(e) => {
@@ -777,8 +879,139 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
               }}
             />
           </label>
+          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[#B8D7C4] bg-[#EDF5F0] px-3.5 py-2 text-xs font-semibold text-[#23563B] shadow-2xs transition hover:bg-[#E0EFE6]">
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            Import Excel Tracker
+            <input
+              type="file"
+              accept=".xlsx,.xlsm,.csv"
+              disabled={uploading}
+              className="hidden"
+              onChange={(e) => {
+                handleUpload(e.target.files?.[0] || null);
+                e.target.value = "";
+              }}
+            />
+          </label>
+          <button
+            type="button"
+            disabled={uploading}
+            onClick={openTechPackModal}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#C7D2FE] bg-[#EEF2FF] px-3.5 py-2 text-xs font-semibold text-[#3730A3] shadow-2xs transition hover:bg-[#E0E7FF]"
+          >
+            <FileText className="h-3.5 w-3.5" />
+            Upload Tech Pack / Artwork
+          </button>
         </div>
       </div>
+
+      {/* Tech Pack / Artwork Upload Chooser Modal */}
+      {techPackModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#141413]/45 p-4 backdrop-blur-xs"
+          onClick={() => setTechPackModalOpen(false)}
+        >
+          <div
+            className="wt-card w-full max-w-lg space-y-4 p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-lg font-bold text-[#161514]">Upload Tech Pack or Artwork Pack</h2>
+                <p className="mt-0.5 text-xs text-[#64615B]">
+                  Choose whether this Tech Pack belongs to an existing Commercial PO or is arriving early before the buyer PO.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTechPackModalOpen(false)}
+                className="rounded-xl border border-[#E6E2D8] bg-white p-1.5 text-[#5B5852] hover:text-[#161514]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => setTechPackMode("attach_existing")}
+                className={`rounded-2xl border p-3.5 text-left transition ${
+                  techPackMode === "attach_existing"
+                    ? "border-[#DC5F30] bg-[#FFF5EF] ring-1 ring-[#DC5F30]/30"
+                    : "border-[#E6E2D8] bg-white/80 hover:bg-white"
+                }`}
+              >
+                <div className="text-xs font-bold text-[#161514]">1. Attach to Existing PO</div>
+                <p className="mt-1 text-[11px] leading-relaxed text-[#64615B]">
+                  Links garment flats, measurements, prints &amp; trims directly onto an existing Commercial PO.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setTechPackMode("pre_po")}
+                className={`rounded-2xl border p-3.5 text-left transition ${
+                  techPackMode === "pre_po"
+                    ? "border-[#4338CA] bg-[#EEF2FF] ring-1 ring-[#4338CA]/30"
+                    : "border-[#E6E2D8] bg-white/80 hover:bg-white"
+                }`}
+              >
+                <div className="text-xs font-bold text-[#161514]">2. Pre-PO Tech Pack (Early Sampling)</div>
+                <p className="mt-1 text-[11px] leading-relaxed text-[#64615B]">
+                  Starts Fit / Lab Dip / Strike-Off tracking before prices arrive (requires dates to activate; link Commercial PO later in 1 click).
+                </p>
+              </button>
+            </div>
+
+            {techPackMode === "attach_existing" && (
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-[#5B5852]">Select Target Commercial PO</label>
+                {allOrdersForAttach.length > 0 ? (
+                  <select
+                    value={attachTargetPoId}
+                    onChange={(e) => setAttachTargetPoId(Number(e.target.value))}
+                    className="w-full rounded-xl border border-[#E6E2D8] bg-white px-3 py-2 text-xs font-semibold text-[#161514] outline-none focus:border-[#DC5F30]"
+                  >
+                    {allOrdersForAttach.map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {o.buyer_name} · PO {o.po_number} ({o.styles_count} styles · {o.status === "pending_verification" ? "Pending" : "Active"})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div className="rounded-xl border border-dashed border-[#DFDCD4] p-3 text-xs text-[#8C8880]">
+                    No commercial POs available yet — switch to Pre-PO Tech Pack.
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setTechPackModalOpen(false)}
+                className="rounded-xl border border-[#E6E2D8] bg-white px-4 py-2 text-xs font-semibold text-[#5B5852]"
+              >
+                Cancel
+              </button>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#161514] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#2C2A27]">
+                <FileUp className="h-3.5 w-3.5" />
+                {techPackMode === "attach_existing" ? "Choose Tech Pack PDF & Attach" : "Choose Pre-PO Tech Pack PDF"}
+                <input
+                  type="file"
+                  accept=".pdf"
+                  disabled={uploading || (techPackMode === "attach_existing" && !attachTargetPoId)}
+                  className="hidden"
+                  onChange={(e) => {
+                    handleAttachTechPackFile(e.target.files?.[0] || null);
+                    e.target.value = "";
+                  }}
+                />
+              </label>
+            </div>
+          </div>
+        </div>
+      )}
 
       {showWorkflowGuide && (
         <div className="grid grid-cols-1 gap-3 rounded-2xl border border-[#EAD4C8] bg-[#FFF8F4] p-4 text-xs sm:grid-cols-2">
@@ -1095,6 +1328,22 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
+                    {isOwner && (isNonCommercialDoc || activePo.total_pieces === 0) && (
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-gradient-to-b from-[#EE7845] to-[#CE5224] px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:brightness-105">
+                        <FileUp className="h-3.5 w-3.5" />
+                        {linkingCommercial ? "Linking PO…" : "Link Commercial PO (PDF)"}
+                        <input
+                          type="file"
+                          accept=".pdf"
+                          disabled={linkingCommercial}
+                          className="hidden"
+                          onChange={(e) => {
+                            handleLinkCommercialPo(activePo, e.target.files?.[0] || null);
+                            e.target.value = "";
+                          }}
+                        />
+                      </label>
+                    )}
                     {activePo.has_stored_pdf && (
                       <a
                         href={api.poPdfUrl(activePo.id)}
@@ -2084,29 +2333,42 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                                   : "Uses dates extracted from the PO/sheet below — edit any date or switch to start blank."}
                               </p>
                             </div>
-                            <div className="inline-flex rounded-xl border border-[#E6E2D8] bg-white p-1 text-[11px] font-semibold">
-                              <button
-                                type="button"
-                                onClick={() => patchDraft(activePo, { clearImportedDates: false })}
-                                className={`rounded-lg px-3 py-1.5 transition ${
-                                  !d.clearImportedDates
-                                    ? "bg-[#3F6951] text-white"
-                                    : "text-[#64615B] hover:text-[#161514]"
-                                }`}
-                              >
-                                Keep sheet dates
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => patchDraft(activePo, { clearImportedDates: true })}
-                                className={`rounded-lg px-3 py-1.5 transition ${
-                                  d.clearImportedDates
-                                    ? "bg-[#C25427] text-white"
-                                    : "text-[#64615B] hover:text-[#161514]"
-                                }`}
-                              >
-                                Do NOT import dates (start blank)
-                              </button>
+                            <div className="flex flex-wrap items-center gap-2">
+                              {!d.clearImportedDates && (
+                                <button
+                                  type="button"
+                                  disabled={suggestingPoDates}
+                                  onClick={() => handleSuggestPoDates(activePo)}
+                                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#EAD4C8] bg-[#FFF4EE] px-3 py-1.5 text-[11px] font-semibold text-[#C25427] transition hover:bg-[#FFE6D7] disabled:opacity-50"
+                                >
+                                  <Sparkles className="h-3.5 w-3.5" />
+                                  {suggestingPoDates ? "Calculating…" : "Auto-Fill Recommended Dates"}
+                                </button>
+                              )}
+                              <div className="inline-flex rounded-xl border border-[#E6E2D8] bg-white p-1 text-[11px] font-semibold">
+                                <button
+                                  type="button"
+                                  onClick={() => patchDraft(activePo, { clearImportedDates: false })}
+                                  className={`rounded-lg px-3 py-1.5 transition ${
+                                    !d.clearImportedDates
+                                      ? "bg-[#3F6951] text-white"
+                                      : "text-[#64615B] hover:text-[#161514]"
+                                  }`}
+                                >
+                                  Keep / Fill dates
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => patchDraft(activePo, { clearImportedDates: true })}
+                                  className={`rounded-lg px-3 py-1.5 transition ${
+                                    d.clearImportedDates
+                                      ? "bg-[#C25427] text-white"
+                                      : "text-[#64615B] hover:text-[#161514]"
+                                  }`}
+                                >
+                                  Do NOT import dates (24h Staff Plan)
+                                </button>
+                              </div>
                             </div>
                           </div>
 
@@ -2304,22 +2566,100 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                   </div>
                 </div>
 
-                {/* Final Owner Action Footer */}
-                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#EFECE4] pt-5">
-                  <span className="text-xs text-[#6B6860]">
-                    Approving moves <strong>{activePo.buyer_name} ({activePo.po_number})</strong> into Active Styles, unlocks Phase 1/2 tasks for your staff, and updates Excel.
-                  </span>
-                  {isOwner ? (
-                    <button
-                      onClick={() => handleApprove(activePo)}
-                      className="rounded-xl bg-[#C96442] px-6 py-2.5 text-xs font-semibold text-white transition hover:bg-[#B55333]"
-                    >
-                      Approve PO & Start Tracking
-                    </button>
-                  ) : (
-                    <span className="text-xs font-medium text-[#8A857C]">Waiting for Owner approval</span>
-                  )}
-                </div>
+                {/* Final Owner Action Footer with Mandatory Stage Dates Gate */}
+                {(() => {
+                  const totalStCount = stylesPreview.length || 1;
+                  const stagePopCounts: Record<string, number> = {};
+                  for (const st of stylesPreview) {
+                    for (const sd of st.stage_dates_preview || []) {
+                      if (sd.target_date || sd.sent_at || sd.completed_at) {
+                        stagePopCounts[sd.stage_key] = (stagePopCounts[sd.stage_key] || 0) + 1;
+                      }
+                    }
+                  }
+                  const enabledNonIntake = uniqueCps.filter(
+                    (c) => c.stage_key !== "po_received" && isStageEnabled(c)
+                  );
+                  const missingStages = d.clearImportedDates
+                    ? []
+                    : enabledNonIntake.filter((c) => {
+                        const draftDate = (d.dates[c.stage_key] || "").trim();
+                        if (draftDate) return false;
+                        if (totalStCount > 1) {
+                          return (stagePopCounts[c.stage_key] || 0) < totalStCount;
+                        }
+                        return !(c.target_date || "").trim();
+                      });
+                  const blockedByMissingDates = !d.clearImportedDates && missingStages.length > 0;
+
+                  return (
+                    <div className="space-y-3 border-t border-[#EFECE4] pt-5">
+                      {blockedByMissingDates && (
+                        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#F0D3BE] bg-[#FFF6EE] px-4 py-3 text-xs">
+                          <div className="space-y-0.5">
+                            <div className="flex items-center gap-1.5 font-bold text-[#B5471F]">
+                              <Lock className="h-3.5 w-3.5" />
+                              Stage Deadlines Required Before Activating ({missingStages.length} missing)
+                            </div>
+                            <p className="text-[11px] text-[#7A5038]">
+                              Missing target dates:{" "}
+                              <strong>
+                                {missingStages
+                                  .slice(0, 5)
+                                  .map((m) => m.stage_label)
+                                  .join(", ")}
+                                {missingStages.length > 5 ? ` +${missingStages.length - 5} more` : ""}
+                              </strong>
+                              . Fill them above, click Auto-Fill, or switch to &ldquo;Do NOT import dates (24h Staff Plan)&rdquo;.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={suggestingPoDates}
+                            onClick={() => handleSuggestPoDates(activePo)}
+                            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#DC5F30] px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-[#BE4F24] disabled:opacity-50"
+                          >
+                            <Sparkles className="h-3.5 w-3.5" />
+                            {suggestingPoDates ? "Filling…" : "Auto-Fill Missing Dates"}
+                          </button>
+                        </div>
+                      )}
+
+                      {d.clearImportedDates && (
+                        <div className="rounded-2xl border border-[#C7D2FE] bg-[#EEF2FF]/75 px-4 py-2.5 text-xs text-[#3730A3]">
+                          <strong>Option 2 (24h Merchandiser Date Plan):</strong> Styles activate into the locked Step 0.5 planning gate — each assigned merchandiser enters or clicks <strong>Auto-Suggest Dates</strong> before Step 1 unlocks.
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <span className="text-xs text-[#6B6860]">
+                          Approving moves <strong>{activePo.buyer_name} ({activePo.po_number})</strong> into Active Styles
+                          {isNonCommercialDoc ? " for early sampling (0 ₹ Order Book until Commercial PO is linked)" : ", unlocks merchandising tasks, and syncs to Excel"}.
+                        </span>
+                        {isOwner ? (
+                          <button
+                            type="button"
+                            disabled={blockedByMissingDates}
+                            onClick={() => handleApprove(activePo)}
+                            className={`rounded-xl px-6 py-2.5 text-xs font-semibold text-white transition ${
+                              blockedByMissingDates
+                                ? "cursor-not-allowed bg-[#C6BFB4]"
+                                : d.clearImportedDates
+                                  ? "bg-[#3730A3] hover:bg-[#2E278E]"
+                                  : "bg-[#C96442] hover:bg-[#B55333]"
+                            }`}
+                          >
+                            {d.clearImportedDates
+                              ? "Approve & Assign 24h Date Plan to Merchandiser"
+                              : "Approve PO & Start Tracking"}
+                          </button>
+                        ) : (
+                          <span className="text-xs font-medium text-[#8A857C]">Waiting for Owner approval</span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             );
           })()}

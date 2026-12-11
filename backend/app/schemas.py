@@ -155,6 +155,7 @@ class VerifyPORequest(BaseModel):
     checkpoint_target_dates: Dict[str, Optional[str]] = Field(default_factory=dict)
     preserve_per_style_dates: bool = True
     clear_imported_dates: bool = False
+    require_dates_mode: str = "strict"  # "strict" | "merchandiser_plan_24h" | "legacy"
     verified_by_id: Optional[int] = None
 
 

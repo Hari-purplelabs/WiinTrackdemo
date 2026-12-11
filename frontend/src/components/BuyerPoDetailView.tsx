@@ -11,6 +11,7 @@ import {
   CheckCircle2,
   ExternalLink,
   FileText,
+  FileUp,
   Layers,
   Mail,
   Package,
@@ -21,11 +22,12 @@ import {
   Wallet,
   Wrench,
 } from "lucide-react";
-import type { BuyerDossierData, PurchaseOrderItem } from "@/lib/types";
+import type { BuyerDossierData, GlobalRouteItem, PurchaseOrderItem } from "@/lib/types";
 import { api, mediaUrl } from "@/lib/api";
 import { formatCurrencyBuckets, formatInrCompact, formatMoney } from "@/lib/currency";
 import BuyerLogoBadge from "@/components/BuyerLogoBadge";
 import EntityNotesPanel from "@/components/EntityNotesPanel";
+import ExportGlobe3D from "@/components/ExportGlobe3D";
 
 interface Props {
   buyerName: string;
@@ -33,9 +35,12 @@ interface Props {
   canPin?: boolean;
   currentUserId?: number;
   isOwner?: boolean;
+  globalRoutes?: GlobalRouteItem[];
   backLabel?: string;
   onBack: () => void;
   onOpenStyle: (styleId: number) => void;
+  onOpenGlobe?: (poId?: number | null, buyerName?: string | null) => void;
+  onRefreshParent?: () => void;
 }
 
 function fmtDate(iso?: string | null): string {
@@ -97,14 +102,42 @@ export default function BuyerPoDetailView({
   canPin = false,
   currentUserId,
   isOwner = false,
+  globalRoutes = [],
   backLabel = "Back to Order Book",
   onBack,
   onOpenStyle,
+  onOpenGlobe,
+  onRefreshParent,
 }: Props) {
   const [dossier, setDossier] = useState<BuyerDossierData | null>(null);
   const [selectedPoId, setSelectedPoId] = useState<number | null>(initialPoId);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [linkingPo, setLinkingPo] = useState(false);
+  const [linkNotice, setLinkNotice] = useState("");
+
+  const reloadDossier = async () => {
+    const res = await api.getBuyerDossier(buyerName);
+    setDossier(res);
+  };
+
+  const handleLinkCommercialPo = async (poId: number, file: File | null) => {
+    if (!file) return;
+    setLinkingPo(true);
+    setLinkNotice("");
+    try {
+      const res = await api.linkCommercialPoToTechPack(poId, file);
+      setLinkNotice(
+        `Linked Commercial PO ${res.po_number} (${res.total_pieces.toLocaleString()} pcs) onto this Tech Pack cleanly.`
+      );
+      await reloadDossier();
+      onRefreshParent?.();
+    } catch (e) {
+      setLinkNotice(`Link failed: ${String(e).replace(/^ApiError:\s*|^Error:\s*/i, "")}`);
+    } finally {
+      setLinkingPo(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -289,6 +322,23 @@ export default function BuyerPoDetailView({
         isOwner={isOwner}
       />
 
+      {/* Interactive Buyer Location & Tuticorin -> Buyer Sea Corridor 3D Globe */}
+      {globalRoutes.length > 0 && (
+        <ExportGlobe3D
+          mode="buyer_card"
+          routes={globalRoutes}
+          initialBuyer={dossier.buyer_name}
+          initialPoId={activePo?.id ?? null}
+          onExpand={onOpenGlobe}
+        />
+      )}
+
+      {linkNotice && (
+        <div className="rounded-2xl border border-[#C6DBCC] bg-[#EDF3EE] px-4 py-3 text-xs font-semibold text-[#2E5E42]">
+          {linkNotice}
+        </div>
+      )}
+
       {/* PO Selector Strip (when buyer has multiple POs, or shows active PO card cleanly) */}
       <section className="space-y-2.5">
         <div className="flex items-center justify-between">
@@ -386,18 +436,36 @@ export default function BuyerPoDetailView({
                 </div>
               </div>
 
-              {activePo.has_stored_pdf && (
-                <a
-                  href={api.poPdfUrl(activePo.id)}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#161514] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#DC5F30]"
-                >
-                  <FileText className="h-3.5 w-3.5" />
-                  Open Original Buyer PDF
-                  <ExternalLink className="h-3 w-3" />
-                </a>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {isOwner && (activePo.document_type === "tech_pack" || activePo.total_pieces === 0) && (
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-gradient-to-b from-[#EE7845] to-[#CE5224] px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:brightness-105">
+                    <FileUp className="h-3.5 w-3.5" />
+                    {linkingPo ? "Linking PO…" : "Link Commercial PO (PDF)"}
+                    <input
+                      type="file"
+                      accept=".pdf"
+                      disabled={linkingPo}
+                      className="hidden"
+                      onChange={(e) => {
+                        handleLinkCommercialPo(activePo.id, e.target.files?.[0] || null);
+                        e.target.value = "";
+                      }}
+                    />
+                  </label>
+                )}
+                {activePo.has_stored_pdf && (
+                  <a
+                    href={api.poPdfUrl(activePo.id)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#161514] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#DC5F30]"
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    Open Original Buyer PDF
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                )}
+              </div>
             </div>
 
             {/* Commercial & Logistics Key-Value Grid */}

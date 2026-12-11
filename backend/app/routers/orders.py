@@ -22,6 +22,7 @@ from app.models import (
     PORevision,
     PurchaseOrder,
     Style,
+    SubPurchaseOrder,
     User,
     Vendor,
 )
@@ -46,7 +47,11 @@ from app.services.pdf_repair import (
     PdfPasswordRequiredError,
 )
 from app.services.po_extractor import UnsupportedDocumentError, extract_po_document
-from app.services.po_factory import create_or_revise_po_from_extraction
+from app.services.po_factory import (
+    compute_suggested_plan_dates,
+    create_or_revise_po_from_extraction,
+    default_inputs_readiness,
+)
 from app.services.sheet_sync import export_excel_in_background
 from app.services.storage import has_stored_file, read_stored_file_bytes, save_uploaded_pdf
 from app.services.tech_pack_parsers import (
@@ -1091,6 +1096,31 @@ def verify_and_activate_po(
             else:
                 cp.target_date = cleaned
 
+    # Enforce Mandatory Stage Deadlines Gate (Strict mode blocks activation if enabled stages lack dates;
+    # Option 2 'merchandiser_plan_24h' explicitly allows blank dates and locks execution behind the 24h planning gate!)
+    if payload.require_dates_mode == "strict" and not payload.clear_imported_dates:
+        missing_stage_labels: List[str] = []
+        seen_missing = set()
+        for cp in po.checkpoints:
+            if cp.stage_key == "po_received" or not cp.is_enabled:
+                continue
+            if cp.status in ("not_applicable", "awaiting_details", "approved"):
+                continue
+            if not (cp.target_date and str(cp.target_date).strip()):
+                if cp.stage_label not in seen_missing:
+                    seen_missing.add(cp.stage_label)
+                    missing_stage_labels.append(cp.stage_label)
+        if missing_stage_labels:
+            db.rollback()
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "MISSING_STAGE_DATES",
+                    "message": f"Cannot activate PO until deadline dates are set for {len(missing_stage_labels)} stage(s): {', '.join(missing_stage_labels[:6])}{'...' if len(missing_stage_labels) > 6 else ''}. Click Auto-Fill Recommended Dates or switch to Merchandiser 24h Date Plan.",
+                    "missing_stages": missing_stage_labels,
+                },
+            )
+
     po.status = "active"
     po.needs_ocr = False
     po.verified_by_id = current_user.id
@@ -1101,6 +1131,212 @@ def verify_and_activate_po(
     db.refresh(po)
     background_tasks.add_task(export_excel_in_background)
     return serialize_po(po, db)
+
+
+@router.post("/{po_id}/suggest-dates")
+def suggest_po_stage_dates(
+    po_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_owner),
+):
+    """Computes realistic Tiruppur backward-scheduled dates across all enabled merchandising stages of a PO."""
+    po = (
+        db.query(PurchaseOrder)
+        .options(selectinload(PurchaseOrder.checkpoints))
+        .filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None))
+        .first()
+    )
+    if not po:
+        raise HTTPException(status_code=404, detail="Purchase Order not found")
+    stage_keys = list(dict.fromkeys(c.stage_key for c in po.checkpoints if c.stage_key != "po_received"))
+    suggested = compute_suggested_plan_dates(po.order_date, po.earliest_shipment_date, stage_keys)
+    return {
+        "po_id": po.id,
+        "order_date": po.order_date,
+        "earliest_shipment_date": po.earliest_shipment_date,
+        "suggested_dates": suggested,
+    }
+
+
+@router.post("/{po_id}/link-tech-pack")
+def link_tech_pack_to_po(
+    po_id: int,
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    pdf_password: Optional[str] = Form(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_owner),
+):
+    """Explicitly attaches a Tech Pack / Artwork PDF to an existing Commercial PO and merges specs across its styles."""
+    po = (
+        db.query(PurchaseOrder)
+        .options(selectinload(PurchaseOrder.styles))
+        .filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None))
+        .first()
+    )
+    if not po:
+        raise HTTPException(status_code=404, detail="Purchase Order not found")
+
+    raw_bytes = file.file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    try:
+        clean_bytes, extracted = extract_po_document(
+            raw_bytes,
+            file.filename or "techpack.pdf",
+            pdf_password=pdf_password,
+        )
+    except (PdfPasswordRequiredError, PdfPasswordInvalidError, InvalidPdfDocumentError, UnsupportedDocumentError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    finally:
+        del raw_bytes
+
+    stored_path, _ = save_uploaded_pdf(clean_bytes, file.filename or "techpack.pdf")
+    ext_styles = extracted.get("styles") or []
+    fname = file.filename or "techpack.pdf"
+    po.tech_pack_linked = True
+    po.tech_pack_filename = fname
+    if not po.stored_pdf_path:
+        po.stored_pdf_path = stored_path
+    if extracted.get("size_spec_chart") and not json.loads(po.size_spec_chart_json or "[]"):
+        po.size_spec_chart_json = json.dumps(extracted["size_spec_chart"])
+
+    active_styles = [s for s in po.styles if s.deleted_at is None]
+    merged_count = 0
+    for idx, st in enumerate(active_styles):
+        src = ext_styles[idx] if idx < len(ext_styles) else (ext_styles[0] if ext_styles else {})
+        st.tech_pack_filename = fname
+        if src.get("fabric_description") and (not st.fabric_description or "pending" in st.fabric_description.lower()):
+            st.fabric_description = src["fabric_description"]
+        if src.get("components"):
+            st.components_json = json.dumps(src["components"])
+        if src.get("trims_bom"):
+            st.trims_bom_json = json.dumps(src["trims_bom"])
+        if src.get("compliance_checklist"):
+            st.compliance_checklist_json = json.dumps(src["compliance_checklist"])
+        if src.get("artwork_specs"):
+            st.artwork_specs_json = json.dumps(src["artwork_specs"])
+        if src.get("size_spec_chart"):
+            st.size_spec_chart_json = json.dumps(src["size_spec_chart"])
+        try:
+            ir = default_inputs_readiness(json.loads(st.inputs_readiness_json or "{}"))
+        except Exception:
+            ir = default_inputs_readiness()
+        ir["pdm"] = {"status": "recd", "note": f"Linked from {fname}"}
+        if src.get("artwork_specs"):
+            ir["artwork"] = {"status": "recd", "note": f"Linked from {fname}"}
+        st.inputs_readiness_json = json.dumps(ir)
+        merged_count += 1
+
+    db.commit()
+    db.refresh(po)
+    del clean_bytes
+    release_pdf_memory()
+    background_tasks.add_task(export_excel_in_background)
+    return {
+        "linked": True,
+        "styles_updated": merged_count,
+        "filename": fname,
+        "order": serialize_po(po, db),
+    }
+
+
+@router.post("/{po_id}/link-commercial-po")
+def link_commercial_po_to_techpack(
+    po_id: int,
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    pdf_password: Optional[str] = Form(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_owner),
+):
+    """Converts a Pre-PO Tech Pack order into a Confirmed Commercial PO by merging PO #, quantities, FOB prices, shipment date & sub-POs."""
+    po = (
+        db.query(PurchaseOrder)
+        .options(selectinload(PurchaseOrder.styles), selectinload(PurchaseOrder.sub_pos))
+        .filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None))
+        .first()
+    )
+    if not po:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    raw_bytes = file.file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    try:
+        clean_bytes, extracted = extract_po_document(
+            raw_bytes,
+            file.filename or "commercial_po.pdf",
+            pdf_password=pdf_password,
+        )
+    except (PdfPasswordRequiredError, PdfPasswordInvalidError, InvalidPdfDocumentError, UnsupportedDocumentError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    finally:
+        del raw_bytes
+
+    stored_path, _ = save_uploaded_pdf(clean_bytes, file.filename or "commercial_po.pdf")
+    po.po_number = extracted.get("po_number") or po.po_number
+    po.document_type = "commercial_po"
+    po.is_rfq = False
+    po.order_phase = "Confirmed PO"
+    po.order_date = extracted.get("order_date") or po.order_date
+    po.earliest_shipment_date = extracted.get("earliest_shipment_date") or po.earliest_shipment_date
+    po.latest_shipment_date = extracted.get("latest_shipment_date") or po.latest_shipment_date
+    po.total_pieces = int(extracted.get("total_pieces") or po.total_pieces or 0)
+    po.total_value = float(extracted.get("total_value") or po.total_value or 0.0)
+    po.currency = (extracted.get("currency") or po.currency or "USD").upper()
+    po.payment_terms = extracted.get("payment_terms") or po.payment_terms
+    po.port_of_loading = extracted.get("port_of_loading") or po.port_of_loading
+    po.forwarder = extracted.get("forwarder") or po.forwarder
+    po.stored_pdf_path = stored_path
+
+    active_styles = [s for s in po.styles if s.deleted_at is None]
+    per_style_pcs = po.total_pieces // max(len(active_styles), 1)
+    per_style_val = round(po.total_value / max(len(active_styles), 1), 2)
+    for st in active_styles:
+        st.is_rfq = False
+        if not st.total_pieces and per_style_pcs:
+            st.total_pieces = per_style_pcs
+        if not st.total_value and per_style_val:
+            st.total_value = per_style_val
+        if po.earliest_shipment_date and not st.shipment_date:
+            st.shipment_date = po.earliest_shipment_date
+        try:
+            ir = default_inputs_readiness(json.loads(st.inputs_readiness_json or "{}"))
+        except Exception:
+            ir = default_inputs_readiness()
+        ir["po"] = {"status": "recd", "note": f"Linked Commercial PO {po.po_number}"}
+        st.inputs_readiness_json = json.dumps(ir)
+
+    if extracted.get("sub_pos") and not po.sub_pos:
+        for sp in extracted["sub_pos"]:
+            db.add(
+                SubPurchaseOrder(
+                    po_id=po.id,
+                    sub_po_number=sp.get("sub_po_number", ""),
+                    destination=sp.get("destination", ""),
+                    shipment_date=sp.get("shipment_date") or po.earliest_shipment_date,
+                    incoterms=sp.get("incoterms", ""),
+                    forwarder=sp.get("forwarder", ""),
+                    cartons=int(sp.get("cartons") or 0),
+                    total_pieces=int(sp.get("total_pieces") or 0),
+                    net_value=float(sp.get("net_value") or 0.0),
+                    notes=sp.get("notes", ""),
+                )
+            )
+
+    db.commit()
+    db.refresh(po)
+    del clean_bytes
+    release_pdf_memory()
+    background_tasks.add_task(export_excel_in_background)
+    return {
+        "converted": True,
+        "po_number": po.po_number,
+        "total_pieces": po.total_pieces,
+        "total_value": po.total_value,
+        "order": serialize_po(po, db),
+    }
 
 
 @router.post("/{po_id}/split-assignments")

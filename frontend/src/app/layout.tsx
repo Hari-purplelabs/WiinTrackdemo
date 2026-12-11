@@ -39,8 +39,14 @@ export const viewport: Viewport = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en" className={`${sans.variable} ${serif.variable}`}>
-      <body className="bg-[#F6F5F2] font-sans text-[#161514] antialiased selection:bg-[#FFF3EC] selection:text-[#DC5F30]">
-        {children}
+      <body className="font-sans text-[#161514] antialiased selection:bg-[#FFF3EC] selection:text-[#DC5F30]">
+        <div className="wt-ambient-stage" aria-hidden="true">
+          <div className="wt-arch-dome" />
+          <div className="wt-arch-sphere-l" />
+          <div className="wt-arch-sphere-r" />
+          <div className="wt-arch-rays" />
+        </div>
+        <div className="relative z-10 min-h-screen">{children}</div>
       </body>
     </html>
   );

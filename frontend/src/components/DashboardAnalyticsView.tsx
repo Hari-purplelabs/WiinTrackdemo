@@ -10,11 +10,15 @@ import {
   CheckCircle2,
   Clock,
   Download,
+  Factory,
+  Gauge,
   GitBranch,
   Inbox,
   Layers,
   Palette,
+  Pencil,
   RefreshCw,
+  ShieldAlert,
   Sparkles,
   TrendingUp,
   Upload,
@@ -23,6 +27,7 @@ import {
 import type { AnalyticsData, StyleItem } from "@/lib/types";
 import { api, mediaUrl } from "@/lib/api";
 import { formatInrCompact, formatMoney } from "@/lib/currency";
+import ExportGlobe3D from "@/components/ExportGlobe3D";
 
 interface Props {
   data: AnalyticsData;
@@ -33,6 +38,7 @@ interface Props {
   onOpenPerson: (userId: number) => void;
   onOpenVendor: (vendorId: number) => void;
   onOpenStage: (stageKey: string, stageLabel: string) => void;
+  onOpenGlobe?: (poId?: number | null, buyerName?: string | null) => void;
   onGoToTab: (tab: string, stylesFilter?: "all" | "late" | "on_time") => void;
   onRefresh: () => void;
 }
@@ -148,12 +154,21 @@ export default function DashboardAnalyticsView({
   onOpenPerson,
   onOpenVendor,
   onOpenStage,
+  onOpenGlobe,
   onGoToTab,
   onRefresh,
 }: Props) {
   const [notice, setNotice] = useState("");
   const [activeMonthIdx, setActiveMonthIdx] = useState<number | null>(null);
   const [sweeping, setSweeping] = useState(false);
+  const [revPeriod, setRevPeriod] = useState<"month" | "week" | "fy">("month");
+  const [revChartMode, setRevChartMode] = useState<"monthly" | "weekly">("monthly");
+  const [selectedCapIdx, setSelectedCapIdx] = useState<number>(0);
+  const [editingCap, setEditingCap] = useState(false);
+  const [capInput, setCapInput] = useState<string>(
+    String(data.executive_kpis?.monthly_capacity_pcs || data.summary.monthly_capacity_pcs || 500000)
+  );
+  const [savingCap, setSavingCap] = useState(false);
 
   const {
     summary,
@@ -167,7 +182,46 @@ export default function DashboardAnalyticsView({
     top_delays,
     push_off_users,
     scheduler,
+    executive_kpis,
+    capacity_runway = [],
+    revenue_metrics,
+    global_routes = [],
   } = data;
+
+  const monthlyCapPcs = executive_kpis?.monthly_capacity_pcs || summary.monthly_capacity_pcs || 500000;
+  const activeCapMonth = capacity_runway[selectedCapIdx] || capacity_runway[0] || null;
+  const revTileValue =
+    revPeriod === "month"
+      ? revenue_metrics?.this_month_inr ?? summary.total_value_inr
+      : revPeriod === "week"
+        ? revenue_metrics?.this_week_inr ?? 0
+        : revenue_metrics?.fy_total_inr ?? summary.total_value_inr;
+  const revTileSub =
+    revPeriod === "month"
+      ? `${(revenue_metrics?.this_month_pcs || 0).toLocaleString()} pcs this month`
+      : revPeriod === "week"
+        ? `${(revenue_metrics?.this_week_pcs || 0).toLocaleString()} pcs this week`
+        : `${summary.total_orders} active FY POs`;
+  const revSeries =
+    revChartMode === "monthly"
+      ? revenue_metrics?.monthly_series || []
+      : revenue_metrics?.weekly_series || [];
+  const maxRevBar = Math.max(...revSeries.map((r) => r.value_inr), 1);
+
+  const handleSaveCapacity = async () => {
+    const val = Math.max(10000, Math.round(Number(capInput) || 500000));
+    setSavingCap(true);
+    try {
+      await api.updateSettings({ integrations: { monthly_capacity_pcs: val } });
+      setEditingCap(false);
+      setNotice(`Monthly factory capacity updated to ${val.toLocaleString()} pcs/month (${(val / 100000).toFixed(2)} Lakh).`);
+      onRefresh();
+    } catch (e) {
+      setNotice(`Could not update capacity: ${String(e).replace(/^ApiError:\s*|^Error:\s*/i, "")}`);
+    } finally {
+      setSavingCap(false);
+    }
+  };
 
   const totalHealth = Math.max(
     schedule_health.on_time + schedule_health.late + schedule_health.attention + schedule_health.waiting,
@@ -417,6 +471,307 @@ export default function DashboardAnalyticsView({
           onClick={() => onGoToTab("order_book")}
         />
       </div>
+
+      {/* ROW 1B: Executive Revenue (Month/Week/FY), 5L Capacity Utilization, FOB & 1st-Pass, At-Risk Value */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        {/* Export Revenue Tile with Month / Week / FY Switcher */}
+        <div className="wt-gold-glass flex flex-col justify-between p-5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12.5px] font-semibold text-[#7A5410]">Export Revenue</span>
+            <div className="inline-flex rounded-lg border border-[#E7D4A8] bg-white/75 p-0.5 text-[10px] font-semibold">
+              {(["month", "week", "fy"] as const).map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  onClick={() => setRevPeriod(p)}
+                  className={`rounded-md px-1.5 py-0.5 uppercase transition ${
+                    revPeriod === p ? "bg-[#94640A] text-white" : "text-[#7A6338] hover:text-[#161514]"
+                  }`}
+                >
+                  {p === "month" ? "Mo" : p === "week" ? "Wk" : "FY"}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="wt-gold-text mt-2.5 text-[28px] font-bold leading-none tracking-[-0.03em] tabular-nums">
+            {formatInrCompact(revTileValue)}
+          </div>
+          <div className="mt-3 flex items-center justify-between text-[11px] text-[#7D6C4A]">
+            <span className="truncate">{revTileSub}</span>
+            <TrendingUp className="h-3.5 w-3.5 shrink-0 text-[#94640A]" />
+          </div>
+        </div>
+
+        {/* Monthly Factory Capacity Utilization Tile */}
+        <div className="wt-hero-glass flex flex-col justify-between p-5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12.5px] font-medium text-[#64615B]">Factory Capacity</span>
+            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#FFF3EC] text-[#DC5F30]">
+              <Factory className="h-4 w-4" />
+            </span>
+          </div>
+          <div className="mt-2 flex items-baseline gap-2">
+            <span className="text-[28px] font-bold leading-none tracking-[-0.03em] text-[#161514] tabular-nums">
+              {activeCapMonth ? `${activeCapMonth.utilization_pct}%` : "0%"}
+            </span>
+            <span className="text-xs font-semibold text-[#7E7A72]">
+              of {(monthlyCapPcs / 100000).toFixed(1)}L pcs/mo
+            </span>
+          </div>
+          <div className="mt-3 space-y-1.5">
+            <div className="h-2 w-full overflow-hidden rounded-full bg-[#ECE8DF]">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-[#3F6951] via-[#DC5F30] to-[#B83A34] transition-all"
+                style={{ width: `${Math.min(100, Math.max(4, activeCapMonth?.utilization_pct || 0))}%` }}
+              />
+            </div>
+            <div className="flex items-center justify-between text-[10.5px] text-[#7E7A72] tabular-nums">
+              <span>{((activeCapMonth?.booked_pcs || 0) / 100000).toFixed(2)}L booked</span>
+              <span className="font-semibold text-[#3F6951]">
+                {((activeCapMonth?.open_pcs || monthlyCapPcs) / 100000).toFixed(2)}L open
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Avg FOB Realization & 1st-Pass Sample Approval */}
+        <div className="wt-hero-glass flex flex-col justify-between p-5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12.5px] font-medium text-[#64615B]">Avg FOB &amp; 1st-Pass</span>
+            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#EDF5F0] text-[#2F6B4B]">
+              <Gauge className="h-4 w-4" />
+            </span>
+          </div>
+          <div className="mt-2 flex items-baseline gap-2.5">
+            <span className="wt-gold-text text-[26px] font-bold leading-none tracking-[-0.03em] tabular-nums">
+              ${(executive_kpis?.avg_fob_usd || 0).toFixed(2)}
+            </span>
+            <span className="rounded-full bg-[#EDF5F0] px-2 py-0.5 text-[11px] font-semibold text-[#2F6B4B] tabular-nums">
+              {executive_kpis?.first_pass_approval_pct ?? 100}% 1st-pass
+            </span>
+          </div>
+          <div className="mt-3 text-[11px] text-[#7E7A72]">
+            Weighted FOB/pc · Lab dip &amp; sample approval rate
+          </div>
+        </div>
+
+        {/* At-Risk Order Value & Buyer Approval Aging (>48h) */}
+        <button
+          type="button"
+          onClick={() => onGoToTab("waiting_external")}
+          className="wt-hero-glass wt-hero-glass-hover flex flex-col justify-between p-5 text-left"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12.5px] font-medium text-[#64615B]">At-Risk &amp; Buyer Aging</span>
+            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#FBF1F0] text-[#9E4742]">
+              <ShieldAlert className="h-4 w-4" />
+            </span>
+          </div>
+          <div className="mt-2 text-[26px] font-bold leading-none tracking-[-0.03em] text-[#9E4742] tabular-nums">
+            {formatInrCompact(executive_kpis?.at_risk_value_inr || 0)}
+          </div>
+          <div className="mt-3 flex items-center justify-between text-[11px]">
+            <span className="rounded-full bg-[#FFF4EE] px-2 py-0.5 font-semibold text-[#C25427]">
+              {executive_kpis?.buyer_aging_48h_count || 0} waiting &gt;48h
+            </span>
+            <span className="font-semibold text-[#DC5F30]">Follow up →</span>
+          </div>
+        </button>
+      </div>
+
+      {/* ROW 1C: 5 Lakh/Month Capacity Planner (6 cols) + Revenue Over Time Chart (6 cols) */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        {/* Capacity vs. Booked Orders (5 Lakh pcs/mo editable!) */}
+        <section className="wt-card flex flex-col justify-between p-5 lg:col-span-6">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[#161514]">
+                Production Capacity Utilization
+              </h2>
+              <p className="mt-0.5 text-xs text-[#7E7A72]">
+                Booked orders vs. {(monthlyCapPcs / 100000).toFixed(2)} Lakh pcs/month target · Click any month
+              </p>
+            </div>
+            {isOwner && !editingCap && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCapInput(String(monthlyCapPcs));
+                  setEditingCap(true);
+                }}
+                className="inline-flex items-center gap-1 rounded-xl border border-white/85 bg-white/75 px-2.5 py-1 text-[11px] font-semibold text-[#5B5852] hover:border-[#DC5F30]/50 hover:text-[#DC5F30]"
+              >
+                <Pencil className="h-3 w-3" />
+                Edit Target
+              </button>
+            )}
+          </div>
+
+          {editingCap && (
+            <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-[#EAD4C8] bg-[#FFF8F4] p-2.5 text-xs">
+              <label className="font-semibold text-[#5B5852]">Monthly Target (pcs):</label>
+              <input
+                type="number"
+                min={10000}
+                step={25000}
+                value={capInput}
+                onChange={(e) => setCapInput(e.target.value)}
+                className="w-32 rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1 font-semibold tabular-nums outline-none focus:border-[#DC5F30]"
+              />
+              <button
+                type="button"
+                disabled={savingCap}
+                onClick={handleSaveCapacity}
+                className="rounded-lg bg-[#DC5F30] px-3 py-1 font-semibold text-white hover:bg-[#B84C22] disabled:opacity-50"
+              >
+                {savingCap ? "Saving…" : "Save"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingCap(false)}
+                className="rounded-lg px-2 py-1 text-[#7E7A72] hover:text-[#161514]"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+
+          {/* 6-Month Capacity Bar Chart */}
+          <div className="mt-4 grid grid-cols-6 gap-2.5">
+            {capacity_runway.map((cm, idx) => {
+              const isSel = idx === selectedCapIdx;
+              const fillPct = Math.min(100, Math.max(4, cm.utilization_pct));
+              return (
+                <button
+                  key={cm.month_key}
+                  type="button"
+                  onClick={() => setSelectedCapIdx(idx)}
+                  className={`flex flex-col items-center rounded-2xl border p-2 transition ${
+                    isSel
+                      ? "border-[#DC5F30]/50 bg-[#FFF6F1]/90 shadow-xs"
+                      : "border-white/80 bg-white/50 hover:bg-white/80"
+                  }`}
+                >
+                  <span className="text-[10px] font-bold tabular-nums text-[#5B5852]">
+                    {cm.utilization_pct}%
+                  </span>
+                  <div className="relative mt-1.5 flex h-24 w-6 items-end overflow-hidden rounded-full bg-[#ECE8DF]/85 p-0.5">
+                    <div
+                      className={`w-full rounded-full transition-all ${
+                        cm.utilization_pct >= 90
+                          ? "bg-gradient-to-t from-[#B83A34] to-[#E0644B]"
+                          : cm.utilization_pct >= 65
+                            ? "bg-gradient-to-t from-[#CE5224] to-[#EE8651]"
+                            : "bg-gradient-to-t from-[#3F6951] to-[#6FA083]"
+                      }`}
+                      style={{ height: `${fillPct}%` }}
+                    />
+                  </div>
+                  <span className="mt-1.5 text-[10.5px] font-semibold text-[#161514]">
+                    {cm.label.split(" ")[0]}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {activeCapMonth && (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/85 bg-white/65 px-3.5 py-2.5 text-xs">
+              <div>
+                <span className="font-bold text-[#161514]">{activeCapMonth.label}: </span>
+                <span className="tabular-nums text-[#5B5852]">
+                  {activeCapMonth.booked_pcs.toLocaleString()} / {activeCapMonth.capacity_pcs.toLocaleString()} pcs booked
+                </span>
+              </div>
+              <div className="font-semibold text-[#3F6951] tabular-nums">
+                Open headroom: {activeCapMonth.open_pcs.toLocaleString()} pcs
+                {activeCapMonth.est_open_revenue_inr > 0
+                  ? ` (≈ +${formatInrCompact(activeCapMonth.est_open_revenue_inr)} revenue potential)`
+                  : ""}
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Export Revenue Over Months / Weeks Interactive Chart */}
+        <section className="wt-gold-glass flex flex-col justify-between p-5 lg:col-span-6">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[#7A5410]">
+                Revenue Over Time
+              </h2>
+              <p className="mt-0.5 text-xs text-[#7D6C4A]">
+                Confirmed export order book value grouped by shipment schedule
+              </p>
+            </div>
+            <div className="inline-flex rounded-xl border border-[#E7D4A8] bg-white/75 p-0.5 text-[11px] font-semibold">
+              <button
+                type="button"
+                onClick={() => setRevChartMode("monthly")}
+                className={`rounded-lg px-2.5 py-1 transition ${
+                  revChartMode === "monthly" ? "bg-[#94640A] text-white" : "text-[#7A6338]"
+                }`}
+              >
+                12 Months
+              </button>
+              <button
+                type="button"
+                onClick={() => setRevChartMode("weekly")}
+                className={`rounded-lg px-2.5 py-1 transition ${
+                  revChartMode === "weekly" ? "bg-[#94640A] text-white" : "text-[#7A6338]"
+                }`}
+              >
+                8 Weeks
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-4 flex h-[142px] items-end gap-1.5 px-1">
+            {revSeries.map((pt, ptIdx) => {
+              const ptKey = "month_key" in pt ? pt.month_key : "week_key" in pt ? pt.week_key : String(ptIdx);
+              const hPct = pt.value_inr > 0 ? Math.max(8, Math.round((pt.value_inr / maxRevBar) * 100)) : 3;
+              return (
+                <div
+                  key={ptKey}
+                  title={`${pt.label}: ${formatInrCompact(pt.value_inr)} (${pt.pieces.toLocaleString()} pcs)`}
+                  className="group flex flex-1 flex-col items-center gap-1.5"
+                >
+                  <div className="text-[9px] font-bold tabular-nums text-[#8A5A0A] opacity-0 transition group-hover:opacity-100">
+                    {pt.value_inr > 0 ? formatInrCompact(pt.value_inr) : ""}
+                  </div>
+                  <div className="flex h-[104px] w-full items-end justify-center">
+                    <div
+                      style={{ height: `${hPct}%` }}
+                      className={`w-full max-w-[26px] rounded-t-lg transition-all ${
+                        pt.value_inr > 0
+                          ? "bg-gradient-to-t from-[#94640A] via-[#C68A1E] to-[#E6B856] group-hover:brightness-110"
+                          : "bg-[#E7DEC9]/65"
+                      }`}
+                    />
+                  </div>
+                  <span className="truncate text-[9.5px] font-medium text-[#7D6C4A]">{pt.label}</span>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#EEDCB0]/70 pt-3 text-xs">
+            <span className="text-[#7D6C4A]">
+              This Month: <strong className="wt-gold-text tabular-nums">{formatInrCompact(revenue_metrics?.this_month_inr || 0)}</strong>
+            </span>
+            <span className="text-[#7D6C4A]">
+              FY Booked: <strong className="wt-gold-text tabular-nums">{formatInrCompact(revenue_metrics?.fy_total_inr || summary.total_value_inr)}</strong>
+            </span>
+          </div>
+        </section>
+      </div>
+
+      {/* ROW 1D: Live Embedded 3D Natural Earth Export Globe Tile (Tap to Expand Full-Screen!) */}
+      <ExportGlobe3D
+        mode="compact"
+        routes={global_routes}
+        onExpand={onOpenGlobe}
+      />
 
       {/* ROW 2 (TOP CENTERPIECE): Active Styles Merchandising Table (8 cols) + Urgent Deadlines & On-Time Gauge (4 cols) */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">

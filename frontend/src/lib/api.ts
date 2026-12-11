@@ -3,6 +3,7 @@ import type {
   AppSettingsData,
   AuthUser,
   BuyerDossierData,
+  CalendarFeedData,
   CeoQuickTaskItem,
   CheckpointCommentItem,
   CheckpointItem,
@@ -225,8 +226,9 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  // Analytics, Staff Workspace & Order Book
+  // Analytics, Calendar, Staff Workspace & Order Book
   getAnalytics: () => req<AnalyticsData>("/api/dashboard/analytics"),
+  getCalendarFeed: (year?: number) => req<CalendarFeedData>(`/api/dashboard/calendar${year ? `?year=${year}` : ""}`),
   getStaffWorkspace: (userId: number) => req<StaffWorkspaceData>(`/api/dashboard/staff/${userId}`),
   getOrderBook: (sortBy = "delivery_date", sortDir = "asc", q = "") => {
     const sp = new URLSearchParams({ sort_by: sortBy, sort_dir: sortDir });
@@ -268,9 +270,35 @@ export const api = {
       checkpoint_target_dates?: Record<string, string | null>;
       preserve_per_style_dates?: boolean;
       clear_imported_dates?: boolean;
+      require_dates_mode?: "strict" | "merchandiser_plan_24h" | "legacy";
       verified_by_id?: number;
     }
   ) => req<PurchaseOrderItem>(`/api/orders/${poId}/verify`, { method: "POST", body: JSON.stringify(payload) }),
+  suggestPoDates: (poId: number) =>
+    req<{
+      po_id: number;
+      order_date: string | null;
+      earliest_shipment_date: string | null;
+      suggested_dates: Record<string, string>;
+    }>(`/api/orders/${poId}/suggest-dates`, { method: "POST" }),
+  linkTechPackToPo: (poId: number, file: File, pdfPassword = "") => {
+    const fd = new FormData();
+    fd.append("file", file);
+    if (pdfPassword) fd.append("pdf_password", pdfPassword);
+    return req<{ linked: boolean; styles_updated: number; filename: string; order: PurchaseOrderItem }>(
+      `/api/orders/${poId}/link-tech-pack`,
+      { method: "POST", body: fd }
+    );
+  },
+  linkCommercialPoToTechPack: (poId: number, file: File, pdfPassword = "") => {
+    const fd = new FormData();
+    fd.append("file", file);
+    if (pdfPassword) fd.append("pdf_password", pdfPassword);
+    return req<{ converted: boolean; po_number: string; total_pieces: number; total_value: number; order: PurchaseOrderItem }>(
+      `/api/orders/${poId}/link-commercial-po`,
+      { method: "POST", body: fd }
+    );
+  },
   bulkOrdersAction: (payload: {
     po_ids: number[];
     action: "delete" | "archive" | "reassign";

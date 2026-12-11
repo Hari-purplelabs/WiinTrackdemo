@@ -52,6 +52,7 @@ import type {
 } from "@/lib/types";
 import { api, API_BASE } from "@/lib/api";
 import { LiveMicStreamer, LivePcmPlayer } from "@/lib/jarvisLiveAudio";
+import WeJarvisOrb from "@/components/WeJarvisOrb";
 
 interface Props {
   ownerName: string;
@@ -968,27 +969,29 @@ export default function JarvisDrawer({
   const meetingsCount = radar?.upcoming_meetings_count ?? meetings.filter((m) => m.status === "scheduled").length;
   const memoriesCount = radar?.memories_count ?? memories.length;
   const firstName = (ownerName || "CEO").replace(/\s*\(Owner\)/i, "").split(" ")[0];
+  const orbMode: "idle" | "listening" | "speaking" =
+    jarvisSpeaking || speakingMsgId !== null || sending
+      ? "speaking"
+      : liveState === "active" || liveState === "connecting" || listening
+        ? "listening"
+        : "idle";
 
   return (
     <>
-      {/* Floating Apple-Glass / Stark Executive Jarvis Orb (CEO ONLY) */}
+      {/* Floating Apple-Glass / 3D Gyroscopic WE Jarvis Orb (CEO ONLY) */}
       {!open && (
         <button
           type="button"
           onClick={() => setOpen(true)}
           title="Open Jarvis CEO Chief of Staff (⌘J / Ctrl+J)"
-          className={`wt-jarvis-orb fixed right-5 z-40 flex items-center gap-2.5 rounded-full py-2.5 pl-3 pr-4 text-white cursor-pointer ${
-            hasBottomFloatingBar ? "bottom-20" : "bottom-6"
+          className={`wt-jarvis-orb fixed right-4 lg:right-5 z-40 flex items-center gap-2.5 rounded-full py-1.5 pl-2 pr-4 text-white cursor-pointer ${
+            hasBottomFloatingBar ? "bottom-24 lg:bottom-20" : "bottom-[82px] lg:bottom-6"
           }`}
         >
-          <span className="relative flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br from-[#F3A85A] via-[#DC5F30] to-[#8C2F12] shadow-inner">
-            {liveState === "active" ? (
-              <Radio className="h-4 w-4 animate-pulse text-white" />
-            ) : (
-              <Sparkles className="h-4 w-4 text-white" />
-            )}
+          <span className="relative flex items-center justify-center">
+            <WeJarvisOrb size={42} mode={orbMode} />
             {riskCount > 0 && liveState === "idle" && (
-              <span className="absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#E11D48] px-1 text-[9.5px] font-bold text-white ring-2 ring-[#1A1816]">
+              <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#E11D48] px-1 text-[9.5px] font-bold text-white ring-2 ring-[#1A1816]">
                 {riskCount}
               </span>
             )}
@@ -1030,10 +1033,10 @@ export default function JarvisDrawer({
         <div className="shrink-0 border-b border-[#E5E0D6]/80 px-5 pb-3 pt-4">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-[#262320] via-[#171615] to-[#3B2114] text-[#F5B971] shadow-md ring-1 ring-[#F5C989]/30">
-                <Sparkles className="h-5 w-5" />
+              <div className="relative flex h-11 w-11 shrink-0 items-center justify-center">
+                <WeJarvisOrb size={44} mode={orbMode} />
                 <span
-                  className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-white ${
+                  className={`absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full ring-2 ring-white ${
                     liveState === "active" ? "bg-[#E11D48] animate-pulse" : "bg-[#34B772]"
                   }`}
                 />
@@ -1247,28 +1250,17 @@ export default function JarvisDrawer({
               <div className="shrink-0 border-b border-[#E5DEC9] bg-gradient-to-br from-[#1C1A18] via-[#171615] to-[#2B1B12] px-5 py-4 text-white shadow-inner">
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-3.5">
-                    {/* Animated Stark Voice Core */}
-                    <div className="relative flex h-12 w-12 items-center justify-center">
-                      <span
-                        className="absolute inset-0 rounded-full transition-transform duration-150"
-                        style={{
-                          transform: `scale(${jarvisSpeaking ? 1.24 : 1 + micLevel * 0.45})`,
-                          background: jarvisSpeaking
-                            ? "radial-gradient(circle, rgba(245,185,113,0.45) 0%, rgba(220,95,48,0.12) 70%)"
-                            : "radial-gradient(circle, rgba(52,183,114,0.42) 0%, rgba(52,183,114,0.08) 70%)",
-                        }}
+                    {/* Animated 3D WE Stark Voice Core */}
+                    <div
+                      className="relative flex h-14 w-14 shrink-0 items-center justify-center transition-transform duration-150"
+                      style={{
+                        transform: `scale(${jarvisSpeaking ? 1.08 : 1 + Math.min(micLevel, 0.4) * 0.25})`,
+                      }}
+                    >
+                      <WeJarvisOrb
+                        size={54}
+                        mode={jarvisSpeaking ? "speaking" : liveMuted ? "idle" : "listening"}
                       />
-                      <span
-                        className={`relative flex h-9 w-9 items-center justify-center rounded-full shadow-lg ${
-                          jarvisSpeaking
-                            ? "bg-gradient-to-br from-[#F6C27A] via-[#DC5F30] to-[#983415]"
-                            : liveMuted
-                              ? "bg-[#3A3734]"
-                              : "bg-gradient-to-br from-[#4FD48D] to-[#238350]"
-                        }`}
-                      >
-                        {liveMuted ? <MicOff className="h-4 w-4 text-white/80" /> : <Radio className="h-4 w-4 text-white" />}
-                      </span>
                     </div>
 
                     <div>

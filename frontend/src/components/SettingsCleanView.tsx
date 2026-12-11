@@ -566,6 +566,29 @@ export default function SettingsCleanView({ settings, onUpdated, onRefreshParent
           </div>
 
           <div className="border-t border-[#EFECE4] pt-5">
+            <h2 className="font-serif text-xl font-semibold text-[#141413]">Factory Monthly Production Capacity</h2>
+            <p className="text-[#6B6860]">
+              Sets your monthly pieces capacity target (default 5,00,000 pcs = 5 Lakh/month) used in the Overview Capacity Utilization planner &amp; open revenue opportunity chart.
+            </p>
+            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              <div>
+                <label className="font-semibold text-[#57534E]">Monthly Capacity Target (pieces/month)</label>
+                <input
+                  type="number"
+                  min={10000}
+                  step={25000}
+                  value={Number(integrations.monthly_capacity_pcs ?? 500000)}
+                  onChange={(e) => setInteg("monthly_capacity_pcs", Math.max(10000, Number(e.target.value) || 500000))}
+                  className="mt-1 w-full rounded-xl border border-[#E6E2D8] bg-white px-3 py-2 font-semibold tabular-nums text-[#161514] outline-none focus:border-[#DC5F30]"
+                />
+                <div className="mt-1 text-[11px] text-[#8C8880]">
+                  = {(Number(integrations.monthly_capacity_pcs ?? 500000) / 100000).toFixed(2)} Lakh pcs / month
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="border-t border-[#EFECE4] pt-5">
             <h2 className="font-serif text-xl font-semibold text-[#141413]">Multi-Currency Exchange Rates (to INR ₹)</h2>
             <p className="text-[#6B6860]">Used to normalize USD, EUR, and GBP orders honestly in Dashboard & Order Book.</p>
             <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">

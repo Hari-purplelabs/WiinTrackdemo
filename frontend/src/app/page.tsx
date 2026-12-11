@@ -8,6 +8,7 @@ import {
   Bell,
   BookOpen,
   Building2,
+  Calendar,
   Clock,
   Download,
   Inbox,
@@ -15,6 +16,7 @@ import {
   LayoutGrid,
   LogOut,
   Menu,
+  MoreHorizontal,
   Search,
   Settings,
   Smartphone,
@@ -50,10 +52,13 @@ import BuyerPoDetailView from "@/components/BuyerPoDetailView";
 import VendorDetailView from "@/components/VendorDetailView";
 import WaitingExternalView from "@/components/WaitingExternalView";
 import NotificationBellPopover from "@/components/NotificationBellPopover";
+import ExecutiveCalendarView from "@/components/ExecutiveCalendarView";
+import ExportGlobe3D from "@/components/ExportGlobe3D";
 
 type TabKey =
   | "dashboard"
   | "styles"
+  | "calendar"
   | "order_book"
   | "new_pos"
   | "waiting_external"
@@ -78,6 +83,7 @@ interface NavLocation {
 const TAB_LABELS: Record<TabKey, string> = {
   dashboard: "Overview",
   styles: "Styles",
+  calendar: "Calendar",
   order_book: "Order Book",
   new_pos: "PO & Tech Pack Intake",
   waiting_external: "Waiting on Buyer/Lab",
@@ -109,6 +115,7 @@ export default function HomePage() {
   const [selectedVendorId, setSelectedVendorId] = useState<number | null>(null);
   const [stageFilter, setStageFilter] = useState<{ key: string; label: string } | null>(null);
   const [stylesFilter, setStylesFilter] = useState<"all" | "late" | "on_time">("all");
+  const [expandedGlobe, setExpandedGlobe] = useState<{ poId?: number | null; buyerName?: string | null } | null>(null);
   const [navHistory, setNavHistory] = useState<NavLocation[]>([]);
 
   const [selectedStaffId, setSelectedStaffId] = useState<number>(7);
@@ -247,6 +254,7 @@ export default function HomePage() {
     setSelectedVendorId(loc.selectedVendorId ?? null);
     setStageFilter(loc.stageFilter ?? null);
     setStylesFilter(loc.stylesFilter);
+    setExpandedGlobe(null);
     setMobileMenuOpen(false);
     if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
@@ -313,6 +321,7 @@ export default function HomePage() {
     setSelectedBuyerPo(null);
     setSelectedVendorId(null);
     setStageFilter(null);
+    setExpandedGlobe(null);
     setNavHistory([]);
   };
 
@@ -362,7 +371,14 @@ export default function HomePage() {
 
   const openStyle = (styleId: number) => {
     setSearchQuery("");
+    setExpandedGlobe(null);
     pushAndNavigate({ selectedStyleId: styleId, selectedPersonId, selectedBuyerPo, selectedVendorId, stageFilter });
+  };
+
+  const openGlobe = (poId?: number | null, buyerName?: string | null) => {
+    setSearchQuery("");
+    setExpandedGlobe({ poId: poId ?? null, buyerName: buyerName ?? null });
+    if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
   const openBuyerPo = (buyerName: string, poId: number | null = null) => {
@@ -467,6 +483,7 @@ export default function HomePage() {
       count: analytics?.summary.late_styles || 0,
       countTone: "red",
     },
+    { key: "calendar", label: "Calendar", icon: <Calendar className="h-[17px] w-[17px]" /> },
     { key: "order_book", label: "Order Book", icon: <BookOpen className="h-[17px] w-[17px]" /> },
     {
       key: "new_pos",
@@ -847,9 +864,9 @@ export default function HomePage() {
           </div>
         )}
 
-        <main className="mx-auto w-full max-w-[1320px] flex-1 px-4 py-6 sm:px-7">
+        <main className="mx-auto w-full max-w-[1320px] flex-1 px-4 pb-24 pt-6 sm:px-7 lg:pb-8">
           {/* Contextual Back Breadcrumb */}
-          {showUniversalBackBar && prevLocation && (
+          {showUniversalBackBar && prevLocation && !expandedGlobe && (
             <div className="mb-5 flex items-center gap-2">
               <button
                 type="button"
@@ -872,6 +889,18 @@ export default function HomePage() {
 
           {loading && styles.length === 0 ? (
             <div className="py-24 text-center text-sm text-[#8C8880]">Loading Wiintrack workspace...</div>
+          ) : expandedGlobe ? (
+            <ExportGlobe3D
+              mode="expanded"
+              routes={analytics?.global_routes || []}
+              initialPoId={expandedGlobe.poId ?? null}
+              initialBuyer={expandedGlobe.buyerName ?? null}
+              onBack={() => setExpandedGlobe(null)}
+              onOpenBuyer={(bn, pid) => {
+                setExpandedGlobe(null);
+                openBuyerPo(bn, pid);
+              }}
+            />
           ) : selectedStyleId ? (
             <StyleDetailView
               styleId={selectedStyleId}
@@ -904,9 +933,12 @@ export default function HomePage() {
               canPin={isManagerOrOwner}
               currentUserId={authUser.id}
               isOwner={isOwner}
+              globalRoutes={analytics?.global_routes || []}
               backLabel={prevLocation ? `Back to ${prevLocation.label}` : "Back to Order Book"}
               onBack={goBack}
               onOpenStyle={openStyle}
+              onOpenGlobe={openGlobe}
+              onRefreshParent={loadAll}
             />
           ) : workspaceMode === "staff" || !isManagerOrOwner ? (
             <StaffWorkspaceView
@@ -930,8 +962,16 @@ export default function HomePage() {
                   onOpenPerson={openPerson}
                   onOpenVendor={openVendor}
                   onOpenStage={openStageFilter}
+                  onOpenGlobe={openGlobe}
                   onGoToTab={(t, filter) => drillToTab(t as TabKey, filter ? { stylesFilter: filter } : undefined)}
                   onRefresh={loadAll}
+                />
+              )}
+              {activeTab === "calendar" && (
+                <ExecutiveCalendarView
+                  onOpenStyle={openStyle}
+                  onOpenBuyer={openBuyerPo}
+                  onOpenGlobe={openGlobe}
                 />
               )}
               {activeTab === "styles" && (
@@ -1032,6 +1072,60 @@ export default function HomePage() {
           )}
         </main>
       </div>
+
+      {/* Native Mobile-First Frosted Liquid Glass Bottom Navigation Bar (< 1024px) */}
+      {isManagerOrOwner && workspaceMode === "owner" && (
+        <nav
+          aria-label="Mobile navigation"
+          className="wt-mobile-bottom-nav fixed bottom-0 inset-x-0 z-30 grid grid-cols-5 px-2 pt-2 pb-[calc(0.5rem+env(safe-area-inset-bottom,0px))] lg:hidden"
+        >
+          {(
+            [
+              { key: "dashboard" as TabKey, label: "Overview", icon: <LayoutGrid className="h-[18px] w-[18px]" /> },
+              {
+                key: "styles" as TabKey,
+                label: "Styles",
+                icon: <Layers className="h-[18px] w-[18px]" />,
+                badge: analytics?.summary.late_styles || 0,
+              },
+              { key: "calendar" as TabKey, label: "Calendar", icon: <Calendar className="h-[18px] w-[18px]" /> },
+              { key: "order_book" as TabKey, label: "Orders", icon: <BookOpen className="h-[18px] w-[18px]" /> },
+            ]
+          ).map((item) => {
+            const isAct = activeTab === item.key && !selectedStyleId && !selectedBuyerPo && !selectedVendorId && !expandedGlobe;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => switchSidebarTab(item.key)}
+                className={`relative flex flex-col items-center justify-center gap-0.5 rounded-xl py-1 text-[10px] font-semibold transition ${
+                  isAct ? "text-[#DC5F30]" : "text-[#6E6A63]"
+                }`}
+              >
+                <span className="relative">
+                  {item.icon}
+                  {item.badge != null && item.badge > 0 && (
+                    <span className="absolute -right-2 -top-1 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-[#B83A34] px-1 text-[8.5px] font-bold text-white">
+                      {item.badge}
+                    </span>
+                  )}
+                </span>
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            className={`flex flex-col items-center justify-center gap-0.5 rounded-xl py-1 text-[10px] font-semibold transition ${
+              mobileMenuOpen ? "text-[#DC5F30]" : "text-[#6E6A63]"
+            }`}
+          >
+            <MoreHorizontal className="h-[18px] w-[18px]" />
+            <span>More</span>
+          </button>
+        </nav>
+      )}
 
       {/* CEO-Only Jarvis Executive AI Chief of Staff */}
       {isOwner && workspaceMode === "owner" && (

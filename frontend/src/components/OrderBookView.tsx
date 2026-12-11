@@ -380,8 +380,124 @@ export default function OrderBookView({ isOwner = false, users = [], onOpenStyle
         </div>
       )}
 
-      {/* Clean Expandable Order Book Table with Modern Frosted Headers & Buyer Logo Thumbnails */}
-      <div className="wt-card overflow-x-auto">
+      {/* True Mobile-First Order Cards (Zero Horizontal Table Scrolling on Phones!) */}
+      <div className="space-y-3 md:hidden">
+        {rows.map((r) => {
+          const isRowSelected = selectedPoIds.includes(r.id);
+          const isExpanded = Boolean(expandedPoIds[r.id]);
+          return (
+            <div
+              key={`mob-${r.id}`}
+              className={`wt-card p-4 transition ${isRowSelected ? "ring-2 ring-[#DC5F30]/55 bg-[#FFF6F0]/75" : ""}`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex min-w-0 items-start gap-2.5">
+                  <input
+                    type="checkbox"
+                    checked={isRowSelected}
+                    onChange={() =>
+                      setSelectedPoIds((prev) =>
+                        prev.includes(r.id) ? prev.filter((id) => id !== r.id) : [...prev, r.id]
+                      )
+                    }
+                    className="mt-1.5 h-4 w-4 shrink-0 cursor-pointer accent-[#DC5F30]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => onOpenBuyer(r.buyer_name, r.id)}
+                    className="flex min-w-0 items-center gap-2 text-left"
+                  >
+                    <BuyerLogoBadge buyerName={r.buyer_name} size="sm" />
+                    <div className="min-w-0">
+                      <div className="truncate text-sm font-semibold text-[#161514]">{r.buyer_name}</div>
+                      <div className="truncate text-[11px] text-[#7A766E]">
+                        PO {r.po_number} · {r.port_of_loading || "FOB"}
+                      </div>
+                    </div>
+                  </button>
+                </div>
+                {r.status === "pending_verification" ? (
+                  <span className="shrink-0 rounded-full bg-[#FFF4EE] px-2 py-0.5 text-[10px] font-semibold text-[#C25427]">
+                    Review
+                  </span>
+                ) : (
+                  <span className="wt-status-active inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold">
+                    <span className="wt-status-active-dot h-1.5 w-1.5 rounded-full" />
+                    Active
+                  </span>
+                )}
+              </div>
+
+              <div className="mt-3 grid grid-cols-3 gap-2 rounded-xl bg-white/50 p-2.5 text-[11px] tabular-nums">
+                <div>
+                  <div className="text-[10px] text-[#8C8880]">Order Value</div>
+                  <div className="font-bold text-[#94640A]">
+                    {r.total_value > 0 ? formatMoney(r.total_value, r.currency) : "PO pending"}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-[#8C8880]">Pieces</div>
+                  <div className="font-semibold text-[#161514]">
+                    {r.total_pieces > 0 ? r.total_pieces.toLocaleString() : "—"}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-[#8C8880]">Handover</div>
+                  <div className="font-semibold text-[#161514]">{fmtDate(r.delivery_date)}</div>
+                </div>
+              </div>
+
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-[#64615B]">
+                  {r.styles_count} {r.styles_count === 1 ? "style" : "styles"} ·{" "}
+                  <strong className="text-[#161514]">{r.merchandiser_name}</strong>
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => (r.styles.length > 1 ? toggleExpandPo(r.id) : r.styles[0] && onOpenStyle(r.styles[0].id))}
+                    className="rounded-lg bg-[#FFF3EC] px-2.5 py-1 font-semibold text-[#C84E21]"
+                  >
+                    {r.styles.length > 1 ? (isExpanded ? "Hide Styles" : `Styles (${r.styles.length})`) : "Open Style"}
+                  </button>
+                  {isOwner && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(r)}
+                      className="rounded-lg border border-[#E6E2D8] bg-white px-2 py-1 text-[#9E4742]"
+                      title="Delete order"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {isExpanded && r.styles.length > 0 && (
+                <div className="mt-3 space-y-1.5 border-t border-black/[0.06] pt-2.5">
+                  {r.styles.map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => onOpenStyle(s.id)}
+                      className="flex w-full items-center justify-between gap-2 rounded-xl bg-white/75 px-3 py-2 text-left text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-semibold text-[#161514]">{s.style_name}</div>
+                        <div className="text-[10px] text-[#7A766E]">{s.style_code} · {s.merchandiser_name}</div>
+                      </div>
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#DC5F30]" />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Desktop Expandable Order Book Table with Modern Frosted Headers & Buyer Logo Thumbnails */}
+      <div className="wt-card hidden overflow-x-auto md:block">
         <table className="w-full text-left text-xs">
           <thead>
             <tr className="border-b border-[#E5E1D8] bg-white/55 text-[11px] font-bold uppercase tracking-[0.06em] text-[#2A2825]">
