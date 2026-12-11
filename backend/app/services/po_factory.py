@@ -608,12 +608,12 @@ def create_or_revise_po_from_extraction(
             for s in extracted_for_json["styles"]
         ]
 
-    # If an unapproved pending Tech Pack is re-uploaded and now splits into MORE styles (e.g. 2-Pack upgrade: 1 -> 2 styles),
-    # replace the unapproved pending draft cleanly so all split pack styles & cropped thumbnails appear immediately!
+    # If an unapproved pending Tech Pack or Excel Tracker is re-uploaded and now extracts MORE styles
+    # (e.g. 2-Pack split 1 -> 2, or multi-tab Excel 2 -> 12), replace the unapproved pending draft cleanly!
     if (
         existing
         and existing.status == "pending_verification"
-        and extracted.get("document_type") == "tech_pack"
+        and extracted.get("document_type") in ("tech_pack", "tracker_sheet")
         and len(extracted.get("styles") or []) > len([s for s in existing.styles if s.deleted_at is None])
     ):
         db.delete(existing)
