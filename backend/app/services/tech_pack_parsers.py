@@ -1501,6 +1501,7 @@ def parse_kik_pdm(
         "penalty_warnings": penalty_warnings,
         "visual_pages_detected": visual_pages,
         "vision_enrichment_status": "completed" if vision_data else ("ready_needs_api_key" if visual_pages else "not_needed"),
+        "vision_model_used": (vision_data or {}).get("model_used", ""),
         "extraction_engine": "deterministic_kik_pdm_v1",
         "confidence": 0.97,
     }
@@ -1868,6 +1869,7 @@ def parse_woolworth_artwork(
         "penalty_warnings": penalty_warnings,
         "visual_pages_detected": visual_pages,
         "vision_enrichment_status": "completed" if vision_data else ("ready_needs_api_key" if visual_pages else "not_needed"),
+        "vision_model_used": (vision_data or {}).get("model_used", ""),
         "extraction_engine": "deterministic_woolworth_artwork_v1",
         "confidence": 0.96,
     }
@@ -2211,6 +2213,7 @@ def parse_waveplm_tech_pack(
         "penalty_warnings": all_warnings,
         "visual_pages_detected": visual_pages,
         "vision_enrichment_status": "completed" if vision_data else ("ready_needs_api_key" if visual_pages else "not_needed"),
+        "vision_model_used": (vision_data or {}).get("model_used", ""),
         "extraction_engine": "deterministic_waveplm_multistyle_v1",
         "confidence": 0.96,
     }
@@ -2564,6 +2567,7 @@ def parse_lpp_sinsay_tech_pack(
         "penalty_warnings": penalty_warnings,
         "visual_pages_detected": visual_pages,
         "vision_enrichment_status": "completed" if vision_data else ("ready_needs_api_key" if visual_pages else "not_needed"),
+        "vision_model_used": (vision_data or {}).get("model_used", ""),
         "extraction_engine": "deterministic_lpp_sinsay_techpack_v1",
         "confidence": 0.97,
     }

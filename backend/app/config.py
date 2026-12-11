@@ -46,9 +46,14 @@ SUPPORTED_GEMINI_MODELS = [
         "description": "Fast, high-accuracy multimodal Vision OCR for print dimensions, placements & tech pack diagrams.",
     },
     {
-        "id": "gemini-4-argon",
-        "label": "Gemini 4 Argon (Deep Reasoning)",
-        "description": "Stronger reasoning for dense multi-table construction sheets and complex buyer compliance rules.",
+        "id": "gemini-4-neon",
+        "label": "Gemini 4 Neon (Frontier Intelligence)",
+        "description": "Frontier-level intelligence for complex multi-style tech packs, dense stitch callouts & compliance clauses.",
+    },
+    {
+        "id": "gemini-3.8-flash",
+        "label": "Gemini 3.8 Flash (Most Intelligent Flash)",
+        "description": "Most intelligent Flash model — high precision on technical measurements at fast Flash speed.",
     },
     {
         "id": "gemini-3.5-flash-lite",
@@ -65,6 +70,8 @@ def normalize_gemini_model(model_name: Optional[str]) -> str:
     if not m:
         return "gemini-4-hydrogen"
     low = m.lower()
+    if low == "gemini-4-argon":
+        return "gemini-4-neon"
     if any(low.startswith(p) for p in _DEPRECATED_MODEL_PREFIXES):
         return "gemini-4-hydrogen"
     return m

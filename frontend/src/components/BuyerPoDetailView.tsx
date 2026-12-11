@@ -215,15 +215,17 @@ export default function BuyerPoDetailView({
 
         {/* 4 Buyer-Level KPI Cards */}
         <div className="mt-5 grid grid-cols-2 gap-3.5 lg:grid-cols-4">
-          <div className="wt-glass-subcard rounded-2xl p-4">
-            <div className="flex items-center justify-between text-[11px] font-semibold text-[#64615B]">
+          <div className="wt-gold-glass rounded-2xl p-4">
+            <div className="flex items-center justify-between text-[11px] font-semibold text-[#7A5410]">
               <span>Buyer Order Value</span>
-              <Wallet className="h-4 w-4 text-[#DC5F30]" />
+              <span className="wt-gold-icon flex h-7 w-7 items-center justify-center rounded-lg">
+                <Wallet className="h-3.5 w-3.5" />
+              </span>
             </div>
-            <div className="mt-2 text-2xl font-bold tracking-tight text-[#DC5F30] tabular-nums">
+            <div className="wt-gold-text mt-2 text-2xl font-bold tracking-tight tabular-nums">
               {sum.total_inr > 0 ? formatInrCompact(sum.total_inr) : "PO Pending"}
             </div>
-            <div className="mt-1 text-[11px] text-[#64615B] tabular-nums">
+            <div className="mt-1 text-[11px] font-medium text-[#7D6C4A] tabular-nums">
               {sum.total_inr > 0 ? formatCurrencyBuckets(sum.by_currency) : "Standalone Tech Pack / RfQ"}
             </div>
           </div>

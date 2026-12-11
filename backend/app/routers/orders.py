@@ -94,6 +94,95 @@ def serialize_po(
     except Exception:
         raw_ext = {}
 
+    has_pdf = bool(po.stored_pdf_path and Path(po.stored_pdf_path).is_file())
+    vision_model_used = (
+        raw_ext.get("vision_model_used")
+        or (raw_ext.get("vision_data") or {}).get("model_used")
+        or ""
+    )
+
+    styles_preview_items = []
+    vision_specs_all = []
+    seen_vision_keys: set[tuple] = set()
+    for s in active_styles:
+        comps = json.loads(s.components_json or "[]")
+        trims = json.loads(s.trims_bom_json or "[]")
+        comp_rules = json.loads(s.compliance_checklist_json or "[]")
+        art_specs = json.loads(s.artwork_specs_json or "[]")
+        rev_comments = json.loads(s.revision_comments_json or "[]")
+        colors_l = json.loads(s.colors_json or "[]")
+        sizes_l = json.loads(s.sizes_json or "[]")
+
+        # Collect linked page numbers for this style from artwork_specs / vision pages
+        linked_pages = sorted(
+            {
+                int(a["page_number"])
+                for a in art_specs
+                if isinstance(a, dict) and isinstance(a.get("page_number"), int) and a["page_number"] >= 1
+            }
+        )
+
+        styles_preview_items.append(
+            {
+                "id": s.id,
+                "style_code": s.style_code,
+                "style_name": s.style_name,
+                "pdm_number": s.pdm_number or "",
+                "licensor": s.licensor or "",
+                "license_name": s.license_name or "",
+                "fob_price": round(float(s.fob_price or 0.0), 2),
+                "thumbnail_url": s.thumbnail_url,
+                "fabric_description": s.fabric_description,
+                "colors": colors_l,
+                "sizes": sizes_l,
+                "total_pieces": s.total_pieces,
+                "total_value": s.total_value,
+                "spec_status": getattr(s, "spec_status", "complete") or "complete",
+                "sample_size": getattr(s, "sample_size", "") or "",
+                "photo_size": getattr(s, "photo_size", "") or "",
+                "status": s.status,
+                "merchandiser_name": (
+                    users_map[s.assigned_merchandiser_id].name
+                    if s.assigned_merchandiser_id in users_map
+                    else (users_map[po.assigned_merchandiser_id].name if po.assigned_merchandiser_id in users_map else "Unassigned")
+                ),
+                "manager_name": (
+                    users_map[s.assigned_manager_id].name
+                    if s.assigned_manager_id in users_map
+                    else (users_map[po.assigned_manager_id].name if po.assigned_manager_id in users_map else "Unassigned")
+                ),
+                "components_count": len(comps),
+                "trims_count": len(trims),
+                "compliance_count": len(comp_rules),
+                "artwork_count": len(art_specs),
+                "components": comps,
+                "trims_bom": trims,
+                "compliance_checklist": comp_rules,
+                "artwork_specs": art_specs,
+                "revision_comments": rev_comments,
+                "linked_pages": linked_pages,
+            }
+        )
+        for a in art_specs:
+            if isinstance(a, dict) and a.get("source") == "gemini_vision":
+                vkey = (
+                    a.get("page_number"),
+                    str(a.get("placement") or a.get("combo") or "").strip().lower(),
+                    str(a.get("print_type") or "").strip().lower(),
+                    str(a.get("dimensions") or "").strip().lower(),
+                )
+                if vkey in seen_vision_keys:
+                    continue
+                seen_vision_keys.add(vkey)
+                vision_specs_all.append(
+                    {
+                        **a,
+                        "style_id": s.id,
+                        "style_code": s.style_code,
+                        "style_name": s.style_name,
+                    }
+                )
+
     return {
         "id": po.id,
         "buyer_name": po.buyer_name,
@@ -106,6 +195,7 @@ def serialize_po(
         "order_phase": getattr(po, "order_phase", "") or "",
         "visual_pages_detected": raw_ext.get("visual_pages_detected") or [],
         "vision_enrichment_status": raw_ext.get("vision_enrichment_status", "not_needed"),
+        "vision_model_used": vision_model_used,
         "deleted_at": po.deleted_at.isoformat() if po.deleted_at else None,
         "order_date": po.order_date,
         "earliest_shipment_date": po.earliest_shipment_date,
@@ -120,35 +210,7 @@ def serialize_po(
         "style_name": po.style_name,
         "styles_count": len(active_styles) or 1,
         "style_ids": [s.id for s in active_styles],
-        "styles_preview": [
-            {
-                "id": s.id,
-                "style_code": s.style_code,
-                "style_name": s.style_name,
-                "thumbnail_url": s.thumbnail_url,
-                "fabric_description": s.fabric_description,
-                "total_pieces": s.total_pieces,
-                "total_value": s.total_value,
-                "spec_status": getattr(s, "spec_status", "complete") or "complete",
-                "sample_size": getattr(s, "sample_size", "") or "",
-                "status": s.status,
-                "merchandiser_name": (
-                    users_map[s.assigned_merchandiser_id].name
-                    if s.assigned_merchandiser_id in users_map
-                    else (users_map[po.assigned_merchandiser_id].name if po.assigned_merchandiser_id in users_map else "Unassigned")
-                ),
-                "manager_name": (
-                    users_map[s.assigned_manager_id].name
-                    if s.assigned_manager_id in users_map
-                    else (users_map[po.assigned_manager_id].name if po.assigned_manager_id in users_map else "Unassigned")
-                ),
-                "components_count": len(json.loads(s.components_json or "[]")),
-                "trims_count": len(json.loads(s.trims_bom_json or "[]")),
-                "compliance_count": len(json.loads(s.compliance_checklist_json or "[]")),
-                "artwork_count": len(json.loads(s.artwork_specs_json or "[]")),
-            }
-            for s in active_styles
-        ],
+        "styles_preview": styles_preview_items,
         "season": po.season,
         "hs_code": po.hs_code,
         "fabric_description": po.fabric_description,
@@ -168,15 +230,8 @@ def serialize_po(
         "all_math_passed": po.all_math_passed,
         "extraction_engine": po.extraction_engine,
         "confidence": po.confidence,
-        "vision_enrichment_status": (json.loads(po.raw_extracted_json or "{}") or {}).get("vision_enrichment_status", "not_needed"),
-        "visual_pages_detected": (json.loads(po.raw_extracted_json or "{}") or {}).get("visual_pages_detected", []),
-        "has_stored_pdf": bool(po.stored_pdf_path and Path(po.stored_pdf_path).is_file()),
-        "vision_specs_preview": [
-            {**a, "style_code": s.style_code}
-            for s in active_styles
-            for a in json.loads(s.artwork_specs_json or "[]")
-            if isinstance(a, dict) and a.get("source") == "gemini_vision"
-        ][:12],
+        "has_stored_pdf": has_pdf,
+        "vision_specs_preview": vision_specs_all[:40],
         "source_filename": po.source_filename,
         "email_subject": po.email_subject,
         "email_body_excerpt": po.email_body_excerpt,
@@ -769,13 +824,22 @@ def run_vision_ocr_on_po(
 
     total_counts = {"prints": 0, "stitch": 0, "trims": 0, "compliance": 0}
     active_styles = [s for s in po.styles if s.deleted_at is None]
+    page_texts_upper = [t.upper() for t in page_texts]
     for st in active_styles:
+        st_page_range = None
+        if len(active_styles) > 1 and st.style_code and len(st.style_code.strip()) >= 4:
+            needle = st.style_code.strip().upper()
+            matched_p = [idx + 1 for idx, txt in enumerate(page_texts_upper) if needle in txt]
+            if matched_p:
+                lo, hi = min(matched_p), max(matched_p)
+                if hi - lo <= 12:
+                    st_page_range = (lo, hi)
         entry = {
             "artwork_specs": json.loads(st.artwork_specs_json or "[]"),
             "trims_bom": json.loads(st.trims_bom_json or "[]"),
             "compliance_checklist": json.loads(st.compliance_checklist_json or "[]"),
         }
-        c = merge_vision_data_into_style_entry(entry, vision_data)
+        c = merge_vision_data_into_style_entry(entry, vision_data, page_range=st_page_range)
         for k in total_counts:
             total_counts[k] += c[k]
         st.artwork_specs_json = json.dumps(entry["artwork_specs"])
@@ -825,6 +889,7 @@ def run_vision_ocr_on_po(
     raw_meta = json.loads(po.raw_extracted_json or "{}")
     if isinstance(raw_meta, dict):
         raw_meta["vision_enrichment_status"] = "completed"
+        raw_meta["vision_model_used"] = vision_data.get("model_used", get_effective_gemini_model())
         raw_meta["visual_pages_detected"] = visual_pages
         raw_meta["vision_pages_analyzed"] = pages_analyzed
         po.raw_extracted_json = json.dumps(raw_meta)

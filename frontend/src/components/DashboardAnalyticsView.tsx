@@ -15,6 +15,7 @@ import {
   Layers,
   Palette,
   RefreshCw,
+  Sparkles,
   TrendingUp,
   Upload,
   Wallet,
@@ -241,6 +242,8 @@ export default function DashboardAnalyticsView({
     day: "numeric",
     year: "numeric",
   });
+  const hourNow = new Date().getHours();
+  const timeGreeting = hourNow < 12 ? "Good morning" : hourNow < 17 ? "Good afternoon" : "Good evening";
 
   return (
     <div className="space-y-6">
@@ -251,9 +254,14 @@ export default function DashboardAnalyticsView({
             <h1 className="text-[26px] font-semibold tracking-[-0.025em] text-[#161514]">
               {data.scope?.title || "Merchandising Overview"}
             </h1>
-            {data.scope?.role === "manager" && (
+            {data.scope?.role === "manager" ? (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-[#F2D5C5] bg-[#FFF4EE]/90 px-3 py-0.5 text-[11px] font-semibold text-[#C25427]">
                 Team Manager Scope
+              </span>
+            ) : (
+              <span className="wt-gold-pill inline-flex items-center gap-1.5 rounded-full px-3 py-0.5 text-[11px] font-semibold">
+                <Sparkles className="h-3 w-3 text-[#B88214]" />
+                {timeGreeting} · {onTrackPct}% on schedule
               </span>
             )}
           </div>
@@ -399,12 +407,13 @@ export default function DashboardAnalyticsView({
           label={isOwner ? "Confirmed Order Book" : "My Team Order Book"}
           value={formatInrCompact(summary.total_value_inr)}
           badge={`${summary.total_orders} POs`}
-          badgeTone="green"
+          badgeTone="gold"
           sub={`${summary.total_pieces.toLocaleString()} pcs${summary.rfq_inquiries_count ? ` · ${summary.rfq_inquiries_count} RfQ` : ""}`}
-          icon={<Wallet className="h-4 w-4 text-[#4B755D]" />}
-          iconBg="bg-[#EDF3EE]"
+          icon={<Wallet className="h-4 w-4 text-[#8D5F08]" />}
+          iconBg="wt-gold-icon"
           sparkPoints={[42, 48, 45, 58, 62, 71, 78]}
-          sparkColor="#6E997E"
+          sparkColor="#C6921F"
+          gold
           onClick={() => onGoToTab("order_book")}
         />
       </div>
@@ -791,31 +800,34 @@ export default function DashboardAnalyticsView({
         </section>
       </div>
 
-      {/* ROW 4 (VISUALIZATIONS — Elevated Glassmorphism): Shipment Runway & Export Value (8 cols) + Merchandisers Team Grid (4 cols) */}
+      {/* ROW 4 (VISUALIZATIONS — Champagne Gold Money Runway + Apple Glass Merchandisers) */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        <section className="wt-hero-glass flex flex-col justify-between p-6 lg:col-span-8">
+        <section className="wt-gold-glass flex flex-col justify-between p-6 lg:col-span-8">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <div className="text-[13px] font-semibold text-[#5B5852]">Shipment Runway &amp; Export Value</div>
+              <div className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[#7A5410]">
+                <Wallet className="h-3.5 w-3.5 text-[#B88214]" />
+                Shipment Runway &amp; Export Value
+              </div>
               <div className="mt-1.5 flex flex-wrap items-baseline gap-2.5">
-                <span className="text-[28px] font-bold leading-none tracking-[-0.03em] text-[#161514] tabular-nums">
+                <span className="wt-gold-text text-[30px] font-bold leading-none tracking-[-0.03em] tabular-nums">
                   {formatInrCompact(summary.total_value_inr)}
                 </span>
-                <span className="inline-flex items-center gap-1 rounded-full bg-[#EDF3EE] px-2.5 py-0.5 text-[11px] font-semibold text-[#3F6951]">
-                  <TrendingUp className="h-3 w-3" />
+                <span className="wt-gold-pill inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold">
+                  <TrendingUp className="h-3 w-3 text-[#9F6F10]" />
                   {summary.on_time_styles + summary.waiting_styles} of {summary.active_styles} healthy
                 </span>
-                <span className="text-xs text-[#8C8880]">across {by_buyer.length} active buyers</span>
+                <span className="text-xs text-[#7D6C4A]">across {by_buyer.length} active buyers</span>
               </div>
             </div>
 
-            <div className="flex items-center gap-4 text-[11px] font-medium text-[#8C8880]">
+            <div className="flex items-center gap-4 text-[11px] font-medium text-[#7D6C4A]">
               <span className="inline-flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-[#DC5F30]" />
+                <span className="h-2 w-2 rounded-full bg-[#C6921F]" />
                 INR Value
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-[#C9C5BC]" />
+                <span className="h-2 w-2 rounded-full bg-[#B9B2A3]" />
                 Piece Volume
               </span>
             </div>
@@ -825,9 +837,14 @@ export default function DashboardAnalyticsView({
             <svg viewBox={`0 0 ${chartW} ${chartH}`} className="h-[185px] w-full overflow-visible">
               <defs>
                 <linearGradient id="wtRunwayFill" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#DC5F30" stopOpacity="0.20" />
-                  <stop offset="75%" stopColor="#F0804B" stopOpacity="0.04" />
+                  <stop offset="0%" stopColor="#D49E24" stopOpacity="0.28" />
+                  <stop offset="70%" stopColor="#E6BC52" stopOpacity="0.07" />
                   <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
+                </linearGradient>
+                <linearGradient id="wtGoldStroke" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0%" stopColor="#B67F12" />
+                  <stop offset="50%" stopColor="#D9A326" />
+                  <stop offset="100%" stopColor="#9C6A0B" />
                 </linearGradient>
               </defs>
 
@@ -840,7 +857,7 @@ export default function DashboardAnalyticsView({
                     x2={chartW - padR}
                     y1={y}
                     y2={y}
-                    stroke="#F1EFEA"
+                    stroke="#EBDDBB"
                     strokeDasharray="3 4"
                     strokeWidth="1"
                   />
@@ -850,21 +867,21 @@ export default function DashboardAnalyticsView({
               <path
                 d={pcsPath}
                 fill="none"
-                stroke="#CBC6BC"
+                stroke="#BEB6A4"
                 strokeWidth="1.8"
                 strokeDasharray="3 4"
                 strokeLinecap="round"
               />
               <path d={areaPath} fill="url(#wtRunwayFill)" />
-              <path d={valuePath} fill="none" stroke="#DC5F30" strokeWidth="2.4" strokeLinecap="round" />
+              <path d={valuePath} fill="none" stroke="url(#wtGoldStroke)" strokeWidth="2.8" strokeLinecap="round" />
 
               <line
                 x1={focusedPt.x}
                 x2={focusedPt.x}
                 y1={focusedPt.y}
                 y2={chartH - padB}
-                stroke="#DC5F30"
-                strokeOpacity="0.35"
+                stroke="#C6921F"
+                strokeOpacity="0.45"
                 strokeDasharray="3 3"
               />
 
@@ -881,16 +898,16 @@ export default function DashboardAnalyticsView({
                     <circle
                       cx={pt.x}
                       cy={pt.y}
-                      r={isFocused ? 5.5 : 3}
-                      fill={isFocused ? "#DC5F30" : "#FFFFFF"}
-                      stroke="#DC5F30"
+                      r={isFocused ? 5.5 : 3.2}
+                      fill={isFocused ? "#C6921F" : "#FFFFFF"}
+                      stroke="#B88214"
                       strokeWidth={isFocused ? 3 : 2}
                     />
                     <text
                       x={pt.x}
                       y={chartH - 6}
                       textAnchor="middle"
-                      className={`text-[11px] ${isFocused ? "fill-[#161514] font-semibold" : "fill-[#9A968E]"}`}
+                      className={`text-[11px] ${isFocused ? "fill-[#6E4906] font-semibold" : "fill-[#8F8063]"}`}
                     >
                       {runwaySeries[idx].label}
                     </text>
@@ -901,41 +918,41 @@ export default function DashboardAnalyticsView({
 
             {focusedMonth && (
               <div
-                className="wt-glass-pill pointer-events-none absolute top-1 rounded-2xl px-3.5 py-2 transition-all"
+                className="wt-glass-pill pointer-events-none absolute top-1 rounded-2xl border-[#EED79A] px-3.5 py-2 transition-all"
                 style={{
                   left: `clamp(8px, calc(${(focusedPt.x / chartW) * 100}% - 68px), calc(100% - 175px))`,
                 }}
               >
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8C8880]">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8E6F2E]">
                   {focusedMonth.label} Shipments
                 </div>
-                <div className="mt-1 flex items-center gap-2 text-xs font-bold text-[#161514] tabular-nums">
-                  <span className="h-2 w-2 rounded-full bg-[#DC5F30]" />
+                <div className="mt-1 flex items-center gap-2 text-xs font-bold text-[#8A5D08] tabular-nums">
+                  <span className="h-2 w-2 rounded-full bg-[#C6921F]" />
                   {formatInrCompact(focusedMonth.value_inr)}
                 </div>
                 <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[#5B5852] tabular-nums">
-                  <span className="h-2 w-2 rounded-full bg-[#C9C5BC]" />
+                  <span className="h-2 w-2 rounded-full bg-[#BEB6A4]" />
                   {focusedMonth.pieces.toLocaleString()} pcs
                 </div>
               </div>
             )}
           </div>
 
-          <div className="mt-4 grid grid-cols-3 gap-4 border-t border-[#F2F0EB] pt-4">
+          <div className="mt-4 grid grid-cols-3 gap-4 border-t border-[#EEDCB0]/70 pt-4">
             {currencyEntries.slice(0, 3).map(([curr, amt], idx) => {
-              const dotColors = ["bg-[#DC5F30]", "bg-[#6E997E]", "bg-[#8B6F99]"];
+              const dotColors = ["bg-[#C6921F]", "bg-[#568468]", "bg-[#DC5F30]"];
               return (
                 <button
                   key={curr}
                   type="button"
                   onClick={() => onGoToTab("order_book")}
-                  className="group text-left"
+                  className="group rounded-xl p-1.5 text-left transition hover:bg-white/55"
                 >
-                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#8C8880]">
+                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#7D6C4A]">
                     <span className={`h-2 w-2 rounded-full ${dotColors[idx % dotColors.length]}`} />
                     {curr} Confirmed
                   </div>
-                  <div className="mt-1 text-base font-bold tracking-tight text-[#161514] tabular-nums group-hover:text-[#DC5F30] sm:text-lg">
+                  <div className="wt-gold-text mt-1 text-base font-bold tracking-tight tabular-nums sm:text-lg">
                     {formatMoney(amt, curr)}
                   </div>
                 </button>
@@ -1029,22 +1046,26 @@ function KpiSparkCard({
   iconBg,
   sparkPoints,
   sparkColor,
+  gold = false,
   onClick,
 }: {
   testId: string;
   label: string;
   value: string;
   badge: string;
-  badgeTone: "green" | "red" | "orange";
+  badgeTone: "green" | "red" | "orange" | "gold";
   sub: string;
   icon: React.ReactNode;
   iconBg: string;
   sparkPoints: number[];
   sparkColor: string;
+  gold?: boolean;
   onClick: () => void;
 }) {
   const badgeCls =
-    badgeTone === "red"
+    badgeTone === "gold"
+      ? "wt-gold-pill"
+      : badgeTone === "red"
       ? "bg-[#FBF1F0] text-[#9E4742]"
       : badgeTone === "orange"
       ? "bg-[#FFF4EE] text-[#C25427]"
@@ -1055,21 +1076,31 @@ function KpiSparkCard({
       type="button"
       data-testid={testId}
       onClick={onClick}
-      className="wt-hero-glass wt-hero-glass-hover group flex w-full flex-col justify-between p-5 text-left"
+      className={`${
+        gold ? "wt-gold-glass wt-gold-glass-hover" : "wt-hero-glass wt-hero-glass-hover"
+      } group flex w-full flex-col justify-between p-5 text-left`}
     >
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[13px] font-medium text-[#64615B] group-hover:text-[#161514]">{label}</span>
-        <span className={`flex h-8 w-8 items-center justify-center rounded-xl ${iconBg}`}>{icon}</span>
+        <span className={`text-[13px] font-medium ${gold ? "text-[#7A5410]" : "text-[#64615B] group-hover:text-[#161514]"}`}>
+          {label}
+        </span>
+        <span className={`flex h-9 w-9 items-center justify-center rounded-xl transition group-hover:scale-105 ${iconBg}`}>
+          {icon}
+        </span>
       </div>
 
-      <div className="mt-3 text-[30px] font-bold leading-none tracking-[-0.03em] text-[#161514] tabular-nums">
+      <div
+        className={`mt-3 text-[30px] font-bold leading-none tracking-[-0.03em] tabular-nums ${
+          gold ? "wt-gold-text" : "text-[#161514]"
+        }`}
+      >
         {value}
       </div>
 
       <div className="mt-4 flex items-end justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
           <span className={`rounded-full px-2 py-0.5 font-semibold tabular-nums ${badgeCls}`}>{badge}</span>
-          <span className="text-[#8C8880]">{sub}</span>
+          <span className={gold ? "text-[#7D6C4A]" : "text-[#8C8880]"}>{sub}</span>
         </div>
         <MiniSparkline points={sparkPoints} color={sparkColor} />
       </div>

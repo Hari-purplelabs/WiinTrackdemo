@@ -186,6 +186,24 @@ def test_auth_rbac_dag_styles_vendors_and_analytics():
         assert "Sample Sent" in sent_log["title"] and "Completed" not in sent_log["title"]
         assert "DHL-9921" in sent_log["message_body"]
 
+        # Verify Gemini models catalog (Gemini 4 Hydrogen, Gemini 4 Neon, Gemini 3.8 Flash, Gemini 3.5 Flash-Lite — NO Argon)
+        # + CEO toggleable style_risk_row_tints setting!
+        cfg_get = client.get("/api/settings", headers=owner_h).json()
+        model_ids = [m["id"] for m in cfg_get.get("gemini_models", [])]
+        assert model_ids == ["gemini-4-hydrogen", "gemini-4-neon", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+        assert cfg_get["integrations"].get("style_risk_row_tints") is False
+        cfg_patched = client.patch(
+            "/api/settings",
+            json={"integrations": {"style_risk_row_tints": True, "gemini_model": "gemini-3.8-flash"}},
+            headers=owner_h,
+        ).json()
+        assert cfg_patched["integrations"]["style_risk_row_tints"] is True
+        assert cfg_patched["integrations"]["gemini_model"] == "gemini-3.8-flash"
+
+        # Verify Manager Priya gets 403 trying to send Ask Reason on Karthik's style checkpoint!
+        ww_cp_id = detail["checkpoints"][1]["id"]
+        assert client.post(f"/api/notifications/ask-reason/{ww_cp_id}", json={}, headers=priya_h).status_code == 403
+
         # Verify Escalation Sweep generates human-readable durations (never raw '.0h' / '94.3h') and timely Due Soon alerts!
         sweep_res = client.post("/api/notifications/run-sweep", headers=owner_h)
         assert sweep_res.status_code == 200
@@ -195,6 +213,7 @@ def test_auth_rbac_dag_styles_vendors_and_analytics():
             assert "URGENT CALL TRIGGERED:" not in lg["title"]
             assert "NONE YET — Ask Reason!" not in lg["message_body"]
             assert ".0h" not in lg["title"] and ".0h" not in lg["message_body"]
+            assert "in Wintrack." not in lg["message_body"]
         # Post-Handover date rejected cleanly (422)
         assert client.patch(f"/api/checkpoints/{lab_dip['id']}", json={"target_date": "2028-09-01"}, headers=owner_h).status_code == 422
         # New-Year rollover typo before PO date rejected cleanly (422)

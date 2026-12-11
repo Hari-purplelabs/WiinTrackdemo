@@ -15,12 +15,27 @@ interface Props {
   sortBy: string;
   initialFilter?: "all" | "late" | "on_time";
   stageFilter?: { key: string; label: string } | null;
+  riskRowTints?: boolean;
   canPin?: boolean;
   onClearStageFilter?: () => void;
   onChangePage: (page: number) => void;
   onChangeSort: (sort: string) => void;
   onOpenStyle: (styleId: number) => void;
   onRefresh: () => void;
+}
+
+function getStyleRiskRowClass(st: StyleItem): string {
+  const steps = st.timeline_steps || [];
+  let reds = 0;
+  let oranges = 0;
+  for (const s of steps) {
+    if (s.color === "red") reds += 1;
+    else if (s.color === "orange" || s.color === "amber") oranges += 1;
+  }
+  if (reds > 1 || oranges > 3) return "wt-risk-red";
+  if (reds === 1 || oranges >= 2) return "wt-risk-dark-orange";
+  if (oranges === 1 || st.schedule_state === "attention") return "wt-risk-light-orange";
+  return "wt-risk-green";
 }
 
 function formatDateShort(iso: string | null): string {
@@ -44,6 +59,7 @@ export default function StylesView({
   sortBy,
   initialFilter = "all",
   stageFilter = null,
+  riskRowTints = false,
   canPin = true,
   onClearStageFilter,
   onChangePage,
@@ -183,6 +199,24 @@ export default function StylesView({
         </div>
       )}
 
+      {riskRowTints && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-2xl border border-white/80 bg-white/65 px-4 py-2 text-[11px] text-[#5B5852] backdrop-blur-md">
+          <span className="font-semibold text-[#161514]">Row Highlight Mode ON:</span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-full bg-[#649979]" /> All green
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-full bg-[#E59B5C]" /> 1 orange (light orange)
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-full bg-[#D45E2A]" /> 2–3 oranges or 1 red (dark orange)
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-full bg-[#B84A45]" /> &gt;3 oranges or &gt;1 red (red)
+          </span>
+        </div>
+      )}
+
       {filtered.length === 0 ? (
         <div className="wt-card p-12 text-center text-sm text-[#8C8880]">
           No styles match this filter right now.
@@ -201,11 +235,13 @@ export default function StylesView({
               ? { cls: "bg-[#EDF3EE] text-[#3F6951]", dot: "bg-[#6E997E]" }
               : { cls: "bg-[#FBF6EC] text-[#8E642A]", dot: "bg-[#C28D47]" };
 
+            const riskTintCls = riskRowTints ? getStyleRiskRowClass(st) : "";
+
             return (
               <div
                 key={st.id}
                 onClick={() => onOpenStyle(st.id)}
-                className="wt-card wt-card-hover group cursor-pointer p-5"
+                className={`wt-card wt-card-hover group cursor-pointer p-5 ${riskTintCls}`}
               >
                 <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
                   <div className="flex min-w-0 flex-1 items-start gap-4">

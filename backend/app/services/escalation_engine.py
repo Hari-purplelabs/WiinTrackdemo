@@ -678,8 +678,9 @@ def notify_daily_briefs(db: Session, now_ist: datetime) -> int:
     top_delay_line = ""
     worst_lag = 0.0
 
-    # Track per-merchandiser daily counts
+    # Track per-merchandiser and per-manager daily counts
     merch_buckets: Dict[int, Dict[str, Any]] = {}
+    mgr_buckets: Dict[int, Dict[str, Any]] = {}
 
     for st in active_styles:
         enabled = [c for c in st.checkpoints if c.is_enabled]
@@ -692,6 +693,10 @@ def notify_daily_briefs(db: Session, now_ist: datetime) -> int:
         st_due24 = False
         eff_merch, _ = resolve_effective_assignee_from_map(users_map, st.assigned_merchandiser_id or st.po.assigned_merchandiser_id, now)
         mb = merch_buckets.setdefault(eff_merch.id, {"overdue": 0, "due48": 0, "waiting": 0, "top": ""}) if eff_merch else None
+        mgr_id = st.assigned_manager_id or st.po.assigned_manager_id or (eff_merch.manager_id if eff_merch else None)
+        mgb = mgr_buckets.setdefault(mgr_id, {"styles": 0, "overdue": 0, "due24": 0, "top": ""}) if mgr_id else None
+        if mgb is not None:
+            mgb["styles"] += 1
 
         for cp in enabled:
             if cp.status in ("approved", "not_applicable"):
@@ -710,6 +715,9 @@ def notify_daily_briefs(db: Session, now_ist: datetime) -> int:
                     mb["overdue"] += 1
                     if not mb["top"]:
                         mb["top"] = f" Priority: {st.po.buyer_name} — {cp.stage_label} ({format_duration_human(lag_h)} overdue)."
+                if mgb is not None and not mgb["top"]:
+                    mname = eff_merch.name if eff_merch else "Unassigned"
+                    mgb["top"] = f" Top delay: {st.po.buyer_name} — {cp.stage_label} ({format_duration_human(lag_h)} overdue, {mname})."
                 if lag_h > worst_lag:
                     worst_lag = lag_h
                     mname = eff_merch.name if eff_merch else "Unassigned"
@@ -723,8 +731,12 @@ def notify_daily_briefs(db: Session, now_ist: datetime) -> int:
 
         if st_late:
             late_styles += 1
+            if mgb is not None:
+                mgb["overdue"] += 1
         elif st_due24:
             due_24h_styles += 1
+            if mgb is not None:
+                mgb["due24"] += 1
 
     on_track_cnt = max(len(active_styles) - late_styles - due_24h_styles, 0)
     sent_count = 0
@@ -745,6 +757,26 @@ def notify_daily_briefs(db: Session, now_ist: datetime) -> int:
             event_type="morning_brief",
             title=owner_title,
             message_body=owner_body,
+        )
+        sent_count += 1
+
+    # Scoped Team Morning Brief for each active Manager
+    for m in [x for x in users if x.role == "manager"]:
+        mb_mgr = mgr_buckets.get(m.id)
+        if not mb_mgr or mb_mgr["styles"] == 0:
+            continue
+        on_track_m = max(mb_mgr["styles"] - mb_mgr["overdue"] - mb_mgr["due24"], 0)
+        record_notification(
+            db,
+            recipient=m,
+            channel="app_push",
+            escalation_level=0,
+            event_type="morning_brief",
+            title=f"Team Morning Brief · {today_label} · {mb_mgr['styles']} Active Styles",
+            message_body=(
+                f"Good morning {m.name.split()[0]}! Your team today: {mb_mgr['styles']} active styles "
+                f"({on_track_m} on track, {mb_mgr['overdue']} overdue, {mb_mgr['due24']} due within 24 hours).{mb_mgr['top']}"
+            ),
         )
         sent_count += 1
 
@@ -895,8 +927,8 @@ def run_escalation_sweep(db: Session) -> Dict[str, Any]:
 
             lag_h = compute_lag_hours(cp, now)
 
-            # Skip locked future steps unless their explicit buyer deadline has already crossed
-            if not unlocked and lag_h <= 0:
+            # Skip locked downstream steps (only alert actionable unlocked checkpoints — matches UI DAG gate!)
+            if not unlocked:
                 continue
 
             due_lbl = format_short_date_str(cp.target_date)
@@ -1043,7 +1075,7 @@ def run_escalation_sweep(db: Session) -> Dict[str, Any]:
                     title=f"WhatsApp Reminder · {cp.stage_label} ({lag_lbl} overdue)",
                     message_body=(
                         f"Hi {merch.name.split()[0]}{cover_note}, '{cp.stage_label}' for {po.buyer_name} — {style.style_name} "
-                        f"(PO {po.po_number}) is now {lag_lbl} past its {due_lbl} target. Please {action_phrase} in Wintrack."
+                        f"(PO {po.po_number}) is now {lag_lbl} past its {due_lbl} target. Please {action_phrase} in Wiintrack."
                     ),
                     po_id=po.id,
                     style_id=style.id,
@@ -1099,7 +1131,7 @@ def run_escalation_sweep(db: Session) -> Dict[str, Any]:
                     title=f"Automated Call · {po.buyer_name} · {cp.stage_label} ({lag_lbl} overdue)",
                     message_body=(
                         f"Automated voice call to {merch.phone}: Urgent update required for {po.buyer_name} — {style.style_name} "
-                        f"(PO {po.po_number}). '{cp.stage_label}' is {lag_lbl} overdue. Press 1 to confirm and submit status in Wintrack."
+                        f"(PO {po.po_number}). '{cp.stage_label}' is {lag_lbl} overdue. Press 1 to confirm and submit status in Wiintrack."
                     ),
                     po_id=po.id,
                     style_id=style.id,

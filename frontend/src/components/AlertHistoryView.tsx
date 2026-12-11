@@ -83,6 +83,11 @@ export default function AlertHistoryView({ users, onOpenStyle, onRefreshParent }
     return <Bell className="h-3.5 w-3.5 text-[#C96442]" />;
   };
 
+  const unackCount = logs.filter((l) => l.delivery_status !== "acknowledged").length;
+  const overdueAlertCount = logs.filter((l) => ["stage_lagging", "owner_ask_reason", "silent_risk_24h"].includes(l.event_type)).length;
+  const blockedPushCount = logs.filter((l) => l.delivery_status === "failed").length;
+  const liveDeliveredCount = logs.filter((l) => l.delivery_mode === "live").length;
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -138,6 +143,34 @@ export default function AlertHistoryView({ users, onOpenStyle, onRefreshParent }
             <RefreshCw className={`h-3.5 w-3.5 ${running ? "animate-spin" : ""}`} />
             Run Check Now
           </button>
+        </div>
+      </div>
+
+      {/* Live Alert Health & Delivery Summary Strip */}
+      <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
+        <div className="wt-hero-glass p-4">
+          <div className="text-[11px] font-medium text-[#64615B]">Alerts Logged (Recent)</div>
+          <div className="mt-1.5 text-2xl font-bold text-[#161514] tabular-nums">{logs.length}</div>
+          <div className="mt-1 text-[11px] text-[#8C8880]">{unackCount} awaiting acknowledgment</div>
+        </div>
+        <div className="wt-hero-glass p-4">
+          <div className="text-[11px] font-medium text-[#64615B]">Overdue &amp; Due-Soon Alarms</div>
+          <div className="mt-1.5 text-2xl font-bold text-[#C25427] tabular-nums">{overdueAlertCount}</div>
+          <div className="mt-1 text-[11px] text-[#8C8880]">1h Push → 2h WA → 6h Mgr → 7h IVR</div>
+        </div>
+        <div className="wt-hero-glass p-4">
+          <div className="text-[11px] font-medium text-[#64615B]">Blocked Push Devices</div>
+          <div className="mt-1.5 text-2xl font-bold text-[#9E4742] tabular-nums">{blockedPushCount}</div>
+          <div className="mt-1 text-[11px] text-[#8C8880]">Auto-routed via WhatsApp &amp; IVR</div>
+        </div>
+        <div className="wt-hero-glass p-4">
+          <div className="text-[11px] font-medium text-[#64615B]">Dispatch Mode</div>
+          <div className="mt-1.5 text-lg font-bold text-[#2F5941]">
+            {liveDeliveredCount > 0 ? `${liveDeliveredCount} Live Sent` : "In-App + Sandbox"}
+          </div>
+          <div className="mt-1 text-[11px] text-[#8C8880]">
+            {liveDeliveredCount > 0 ? "External WhatsApp/SMTP/IVR active" : "Add WhatsApp/SMTP keys in Settings for live push"}
+          </div>
         </div>
       </div>
 

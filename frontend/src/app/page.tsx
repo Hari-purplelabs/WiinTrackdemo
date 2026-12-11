@@ -939,6 +939,7 @@ export default function HomePage() {
                   sortBy={sortBy}
                   initialFilter={stylesFilter}
                   stageFilter={stageFilter}
+                  riskRowTints={Boolean(settings?.integrations?.style_risk_row_tints)}
                   canPin={isManagerOrOwner}
                   onClearStageFilter={() => setStageFilter(null)}
                   onChangePage={setStylesPage}

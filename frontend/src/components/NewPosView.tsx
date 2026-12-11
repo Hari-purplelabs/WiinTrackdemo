@@ -4,11 +4,16 @@ import React, { useEffect, useState } from "react";
 import {
   AlertCircle,
   Check,
+  CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Edit3,
+  Eye,
   ExternalLink,
   FileSpreadsheet,
+  FileText,
   FileUp,
   HelpCircle,
   Layers,
@@ -17,11 +22,13 @@ import {
   RotateCcw,
   Ruler,
   ScanLine,
+  ShieldCheck,
   Sparkles,
   Split,
   Trash2,
   Users,
   Wrench,
+  X,
 } from "lucide-react";
 import type { CheckpointItem, PurchaseOrderItem, UserItem } from "@/lib/types";
 import { ApiError, api, mediaUrl } from "@/lib/api";
@@ -146,8 +153,39 @@ function dedupePoCheckpoints(checkpoints: CheckpointItem[]): CheckpointItem[] {
   return Array.from(byKey.values()).sort((a, b) => a.sort_order - b.sort_order);
 }
 
+function getDocTypeBadge(po: PurchaseOrderItem): { label: string; cls: string; category: "po" | "tech_pack" } {
+  if (po.document_type === "tech_pack") {
+    return { label: "TECH PACK", cls: "border border-[#C7D2FE] bg-[#EEF2FF] text-[#3730A3]", category: "tech_pack" };
+  }
+  if (po.document_type === "artwork_pack") {
+    return { label: "ARTWORK PACK", cls: "border border-[#F4CEB8] bg-[#FFF3EC] text-[#C25427]", category: "tech_pack" };
+  }
+  if (po.is_rfq || po.document_type === "rfq_inquiry") {
+    return { label: "RfQ INQUIRY", cls: "border border-[#EED79A] bg-[#FEF9EC] text-[#9A6B12]", category: "tech_pack" };
+  }
+  if (po.document_type === "confirmed_pdm") {
+    return { label: "CONFIRMED PO / PDM", cls: "border border-[#B8D7C4] bg-[#EDF3EE] text-[#2E5E42]", category: "po" };
+  }
+  return { label: "COMMERCIAL PO", cls: "border border-[#B8D7C4] bg-[#EDF3EE] text-[#2E5E42]", category: "po" };
+}
+
+function classifyAlertTag(w: { severity?: string; title: string; clause: string }): { label: string; cls: string } {
+  const hay = `${w.title} ${w.clause}`.toLowerCase();
+  if (hay.includes("sketch-only") || hay.includes("bom pending") || hay.includes("pending")) {
+    return { label: "Spec / BOM Pending", cls: "bg-[#FEF9EC] text-[#9A6B12]" };
+  }
+  if (hay.includes("revision") || hay.includes("updated") || hay.includes("colorway")) {
+    return { label: "PLM Revision", cls: "bg-[#EEF2FF] text-[#3730A3]" };
+  }
+  if (hay.includes("lead") || hay.includes("pull") || hay.includes("lab") || hay.includes("safety") || hay.includes("en-14682")) {
+    return { label: "Safety / Lab Rule", cls: "bg-[#FFF3EC] text-[#C25427]" };
+  }
+  return { label: "Commercial Penalty", cls: "bg-[#FBF1F0] text-[#9E4742]" };
+}
+
 export default function NewPosView({ pendingOrders, users, ownerId, isOwner = true, onRefresh }: Props) {
   const [selectedPoId, setSelectedPoId] = useState<number | null>(pendingOrders[0]?.id ?? null);
+  const [queueFilter, setQueueFilter] = useState<"all" | "po" | "tech_pack">("all");
   const [uploading, setUploading] = useState(false);
   const [showEmailMeta, setShowEmailMeta] = useState(false);
   const [showWorkflowGuide, setShowWorkflowGuide] = useState(false);
@@ -157,6 +195,13 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
   const [editNumbersOpen, setEditNumbersOpen] = useState(false);
   const [showOptionalDrawer, setShowOptionalDrawer] = useState(false);
   const [banner, setBanner] = useState<{ text: string; kind: "ok" | "err" | "undo"; undoPoId?: number } | null>(null);
+
+  // Interactive preview modals inside Intake (before approval!)
+  const [inspectStyleId, setInspectStyleId] = useState<number | null>(null);
+  const [inspectStylePage, setInspectStylePage] = useState<number | null>(null);
+  const [inspectVisionIdx, setInspectVisionIdx] = useState<number | null>(null);
+  const [confirmRescanPoId, setConfirmRescanPoId] = useState<number | null>(null);
+  const [splitManagerFilter, setSplitManagerFilter] = useState<number | "all">("all");
 
   // Custom Merchandising Stage builder state (e.g. insert after Step 7 -> becomes Step 8!)
   const [customFormOpen, setCustomFormOpen] = useState(false);
@@ -169,13 +214,14 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
   const [visionScanningPoId, setVisionScanningPoId] = useState<number | null>(null);
 
   const handleRunVisionOcr = async (po: PurchaseOrderItem) => {
+    setConfirmRescanPoId(null);
     setVisionScanningPoId(po.id);
     setBanner(null);
     try {
       const res = await api.runVisionOcr(po.id);
       setBanner({
         kind: "ok",
-        text: `${res.message} — open the styles or check extracted visual specs below.`,
+        text: `${res.message} — click any extracted style or visual print card below to verify side-by-side.`,
       });
       onRefresh();
     } catch (e) {
@@ -213,6 +259,7 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
         splitMode: boolean;
         splitMerchIds: number[];
         splitCounts: Record<number, number>;
+        splitManagerMap: Record<number, number>;
         styleMerchMap: Record<number, number>;
         fabric: string;
         pieces: number;
@@ -277,12 +324,18 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
     if (defaultMerchId) {
       for (const sid of stIds) initStyleMap[sid] = Number(defaultMerchId);
     }
+    const initSplitMgrMap: Record<number, number> = {};
+    for (const m of merchandisers) {
+      if (m.manager_id) initSplitMgrMap[m.id] = m.manager_id;
+      else if (managers[0]) initSplitMgrMap[m.id] = managers[0].id;
+    }
     return {
       managerId: po.assigned_manager_id || (managers[0]?.id ?? ""),
       merchId: defaultMerchId,
       splitMode: false,
       splitMerchIds: initSplitIds,
       splitCounts: initCounts,
+      splitManagerMap: initSplitMgrMap,
       styleMerchMap: initStyleMap,
       fabric: po.fabric_description,
       pieces: po.total_pieces,
@@ -341,9 +394,13 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
         for (const st of po.styles_preview || []) {
           const mid = d.styleMerchMap[st.id] || (d.merchId ? Number(d.merchId) : null);
           const mObj = merchandisers.find((m) => m.id === mid);
+          const chosenMgrId =
+            (mid && d.splitManagerMap?.[mid]) ||
+            mObj?.manager_id ||
+            (d.managerId ? Number(d.managerId) : null);
           styleAssignments[st.id] = {
             assigned_merchandiser_id: mid,
-            assigned_manager_id: mObj?.manager_id ?? (d.managerId ? Number(d.managerId) : null),
+            assigned_manager_id: chosenMgrId,
           };
         }
       }
@@ -390,7 +447,18 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
     onRefresh();
   };
 
-  const activePo = pendingOrders.find((p) => p.id === selectedPoId) || pendingOrders[0] || null;
+  const filteredPendingOrders = pendingOrders.filter((po) => {
+    if (queueFilter === "all") return true;
+    return getDocTypeBadge(po).category === queueFilter;
+  });
+  const poCount = pendingOrders.filter((po) => getDocTypeBadge(po).category === "po").length;
+  const tpCount = pendingOrders.filter((po) => getDocTypeBadge(po).category === "tech_pack").length;
+  const activePo =
+    filteredPendingOrders.find((p) => p.id === selectedPoId) ||
+    filteredPendingOrders[0] ||
+    pendingOrders.find((p) => p.id === selectedPoId) ||
+    pendingOrders[0] ||
+    null;
 
   const handleAddCustomStage = async (po: PurchaseOrderItem) => {
     if (!customLabel.trim()) {
@@ -611,14 +679,46 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
         </div>
       ) : (
         <>
-          {/* Clean Horizontal Queue Selector (never stacks 3 giant forms vertically!) */}
-          <div className="space-y-2">
-            <div className="text-xs font-semibold uppercase tracking-wider text-[#6B6860]">
-              Awaiting Owner Approval ({pendingOrders.length}) — Select a PO to review
+          {/* Clean Horizontal Queue Selector with Commercial PO vs Tech Pack Filter */}
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold uppercase tracking-wider text-[#6B6860]">
+                Awaiting Owner Approval ({pendingOrders.length}) — Commercial POs &amp; Tech Packs
+              </div>
+              <div className="inline-flex rounded-xl border border-[#ECEAE4] bg-white/85 p-1 text-[11px] font-semibold backdrop-blur-md">
+                <button
+                  type="button"
+                  onClick={() => setQueueFilter("all")}
+                  className={`rounded-lg px-3 py-1 transition ${
+                    queueFilter === "all" ? "bg-[#161514] text-white" : "text-[#64615B] hover:text-[#161514]"
+                  }`}
+                >
+                  All ({pendingOrders.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQueueFilter("po")}
+                  className={`rounded-lg px-3 py-1 transition ${
+                    queueFilter === "po" ? "bg-[#3F6951] text-white" : "text-[#64615B] hover:text-[#161514]"
+                  }`}
+                >
+                  Commercial POs ({poCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQueueFilter("tech_pack")}
+                  className={`rounded-lg px-3 py-1 transition ${
+                    queueFilter === "tech_pack" ? "bg-[#4338CA] text-white" : "text-[#64615B] hover:text-[#161514]"
+                  }`}
+                >
+                  Tech Packs &amp; Artwork ({tpCount})
+                </button>
+              </div>
             </div>
             <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-              {pendingOrders.map((po) => {
+              {filteredPendingOrders.map((po) => {
                 const isSelected = activePo?.id === po.id;
+                const docBadge = getDocTypeBadge(po);
                 return (
                   <button
                     key={po.id}
@@ -627,24 +727,32 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                       setSelectedPoId(po.id);
                       setEditNumbersOpen(Boolean(po.needs_ocr));
                       setShowOptionalDrawer(false);
+                      setInspectStyleId(null);
+                      setInspectVisionIdx(null);
+                      setConfirmRescanPoId(null);
                     }}
-                    className={`rounded-2xl border p-4 text-left transition ${
+                    className={`rounded-2xl border p-4 text-left transition backdrop-blur-md ${
                       isSelected
-                        ? "border-[#C96442] bg-white shadow-[0_4px_16px_rgba(201,100,66,0.10)] ring-1 ring-[#C96442]/30"
+                        ? "border-[#C96442] bg-white/95 shadow-[0_6px_20px_rgba(201,100,66,0.12)] ring-1 ring-[#C96442]/30"
                         : "border-[#E6E2D8] bg-white/70 hover:border-[#C96442]/50 hover:bg-white"
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2 text-[11px]">
-                      <span className="font-semibold uppercase tracking-wider text-[#C96442]">{po.buyer_name}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px]">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className={`shrink-0 rounded-full px-2 py-0.5 font-bold tracking-wide ${docBadge.cls}`}>
+                          {docBadge.label}
+                        </span>
+                        <span className="truncate font-semibold uppercase tracking-wider text-[#C96442]">{po.buyer_name}</span>
+                      </div>
                       <span
-                        className={`rounded-full px-2 py-0.5 font-semibold ${
+                        className={`shrink-0 rounded-full px-2 py-0.5 font-semibold ${
                           po.all_math_passed ? "bg-[#EDF3EE] text-[#3F6951]" : "bg-[#FBF1F0] text-[#9E4742]"
                         }`}
                       >
-                        {po.all_math_passed ? "Math OK" : "Check"}
+                        {po.all_math_passed ? "Checks OK" : "Review"}
                       </span>
                     </div>
-                    <div className="mt-1 truncate font-serif text-base font-semibold text-[#141413]">{po.style_name}</div>
+                    <div className="mt-1.5 truncate font-serif text-base font-semibold text-[#141413]">{po.style_name}</div>
                     <div className="mt-1.5 flex items-center justify-between text-xs text-[#57534E] tabular-nums">
                       <span>
                         {po.total_pieces > 0
@@ -658,7 +766,8 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                             }`}
                       </span>
                       <span className="text-[11px] text-[#9E4742] font-medium">
-                        {po.penalty_warnings.length} flag{po.penalty_warnings.length === 1 ? "" : "s"}
+                        {po.penalty_warnings.length} {docBadge.category === "tech_pack" ? "alert" : "flag"}
+                        {po.penalty_warnings.length === 1 ? "" : "s"}
                       </span>
                     </div>
                   </button>
@@ -689,11 +798,19 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                 <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#EFECE4] pb-5">
                   <div>
                     <div className="flex flex-wrap items-center gap-2 text-xs">
+                      {(() => {
+                        const db = getDocTypeBadge(activePo);
+                        return (
+                          <span className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold tracking-wide ${db.cls}`}>
+                            {db.label}
+                          </span>
+                        );
+                      })()}
                       <span className="rounded-full bg-[#FBF1EC] px-2.5 py-0.5 font-semibold text-[#C96442]">
                         Waiting for Owner Approval
                       </span>
                       <span className="font-semibold uppercase tracking-wider text-[#C96442]">{activePo.buyer_name}</span>
-                      <span className="text-[#6B6860]">· PO {activePo.po_number}</span>
+                      <span className="text-[#6B6860]">· {isNonCommercialDoc ? `Ref ${activePo.po_number}` : `PO ${activePo.po_number}`}</span>
                       {(() => {
                         const eng = describeExtractionEngine(activePo.extraction_engine);
                         if (!eng) return null;
@@ -824,13 +941,16 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                     </div>
                   </div>
 
-                  {/* Visual Extracted Styles Preview Grid (essential for 19-style WavePLM / multi-style POs & Tech Packs!) */}
+                  {/* Visual Extracted Styles Preview Grid — Clickable to Inspect Full Specs Before Approval! */}
                   {stylesPreview.length > 0 && (
                     <div className="rounded-2xl border border-[#ECEAE4] bg-[#FAF9F6]/70 p-4">
                       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 text-xs font-semibold text-[#161514]">
+                        <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[#161514]">
                           <Layers className="h-3.5 w-3.5 text-[#DC5F30]" />
-                          Extracted Styles in This Document ({stylesPreview.length})
+                          <span>Extracted Styles in This Document ({stylesPreview.length})</span>
+                          <span className="text-[11px] font-normal text-[#8C8880]">
+                            — click any style card to inspect fabrics, trims, safety rules &amp; prints
+                          </span>
                         </div>
                         {stylesPreview.length > 6 && (
                           <button
@@ -844,9 +964,14 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                       </div>
                       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
                         {visibleStylesPreview.map((st) => (
-                          <div
+                          <button
                             key={st.id}
-                            className="flex items-start gap-3 rounded-xl border border-[#ECEAE4] bg-white p-3"
+                            type="button"
+                            onClick={() => {
+                              setInspectStyleId(st.id);
+                              setInspectStylePage(st.linked_pages?.[0] ?? 1);
+                            }}
+                            className="group flex items-start gap-3 rounded-xl border border-[#ECEAE4] bg-white p-3 text-left transition hover:-translate-y-0.5 hover:border-[#DC5F30]/60 hover:shadow-[0_6px_18px_rgba(220,95,48,0.10)]"
                           >
                             <div className="wt-garment-frame flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-lg p-1">
                               {st.thumbnail_url ? (
@@ -880,21 +1005,26 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                                     : "Full Spec"}
                                 </span>
                               </div>
-                              <div className="mt-0.5 truncate text-xs font-semibold text-[#161514]" title={st.style_name}>
+                              <div className="mt-0.5 truncate text-xs font-semibold text-[#161514] group-hover:text-[#DC5F30]" title={st.style_name}>
                                 {st.style_name}
                               </div>
                               <div className="mt-1 line-clamp-1 text-[11px] text-[#64615B]">
                                 {st.fabric_description || "Fabric pending"}
                               </div>
-                              <div className="mt-1.5 flex flex-wrap gap-1.5 text-[10px] text-[#8C8880]">
-                                {st.sample_size && <span className="rounded bg-[#F6F5F2] px-1.5 py-0.5 font-medium text-[#5B5852]">Size {st.sample_size}</span>}
-                                {st.components_count > 0 && <span>{st.components_count} fabrics</span>}
-                                {st.trims_count > 0 && <span>· {st.trims_count} trims</span>}
-                                {st.compliance_count > 0 && <span>· {st.compliance_count} safety rules</span>}
-                                {st.total_pieces > 0 && <span>· {st.total_pieces.toLocaleString()} pcs</span>}
+                              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1 text-[10px] text-[#8C8880]">
+                                <div className="flex flex-wrap gap-1.5">
+                                  {st.sample_size && <span className="rounded bg-[#F6F5F2] px-1.5 py-0.5 font-medium text-[#5B5852]">Size {st.sample_size}</span>}
+                                  {st.components_count > 0 && <span>{st.components_count} fabrics</span>}
+                                  {st.trims_count > 0 && <span>· {st.trims_count} trims</span>}
+                                  {st.compliance_count > 0 && <span>· {st.compliance_count} rules</span>}
+                                  {st.total_pieces > 0 && <span>· {st.total_pieces.toLocaleString()} pcs</span>}
+                                </div>
+                                <span className="inline-flex items-center gap-0.5 font-semibold text-[#DC5F30] opacity-80 group-hover:opacity-100">
+                                  <Eye className="h-3 w-3" /> Details
+                                </span>
                               </div>
                             </div>
-                          </div>
+                          </button>
                         ))}
                       </div>
                     </div>
@@ -949,27 +1079,70 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                   <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                     <div className="rounded-xl border border-[#E6E2D8] bg-[#FAF9F5]/60 p-4 text-xs">
                       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-semibold text-[#141413]">Math Cross-Checks</span>
+                        <span className="font-semibold text-[#141413]">
+                          {isNonCommercialDoc ? "Document & Vision Extraction Checks" : "Math Cross-Checks"}
+                        </span>
                         {activePo.has_stored_pdf &&
                           (activePo.vision_enrichment_status === "ready_needs_api_key" ||
                             (activePo.visual_pages_detected?.length ?? 0) > 0 ||
                             activePo.document_type === "tech_pack" ||
                             activePo.document_type === "artwork_pack") && (
-                            <button
-                              type="button"
-                              disabled={visionScanningPoId === activePo.id}
-                              onClick={() => handleRunVisionOcr(activePo)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-[#DC5F30]/35 bg-[#FFF3EC] px-2.5 py-1 text-[11px] font-semibold text-[#C25427] transition hover:bg-[#DC5F30] hover:text-white disabled:opacity-50"
-                            >
-                              <Sparkles className="h-3 w-3" />
-                              {visionScanningPoId === activePo.id
-                                ? "Scanning visual pages..."
-                                : activePo.vision_enrichment_status === "completed"
-                                ? "Re-Scan with Gemini Vision"
-                                : "Scan Visual Pages (Gemini Vision)"}
-                            </button>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {activePo.vision_enrichment_status === "completed" && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-[#EDF3EE] px-2 py-0.5 text-[10px] font-semibold text-[#2F5941]">
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  Scanned{activePo.vision_model_used ? ` · ${activePo.vision_model_used}` : ""}
+                                </span>
+                              )}
+                              {confirmRescanPoId === activePo.id ? (
+                                <div className="inline-flex items-center gap-1.5 rounded-lg border border-[#EAC5B2] bg-[#FFF4EE] px-2 py-1 text-[10px] font-semibold text-[#A84820]">
+                                  <span>Uses 1 Gemini Vision call (High Quality):</span>
+                                  <button
+                                    type="button"
+                                    disabled={visionScanningPoId === activePo.id}
+                                    onClick={() => handleRunVisionOcr(activePo)}
+                                    className="rounded bg-[#DC5F30] px-2 py-0.5 text-white hover:bg-[#B8471D]"
+                                  >
+                                    Confirm Re-Scan
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmRescanPoId(null)}
+                                    className="text-[#64615B] hover:text-[#161514]"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={visionScanningPoId === activePo.id}
+                                  title="Reads image-locked artwork pages at highest quality to extract print dimensions, placements & stitch notes"
+                                  onClick={() => {
+                                    if (activePo.vision_enrichment_status === "completed") {
+                                      setConfirmRescanPoId(activePo.id);
+                                    } else {
+                                      handleRunVisionOcr(activePo);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-[#DC5F30]/35 bg-[#FFF3EC] px-2.5 py-1 text-[11px] font-semibold text-[#C25427] transition hover:bg-[#DC5F30] hover:text-white disabled:opacity-50"
+                                >
+                                  <Sparkles className="h-3 w-3" />
+                                  {visionScanningPoId === activePo.id
+                                    ? "Scanning visual pages (High Quality)..."
+                                    : activePo.vision_enrichment_status === "completed"
+                                    ? "Re-Scan Visual Pages"
+                                    : "Scan Visual Pages (Gemini Vision)"}
+                                </button>
+                              )}
+                            </div>
                           )}
                       </div>
+                      <p className="mb-2.5 text-[11px] text-[#8C8880]">
+                        {activePo.vision_enrichment_status === "completed"
+                          ? "Visual artwork & print spec pages were already read at highest quality — only re-scan if you changed Gemini models in Settings."
+                          : "Plain PDF text is extracted free (0 AI tokens). Gemini Vision reads image-locked print sizes, placements & stitch callouts."}
+                      </p>
                       <div className="space-y-1.5 text-[#57534E]">
                         {activePo.math_checks.map((c, i) => (
                           <div key={i} className="flex items-start gap-2">
@@ -982,24 +1155,33 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
 
                     <div className="rounded-xl border border-[#9E4742]/20 bg-[#FBF1F0]/50 p-4 text-xs">
                       <div className="mb-2 flex items-center gap-1.5 font-semibold text-[#9E4742]">
-                        <AlertCircle className="h-3.5 w-3.5" /> Buyer Penalty & Compliance Flags ({activePo.penalty_warnings.length})
+                        <AlertCircle className="h-3.5 w-3.5" />{" "}
+                        {isNonCommercialDoc ? "Tech Pack & Spec Alerts" : "Buyer Penalty & Compliance Flags"} ({activePo.penalty_warnings.length})
                       </div>
-                      <div className="space-y-2">
+                      <div className="space-y-2.5">
                         {activePo.penalty_warnings.length === 0 ? (
-                          <div className="text-[#6B6860]">No high-risk clauses flagged.</div>
+                          <div className="text-[#6B6860]">No high-risk clauses or spec warnings detected.</div>
                         ) : (
-                          activePo.penalty_warnings.map((w, i) => (
-                            <div key={i}>
-                              <div className="font-semibold text-[#141413]">{w.title}</div>
-                              <div className="text-[#57534E]">{w.clause}</div>
-                            </div>
-                          ))
+                          activePo.penalty_warnings.map((w, i) => {
+                            const tag = classifyAlertTag(w);
+                            return (
+                              <div key={i} className="rounded-lg border border-white/80 bg-white/75 p-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                  <span className="font-semibold text-[#141413]">{w.title}</span>
+                                  <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${tag.cls}`}>
+                                    {tag.label}
+                                  </span>
+                                </div>
+                                <div className="mt-1 text-[#57534E]">{w.clause}</div>
+                              </div>
+                            );
+                          })
                         )}
                       </div>
                     </div>
                   </div>
 
-                  {/* Gemini Vision Extracted Print Measurements & Placement Preview */}
+                  {/* Clickable Gemini Vision Extracted Print Measurements & Placement Preview (Opens Side-by-Side PDF Page Proof!) */}
                   {(activePo.vision_specs_preview || []).length > 0 && (
                     <div className="rounded-2xl border border-[#DFD7CA] bg-[#FAF8F4] p-4 text-xs">
                       <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -1008,20 +1190,32 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                           Gemini Vision OCR — Print Measurements &amp; Placements ({activePo.vision_specs_preview?.length})
                         </span>
                         <span className="rounded-full bg-[#EDF3EE] px-2.5 py-0.5 text-[10px] font-semibold text-[#3F6951]">
-                          Extracted from visual spec pages
+                          Click any card to compare side-by-side with the PDF page
                         </span>
                       </div>
                       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
                         {(activePo.vision_specs_preview || []).map((vp, idx) => (
-                          <div key={idx} className="rounded-xl border border-[#ECEAE4] bg-white p-3">
+                          <button
+                            key={idx}
+                            type="button"
+                            onClick={() => setInspectVisionIdx(idx)}
+                            className="group rounded-xl border border-[#ECEAE4] bg-white p-3 text-left transition hover:-translate-y-0.5 hover:border-[#DC5F30]/60 hover:shadow-[0_6px_18px_rgba(220,95,48,0.10)]"
+                          >
                             <div className="flex items-center justify-between gap-1">
-                              <span className="font-semibold text-[#161514]">{vp.placement || vp.combo || `Print ${idx + 1}`}</span>
+                              <span className="truncate font-semibold text-[#161514] group-hover:text-[#DC5F30]">
+                                {vp.placement || vp.combo || `Visual Print ${idx + 1}`}
+                              </span>
                               {vp.page_number && (
-                                <span className="rounded bg-[#F6F5F2] px-1.5 py-0.5 text-[10px] font-medium text-[#64615B]">
+                                <span className="shrink-0 rounded bg-[#FFF3EC] px-1.5 py-0.5 text-[10px] font-semibold text-[#C25427]">
                                   p.{vp.page_number}
                                 </span>
                               )}
                             </div>
+                            {vp.style_code && (
+                              <div className="mt-0.5 truncate text-[10px] font-medium text-[#8C8880]">
+                                Style {vp.style_code}{vp.style_name ? ` · ${vp.style_name}` : ""}
+                              </div>
+                            )}
                             {vp.print_type && <div className="mt-0.5 font-medium text-[#DC5F30]">{vp.print_type}</div>}
                             <div className="mt-1.5 flex flex-wrap gap-1.5">
                               {vp.dimensions && (
@@ -1037,15 +1231,20 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                             </div>
                             {(vp.print_colors || []).length > 0 && (
                               <div className="mt-1.5 flex flex-wrap gap-1">
-                                {(vp.print_colors || []).map((pc, i) => (
+                                {(vp.print_colors || []).slice(0, 4).map((pc, i) => (
                                   <span key={i} className="rounded-full bg-[#F6F5F2] px-2 py-0.5 text-[10px] text-[#5B5852]">
                                     {pc.color_name}
                                   </span>
                                 ))}
                               </div>
                             )}
-                            {vp.notes && <p className="mt-1 text-[11px] text-[#64615B]">{vp.notes}</p>}
-                          </div>
+                            <div className="mt-2 flex items-center justify-between text-[10px] font-semibold text-[#DC5F30]">
+                              <span className="truncate text-[#64615B] font-normal">{vp.notes || "Verify against artwork sheet"}</span>
+                              <span className="ml-2 inline-flex shrink-0 items-center gap-0.5">
+                                <Eye className="h-3 w-3" /> Inspect
+                              </span>
+                            </div>
+                          </button>
                         ))}
                       </div>
                     </div>
@@ -1144,56 +1343,111 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                     </div>
                   ) : (
                     <div className="space-y-4 rounded-2xl border border-[#EAD4C8] bg-[#FFF8F4]/70 p-4 text-xs">
-                      {/* Multi-Merchandiser Picker + Auto-Split Quotas (e.g. 19 styles -> 6 · 6 · 7) */}
-                      <div>
+                      {/* Step 1: Explicit Manager Team Filter + Multi-Merchandiser Picker */}
+                      <div className="space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="inline-flex items-center gap-1.5 font-semibold text-[#161514]">
                             <Users className="h-3.5 w-3.5 text-[#DC5F30]" />
-                            1. Select Merchandisers to Share These {stylesPreview.length} Styles
+                            1. Filter by Team Manager &amp; Pick Merchandisers ({stylesPreview.length} styles)
                           </span>
                           <span className="text-[11px] text-[#8C8880]">
-                            Supervising Manager auto-links to each merchandiser&apos;s team
+                            Pick one Manager&apos;s team or mix across Managers (editable per person below)
                           </span>
                         </div>
-                        <div className="mt-2.5 flex flex-wrap gap-1.5">
-                          {merchandisers.map((m) => {
-                            const selected = d.splitMerchIds.includes(m.id);
+
+                        {/* Explicit Manager Selector Pills */}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="mr-1 text-[11px] font-semibold text-[#5B5852]">Team Manager:</span>
+                          <button
+                            type="button"
+                            onClick={() => setSplitManagerFilter("all")}
+                            className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                              splitManagerFilter === "all"
+                                ? "bg-[#161514] text-white"
+                                : "border border-[#E6E2D8] bg-white text-[#5B5852] hover:border-[#DC5F30]"
+                            }`}
+                          >
+                            All Managers ({merchandisers.length})
+                          </button>
+                          {managers.map((mgr) => {
+                            const teamCount = merchandisers.filter((m) => m.manager_id === mgr.id).length;
+                            const active = splitManagerFilter === mgr.id;
                             return (
                               <button
-                                key={m.id}
+                                key={mgr.id}
                                 type="button"
                                 onClick={() => {
-                                  const nextIds = selected
-                                    ? d.splitMerchIds.filter((id) => id !== m.id)
-                                    : [...d.splitMerchIds, m.id];
-                                  if (nextIds.length === 0) return;
-                                  const stIds = stylesPreview.map((s) => s.id);
-                                  const nextCounts = buildBalancedCounts(stIds.length, nextIds);
-                                  const nextMap = buildStyleMerchMapFromCounts(stIds, nextIds, nextCounts, nextIds[0]);
-                                  patchDraft(activePo, {
-                                    splitMerchIds: nextIds,
-                                    splitCounts: nextCounts,
-                                    styleMerchMap: nextMap,
-                                  });
+                                  setSplitManagerFilter(mgr.id);
+                                  const teamIds = merchandisers.filter((m) => m.manager_id === mgr.id).map((m) => m.id);
+                                  if (teamIds.length > 0) {
+                                    const stIds = stylesPreview.map((s) => s.id);
+                                    const nextCounts = buildBalancedCounts(stIds.length, teamIds);
+                                    const nextMap = buildStyleMerchMapFromCounts(stIds, teamIds, nextCounts, teamIds[0]);
+                                    const nextMgrMap = { ...(d.splitManagerMap || {}) };
+                                    for (const tid of teamIds) nextMgrMap[tid] = mgr.id;
+                                    patchDraft(activePo, {
+                                      managerId: mgr.id,
+                                      splitMerchIds: teamIds,
+                                      splitCounts: nextCounts,
+                                      splitManagerMap: nextMgrMap,
+                                      styleMerchMap: nextMap,
+                                    });
+                                  }
                                 }}
-                                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 font-semibold transition ${
-                                  selected
-                                    ? "border-[#DC5F30] bg-[#DC5F30] text-white shadow-xs"
-                                    : "border-[#E6E2D8] bg-white text-[#5B5852] hover:border-[#DC5F30]/50"
+                                className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                                  active
+                                    ? "bg-[#DC5F30] text-white shadow-xs"
+                                    : "border border-[#E6E2D8] bg-white text-[#5B5852] hover:border-[#DC5F30] hover:text-[#DC5F30]"
                                 }`}
                               >
-                                {selected && <Check className="h-3 w-3" />}
-                                <span>{m.name}</span>
-                                <span className={`text-[10px] ${selected ? "text-white/80" : "text-[#9A968E]"}`}>
-                                  ({m.active_styles_count} active)
-                                </span>
+                                {mgr.name} ({teamCount})
                               </button>
                             );
                           })}
                         </div>
+
+                        <div className="flex flex-wrap gap-1.5">
+                          {merchandisers
+                            .filter((m) => splitManagerFilter === "all" || m.manager_id === splitManagerFilter)
+                            .map((m) => {
+                              const selected = d.splitMerchIds.includes(m.id);
+                              const mgrObj = managers.find((x) => x.id === (d.splitManagerMap?.[m.id] || m.manager_id));
+                              return (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  onClick={() => {
+                                    const nextIds = selected
+                                      ? d.splitMerchIds.filter((id) => id !== m.id)
+                                      : [...d.splitMerchIds, m.id];
+                                    if (nextIds.length === 0) return;
+                                    const stIds = stylesPreview.map((s) => s.id);
+                                    const nextCounts = buildBalancedCounts(stIds.length, nextIds);
+                                    const nextMap = buildStyleMerchMapFromCounts(stIds, nextIds, nextCounts, nextIds[0]);
+                                    patchDraft(activePo, {
+                                      splitMerchIds: nextIds,
+                                      splitCounts: nextCounts,
+                                      styleMerchMap: nextMap,
+                                    });
+                                  }}
+                                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 font-semibold transition ${
+                                    selected
+                                      ? "border-[#DC5F30] bg-[#DC5F30] text-white shadow-xs"
+                                      : "border-[#E6E2D8] bg-white text-[#5B5852] hover:border-[#DC5F30]/50"
+                                  }`}
+                                >
+                                  {selected && <Check className="h-3 w-3" />}
+                                  <span>{m.name}</span>
+                                  <span className={`text-[10px] ${selected ? "text-white/85" : "text-[#8C8880]"}`}>
+                                    ({mgrObj ? `Mgr: ${mgrObj.name.split(" ")[0]} · ` : ""}{m.active_styles_count} active)
+                                  </span>
+                                </button>
+                              );
+                            })}
+                        </div>
                       </div>
 
-                      {/* Adjustable Quota Inputs (e.g. 6, 6, 7) + Auto-Balance */}
+                      {/* Adjustable Quota Inputs (e.g. 6, 6, 7) + Explicit Manager Assignment per Merchandiser */}
                       {(() => {
                         const stIds = stylesPreview.map((s) => s.id);
                         const quotaSum = d.splitMerchIds.reduce((acc, id) => acc + (Number(d.splitCounts[id]) || 0), 0);
@@ -1207,7 +1461,7 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                             <div className="rounded-xl border border-[#F0DDD2] bg-white p-3.5">
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <span className="font-semibold text-[#161514]">
-                                  2. Set Style Counts per Merchandiser ({quotaSum} / {stylesPreview.length} styles)
+                                  2. Set Style Counts &amp; Supervising Manager ({quotaSum} / {stylesPreview.length} styles)
                                 </span>
                                 <div className="flex items-center gap-2">
                                   <button
@@ -1224,34 +1478,56 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                                 </div>
                               </div>
 
-                              <div className="mt-2.5 flex flex-wrap items-center gap-3">
+                              <div className="mt-2.5 grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-3">
                                 {d.splitMerchIds.map((mid) => {
                                   const m = merchandisers.find((u) => u.id === mid);
                                   if (!m) return null;
+                                  const assignedMgr = d.splitManagerMap?.[mid] ?? m.manager_id ?? managers[0]?.id ?? "";
                                   return (
                                     <div
                                       key={mid}
-                                      className="flex items-center gap-2 rounded-xl border border-[#ECEAE4] bg-[#FAF9F6] px-3 py-2"
+                                      className="flex flex-col gap-2 rounded-xl border border-[#ECEAE4] bg-[#FAF9F6] p-3"
                                     >
-                                      <div>
-                                        <div className="font-semibold text-[#161514]">{m.name}</div>
-                                        <div className="text-[10px] text-[#8C8880]">
-                                          Assigned: {liveCounts[mid] || 0} style{(liveCounts[mid] || 0) === 1 ? "" : "s"}
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div>
+                                          <div className="font-semibold text-[#161514]">{m.name}</div>
+                                          <div className="text-[10px] text-[#8C8880]">
+                                            Assigned: {liveCounts[mid] || 0} style{(liveCounts[mid] || 0) === 1 ? "" : "s"}
+                                          </div>
                                         </div>
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          max={stylesPreview.length}
+                                          value={d.splitCounts[mid] ?? 0}
+                                          onChange={(e) => {
+                                            const val = Math.max(0, parseInt(e.target.value, 10) || 0);
+                                            const nextCounts = { ...d.splitCounts, [mid]: val };
+                                            const nextMap = buildStyleMerchMapFromCounts(stIds, d.splitMerchIds, nextCounts, d.splitMerchIds[0]);
+                                            patchDraft(activePo, { splitCounts: nextCounts, styleMerchMap: nextMap });
+                                          }}
+                                          className="w-14 rounded-lg border border-[#DAD5CA] bg-white px-2 py-1 text-center font-bold tabular-nums text-[#161514] outline-none focus:border-[#DC5F30]"
+                                        />
                                       </div>
-                                      <input
-                                        type="number"
-                                        min={0}
-                                        max={stylesPreview.length}
-                                        value={d.splitCounts[mid] ?? 0}
-                                        onChange={(e) => {
-                                          const val = Math.max(0, parseInt(e.target.value, 10) || 0);
-                                          const nextCounts = { ...d.splitCounts, [mid]: val };
-                                          const nextMap = buildStyleMerchMapFromCounts(stIds, d.splitMerchIds, nextCounts, d.splitMerchIds[0]);
-                                          patchDraft(activePo, { splitCounts: nextCounts, styleMerchMap: nextMap });
-                                        }}
-                                        className="w-14 rounded-lg border border-[#DAD5CA] bg-white px-2 py-1 text-center font-bold tabular-nums text-[#161514] outline-none focus:border-[#DC5F30]"
-                                      />
+                                      <div className="flex items-center justify-between gap-2 border-t border-[#ECEAE4] pt-2">
+                                        <span className="text-[10px] font-semibold text-[#64615B]">Manager:</span>
+                                        <select
+                                          value={assignedMgr}
+                                          onChange={(e) => {
+                                            const nextMgrId = Number(e.target.value);
+                                            patchDraft(activePo, {
+                                              splitManagerMap: { ...(d.splitManagerMap || {}), [mid]: nextMgrId },
+                                            });
+                                          }}
+                                          className="flex-1 rounded-lg border border-[#E6E2D8] bg-white px-2 py-1 text-[11px] font-semibold text-[#161514] outline-none focus:border-[#DC5F30]"
+                                        >
+                                          {managers.map((mgr) => (
+                                            <option key={mgr.id} value={mgr.id}>
+                                              {mgr.name}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      </div>
                                     </div>
                                   );
                                 })}
@@ -1571,6 +1847,478 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
           })()}
         </>
       )}
+
+      {/* Interactive Style Spec Inspector Modal (Pre-Approval Preview for any of the 19 extracted styles!) */}
+      {activePo && inspectStyleId !== null && (() => {
+        const stList = activePo.styles_preview || [];
+        const stIdx = stList.findIndex((x) => x.id === inspectStyleId);
+        const st = stIdx >= 0 ? stList[stIdx] : null;
+        if (!st) return null;
+        const specChart = activePo.size_spec_chart || [];
+        const pageNum = inspectStylePage || st.linked_pages?.[0] || 1;
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-[#141413]/55 p-3 backdrop-blur-xs sm:p-6"
+            onClick={() => setInspectStyleId(null)}
+          >
+            <div
+              className="flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-3xl border border-white/85 bg-[#FAF8F4] shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#ECEAE4] bg-white/90 px-5 py-4">
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className="wt-garment-frame flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-xl p-1">
+                    {st.thumbnail_url ? (
+                      <img src={mediaUrl(st.thumbnail_url)} alt={st.style_name} className="h-full w-full object-contain" />
+                    ) : (
+                      <span className="text-[10px] font-bold text-[#9A968E]">{st.style_code.slice(0, 6)}</span>
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="font-bold uppercase tracking-wider text-[#DC5F30]">{st.style_code}</span>
+                      <span className="rounded-full bg-[#EDF3EE] px-2 py-0.5 text-[10px] font-semibold text-[#3F6951]">
+                        Style {stIdx + 1} of {stList.length}
+                      </span>
+                      {st.spec_status === "sketch_only" && (
+                        <span className="rounded-full bg-[#FEF9EC] px-2 py-0.5 text-[10px] font-semibold text-[#9A6B12]">
+                          Sketch Only (BOM Pending)
+                        </span>
+                      )}
+                      {st.sample_size && (
+                        <span className="rounded-full bg-[#F6F5F2] px-2 py-0.5 text-[10px] font-semibold text-[#5B5852]">
+                          Sample Size: {st.sample_size}
+                        </span>
+                      )}
+                    </div>
+                    <h3 className="truncate font-serif text-lg font-semibold text-[#161514]">{st.style_name}</h3>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  {stList.length > 1 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const prev = stList[(stIdx - 1 + stList.length) % stList.length];
+                          setInspectStyleId(prev.id);
+                          setInspectStylePage(prev.linked_pages?.[0] ?? 1);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-xl border border-[#E6E2D8] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#5B5852] hover:border-[#DC5F30] hover:text-[#DC5F30]"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" /> Prev
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = stList[(stIdx + 1) % stList.length];
+                          setInspectStyleId(next.id);
+                          setInspectStylePage(next.linked_pages?.[0] ?? 1);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-xl border border-[#E6E2D8] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#5B5852] hover:border-[#DC5F30] hover:text-[#DC5F30]"
+                      >
+                        Next <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setInspectStyleId(null)}
+                    className="rounded-xl border border-[#E6E2D8] bg-white p-1.5 text-[#5B5852] hover:text-[#161514]"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid flex-1 grid-cols-1 gap-4 overflow-y-auto p-5 text-xs lg:grid-cols-12">
+                {/* Left 5 cols: Full Fabric Summary + Garment Flat / PDF Page */}
+                <div className="space-y-4 lg:col-span-5">
+                  <div className="rounded-2xl border border-[#ECEAE4] bg-white p-4">
+                    <div className="mb-2 flex items-center justify-between">
+                      <span className="font-semibold text-[#161514]">Garment Flat &amp; Tech Pack Sheet</span>
+                      {activePo.has_stored_pdf && (
+                        <a
+                          href={api.poPdfUrl(activePo.id)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#DC5F30] hover:underline"
+                        >
+                          Open PDF <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                    </div>
+                    <div className="wt-garment-frame flex max-h-[300px] items-center justify-center overflow-hidden rounded-xl p-2">
+                      {activePo.has_stored_pdf && (st.linked_pages?.length || 0) > 0 ? (
+                        <img
+                          src={api.poPdfPageUrl(activePo.id, pageNum)}
+                          alt={`${st.style_code} page ${pageNum}`}
+                          className="max-h-[280px] w-auto object-contain"
+                        />
+                      ) : st.thumbnail_url ? (
+                        <img
+                          src={mediaUrl(st.thumbnail_url)}
+                          alt={st.style_name}
+                          className="max-h-[260px] w-auto object-contain"
+                        />
+                      ) : (
+                        <div className="py-12 text-[#8C8880]">No flat preview extracted</div>
+                      )}
+                    </div>
+                    {activePo.has_stored_pdf && (st.linked_pages?.length || 0) > 1 && (
+                      <div className="mt-2.5 flex flex-wrap gap-1">
+                        {st.linked_pages!.map((pn) => (
+                          <button
+                            key={pn}
+                            type="button"
+                            onClick={() => setInspectStylePage(pn)}
+                            className={`rounded-lg px-2 py-0.5 text-[10px] font-semibold ${
+                              pageNum === pn ? "bg-[#DC5F30] text-white" : "bg-[#F6F5F2] text-[#5B5852] hover:bg-[#FFF3EC]"
+                            }`}
+                          >
+                            Page {pn}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <div className="mt-3 space-y-1.5 border-t border-[#F2F0EB] pt-3 text-[11px] text-[#5B5852]">
+                      <div><strong className="text-[#161514]">Fabric:</strong> {st.fabric_description || "Pending"}</div>
+                      {(st.colors?.length || 0) > 0 && (
+                        <div><strong className="text-[#161514]">Colors:</strong> {st.colors!.join(", ")}</div>
+                      )}
+                      {(st.sizes?.length || 0) > 0 && (
+                        <div><strong className="text-[#161514]">Sizes:</strong> {st.sizes!.join(", ")}</div>
+                      )}
+                      {st.licensor && (
+                        <div><strong className="text-[#161514]">Licensor:</strong> {st.licensor}{st.license_name ? ` · ${st.license_name}` : ""}</div>
+                      )}
+                    </div>
+                  </div>
+
+                  {(st.revision_comments?.length || 0) > 0 && (
+                    <div className="rounded-2xl border border-[#C7D2FE] bg-[#EEF2FF]/70 p-4">
+                      <div className="font-semibold text-[#3730A3]">PLM Revision Notes</div>
+                      <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[11px] text-[#3730A3]">
+                        {st.revision_comments!.map((rc, i) => (
+                          <li key={i}>{rc}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+
+                {/* Right 7 cols: Full Components, Trims BOM, Artwork & Print Specs, Safety Checklist */}
+                <div className="space-y-4 lg:col-span-7">
+                  <div className="rounded-2xl border border-[#ECEAE4] bg-white p-4">
+                    <div className="mb-2 flex items-center justify-between">
+                      <span className="font-semibold text-[#161514]">Components &amp; Fabrics ({st.components?.length || 0})</span>
+                    </div>
+                    {(st.components?.length || 0) === 0 ? (
+                      <p className="text-[#8C8880]">No component breakdown parsed yet (sketch-only or single fabric).</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {st.components!.map((c, i) => (
+                          <div key={i} className="rounded-xl border border-[#F2F0EB] bg-[#FAF9F6] px-3 py-2">
+                            <div className="font-semibold text-[#161514]">{c.name || `Component ${i + 1}`}</div>
+                            <div className="text-[11px] text-[#5B5852]">
+                              {[c.fabric, c.gsm, c.notes].filter(Boolean).join(" · ")}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="rounded-2xl border border-[#ECEAE4] bg-white p-4">
+                    <div className="mb-2 font-semibold text-[#161514]">
+                      Artwork, Print Measurements &amp; Pantone TCX ({st.artwork_specs?.length || 0})
+                    </div>
+                    {(st.artwork_specs?.length || 0) === 0 ? (
+                      <p className="text-[#8C8880]">No artwork specs parsed for this style yet.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {st.artwork_specs!.map((a, i) => (
+                          <div key={i} className="rounded-xl border border-[#F2F0EB] bg-[#FAF9F6] px-3 py-2">
+                            <div className="flex flex-wrap items-center justify-between gap-1">
+                              <span className="font-semibold text-[#161514]">{a.placement || a.combo || `Artwork ${i + 1}`}</span>
+                              <div className="flex items-center gap-1">
+                                {a.source === "gemini_vision" && (
+                                  <span className="rounded-full bg-[#FFF3EC] px-2 py-0.5 text-[9px] font-semibold text-[#C25427]">
+                                    Gemini Vision
+                                  </span>
+                                )}
+                                {a.page_number && (
+                                  <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-[#5B5852]">
+                                    p.{a.page_number}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            {a.print_type && <div className="mt-0.5 font-medium text-[#DC5F30]">{a.print_type}</div>}
+                            <div className="mt-1 flex flex-wrap gap-1.5 text-[10px]">
+                              {a.dimensions && <span className="rounded bg-[#FFF3EC] px-2 py-0.5 font-semibold text-[#C25427]">Size: {a.dimensions}</span>}
+                              {a.placement_measurements && <span className="rounded bg-[#EDF3EE] px-2 py-0.5 font-semibold text-[#2F5941]">Placement: {a.placement_measurements}</span>}
+                            </div>
+                            {(a.print_colors?.length || 0) > 0 && (
+                              <div className="mt-1 flex flex-wrap gap-1">
+                                {a.print_colors!.map((pc, j) => (
+                                  <span key={j} className="rounded-full bg-white px-2 py-0.5 text-[10px] text-[#5B5852] ring-1 ring-[#ECEAE4]">
+                                    {pc.color_name}{pc.pantone_code ? ` (${pc.pantone_code})` : ""}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            {a.notes && <div className="mt-1 text-[11px] text-[#64615B]">{a.notes}</div>}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                    <div className="rounded-2xl border border-[#ECEAE4] bg-white p-4">
+                      <div className="mb-2 font-semibold text-[#161514]">Trims &amp; Labels BOM ({st.trims_bom?.length || 0})</div>
+                      {(st.trims_bom?.length || 0) === 0 ? (
+                        <p className="text-[#8C8880]">No trims BOM items listed.</p>
+                      ) : (
+                        <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
+                          {st.trims_bom!.map((t, i) => (
+                            <div key={i} className="rounded-lg border border-[#F2F0EB] bg-[#FAF9F6] px-2.5 py-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-semibold text-[#161514]">{t.description}</span>
+                                {t.code && <span className="shrink-0 font-mono text-[10px] text-[#8C8880]">{t.code}</span>}
+                              </div>
+                              {(t.position || t.notes) && (
+                                <div className="text-[10px] text-[#64615B]">{[t.position, t.notes].filter(Boolean).join(" · ")}</div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="rounded-2xl border border-[#ECEAE4] bg-white p-4">
+                      <div className="mb-2 flex items-center gap-1.5 font-semibold text-[#161514]">
+                        <ShieldCheck className="h-3.5 w-3.5 text-[#3F6951]" />
+                        Safety &amp; Testing Rules ({st.compliance_checklist?.length || 0})
+                      </div>
+                      {(st.compliance_checklist?.length || 0) === 0 ? (
+                        <p className="text-[#8C8880]">No style-specific compliance rules listed.</p>
+                      ) : (
+                        <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
+                          {st.compliance_checklist!.map((cr, i) => (
+                            <div key={i} className="rounded-lg border border-[#F2F0EB] bg-[#FAF9F6] px-2.5 py-1.5">
+                              <div className="font-semibold text-[#161514]">{cr.title}</div>
+                              <div className="mt-0.5 text-[10px] text-[#5B5852]">{cr.detail}</div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {specChart.length > 0 && (
+                    <div className="rounded-2xl border border-[#ECEAE4] bg-white p-4">
+                      <div className="mb-2 flex items-center gap-1.5 font-semibold text-[#161514]">
+                        <FileText className="h-3.5 w-3.5 text-[#DC5F30]" />
+                        Garment Measurement Chart ({specChart.length} points)
+                      </div>
+                      <div className="max-h-44 overflow-auto">
+                        <table className="w-full text-left text-[11px]">
+                          <thead>
+                            <tr className="border-b border-[#ECEAE4] text-[10px] font-bold uppercase text-[#5B5852]">
+                              {Object.keys(specChart[0]).map((col) => (
+                                <th key={col} className="px-2 py-1.5">{col}</th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#F4F2ED]">
+                            {specChart.slice(0, 12).map((row, ri) => (
+                              <tr key={ri}>
+                                {Object.keys(specChart[0]).map((col) => (
+                                  <td key={col} className="px-2 py-1 text-[#3A3733]">{row[col]}</td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Side-by-Side Gemini Vision OCR Proof Modal (Compare Extracted Measurements Directly Against PDF Page!) */}
+      {activePo && inspectVisionIdx !== null && (() => {
+        const list = activePo.vision_specs_preview || [];
+        const vp = list[inspectVisionIdx];
+        if (!vp) return null;
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-[#141413]/55 p-3 backdrop-blur-xs sm:p-6"
+            onClick={() => setInspectVisionIdx(null)}
+          >
+            <div
+              className="flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-3xl border border-white/85 bg-[#FAF8F4] shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#ECEAE4] bg-white/90 px-5 py-4">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[#FFF3EC] px-2.5 py-0.5 font-semibold text-[#C25427]">
+                      <Sparkles className="h-3 w-3" /> Gemini Vision OCR Proof
+                    </span>
+                    <span className="font-semibold text-[#5B5852]">
+                      Item {inspectVisionIdx + 1} of {list.length}
+                    </span>
+                    {vp.page_number && (
+                      <span className="rounded-full bg-[#F6F5F2] px-2 py-0.5 font-semibold text-[#161514]">
+                        Source: PDF Page {vp.page_number}
+                      </span>
+                    )}
+                  </div>
+                  <h3 className="mt-0.5 font-serif text-lg font-semibold text-[#161514]">
+                    {vp.placement || vp.combo || `Visual Print ${inspectVisionIdx + 1}`}
+                  </h3>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  {list.length > 1 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setInspectVisionIdx((inspectVisionIdx - 1 + list.length) % list.length)}
+                        className="inline-flex items-center gap-1 rounded-xl border border-[#E6E2D8] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#5B5852] hover:border-[#DC5F30] hover:text-[#DC5F30]"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" /> Prev
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setInspectVisionIdx((inspectVisionIdx + 1) % list.length)}
+                        className="inline-flex items-center gap-1 rounded-xl border border-[#E6E2D8] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#5B5852] hover:border-[#DC5F30] hover:text-[#DC5F30]"
+                      >
+                        Next <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setInspectVisionIdx(null)}
+                    className="rounded-xl border border-[#E6E2D8] bg-white p-1.5 text-[#5B5852] hover:text-[#161514]"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid flex-1 grid-cols-1 gap-4 overflow-y-auto p-5 text-xs lg:grid-cols-12">
+                {/* Left 7 cols: Actual Rendered Tech Pack Page */}
+                <div className="flex flex-col rounded-2xl border border-[#ECEAE4] bg-white p-4 lg:col-span-7">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="font-semibold text-[#161514]">
+                      Original Tech Pack Page {vp.page_number || 1}
+                    </span>
+                    {activePo.has_stored_pdf && (
+                      <a
+                        href={api.poPdfUrl(activePo.id)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#DC5F30] hover:underline"
+                      >
+                        Open Full PDF <ExternalLink className="h-3 w-3" />
+                      </a>
+                    )}
+                  </div>
+                  <div className="flex flex-1 items-center justify-center overflow-auto rounded-xl border border-[#F2F0EB] bg-[#FAF9F6] p-2">
+                    {activePo.has_stored_pdf && vp.page_number ? (
+                      <img
+                        src={api.poPdfPageUrl(activePo.id, vp.page_number)}
+                        alt={`Tech pack page ${vp.page_number}`}
+                        className="max-h-[58vh] w-auto rounded object-contain shadow-xs"
+                      />
+                    ) : (
+                      <div className="py-16 text-[#8C8880]">PDF page image preview not available for this entry.</div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Right 5 cols: Structured Extracted Details */}
+                <div className="space-y-3 lg:col-span-5">
+                  <div className="rounded-2xl border border-[#ECEAE4] bg-white p-4 space-y-3">
+                    <div className="font-semibold text-[#161514]">Extracted Print &amp; Placement Spec</div>
+
+                    {vp.style_code && (
+                      <div className="rounded-xl bg-[#FAF9F6] px-3 py-2">
+                        <div className="text-[10px] font-semibold uppercase text-[#8C8880]">Linked Style</div>
+                        <div className="mt-0.5 font-semibold text-[#161514]">
+                          {vp.style_code}{vp.style_name ? ` — ${vp.style_name}` : ""}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="rounded-xl bg-[#FAF9F6] px-3 py-2">
+                      <div className="text-[10px] font-semibold uppercase text-[#8C8880]">Print Technique / Graphic</div>
+                      <div className="mt-0.5 font-semibold text-[#DC5F30]">{vp.print_type || "Visual Graphic / Print"}</div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div className="rounded-xl border border-[#F2D5C5] bg-[#FFF8F4] px-3 py-2">
+                        <div className="text-[10px] font-semibold uppercase text-[#A84820]">Print Dimensions</div>
+                        <div className="mt-0.5 font-semibold text-[#161514]">
+                          {vp.dimensions || "Not explicitly printed on sheet"}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-[#C6DFCF] bg-[#F2F8F4] px-3 py-2">
+                        <div className="text-[10px] font-semibold uppercase text-[#2F5941]">Placement Distance</div>
+                        <div className="mt-0.5 font-semibold text-[#161514]">
+                          {vp.placement_measurements || "See diagram callout"}
+                        </div>
+                      </div>
+                    </div>
+
+                    {vp.artwork_ref && (
+                      <div className="rounded-xl bg-[#FAF9F6] px-3 py-2">
+                        <div className="text-[10px] font-semibold uppercase text-[#8C8880]">Artwork File / Reference</div>
+                        <div className="mt-0.5 font-mono font-semibold text-[#161514]">{vp.artwork_ref}</div>
+                      </div>
+                    )}
+
+                    {(vp.print_colors?.length || 0) > 0 && (
+                      <div>
+                        <div className="mb-1.5 text-[10px] font-semibold uppercase text-[#8C8880]">
+                          Ink &amp; Pantone Colors ({vp.print_colors!.length})
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {vp.print_colors!.map((pc, i) => (
+                            <span
+                              key={i}
+                              className="rounded-full border border-[#E6E2D8] bg-[#FAF9F6] px-2.5 py-1 text-[11px] font-medium text-[#161514]"
+                            >
+                              {pc.color_name}{pc.pantone_code ? ` · ${pc.pantone_code}` : ""}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {vp.notes && (
+                      <div className="rounded-xl bg-[#FAF9F6] px-3 py-2">
+                        <div className="text-[10px] font-semibold uppercase text-[#8C8880]">Visual Notes</div>
+                        <p className="mt-0.5 leading-relaxed text-[#4A4742]">{vp.notes}</p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Password-Protected PDF Unlock Modal */}
       {lockedFile && (

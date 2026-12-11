@@ -464,7 +464,7 @@ def seed_database(db: Session) -> None:
                 escalation_level=2,
                 event_type="stage_lagging",
                 title="WhatsApp Reminder · Main Label & Trims (2 hours overdue)",
-                message_body="Hi Ravi, 'Main Label & Trims' for WOOLWORTH GmbH — WOW Boxer (PO 426602 / 00) is now 2 hours past its 30 Nov target. Please upload proof or submit your delay reason and revised date in Wintrack.",
+                message_body="Hi Ravi, 'Main Label & Trims' for WOOLWORTH GmbH — WOW Boxer (PO 426602 / 00) is now 2 hours past its 30 Nov target. Please upload proof or submit your delay reason and revised date in Wiintrack.",
                 po_id=ww_po.id,
                 style_id=ww_style.id,
                 checkpoint_id=trims.id,

@@ -198,17 +198,17 @@ export default function OrderBookView({ isOwner = false, onOpenStyle, onOpenBuye
           </div>
         </div>
 
-        <div className="wt-card p-5">
-          <div className="flex items-center justify-between text-xs font-medium text-[#8C8880]">
+        <div className="wt-gold-glass p-5">
+          <div className="flex items-center justify-between text-xs font-semibold text-[#7A5410]">
             <span>Confirmed Value (INR Eq.)</span>
-            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#FFF3EC] text-[#DC5F30]">
+            <span className="wt-gold-icon flex h-9 w-9 items-center justify-center rounded-xl">
               <Wallet className="h-4 w-4" />
             </span>
           </div>
-          <div className="mt-2.5 text-[28px] font-bold leading-none tracking-tight text-[#DC5F30] tabular-nums">
+          <div className="wt-gold-text mt-2.5 text-[28px] font-bold leading-none tracking-tight tabular-nums">
             {formatInrCompact(totals.total_inr)}
           </div>
-          <div className="mt-2 text-[11px] text-[#64615B] tabular-nums">
+          <div className="mt-2 text-[11px] font-medium text-[#7D6C4A] tabular-nums">
             {formatCurrencyBuckets(totals.by_currency)}
           </div>
         </div>
@@ -373,11 +373,11 @@ export default function OrderBookView({ isOwner = false, onOpenStyle, onOpenBuye
                     <td className="px-4 py-4 text-right tabular-nums">
                       {r.total_value > 0 ? (
                         <>
-                          <div className="font-semibold text-[#161514]">
+                          <div className="font-bold text-[#94640A]">
                             {formatMoney(r.total_value, r.currency)}{" "}
-                            <span className="text-[11px] font-normal text-[#8C8880]">{r.currency}</span>
+                            <span className="text-[11px] font-medium text-[#A68A4B]">{r.currency}</span>
                           </div>
-                          <div className="text-[10px] text-[#7A766E]">≈ {formatInrCompact(r.value_inr)}</div>
+                          <div className="text-[10px] font-medium text-[#7D6C4A]">≈ {formatInrCompact(r.value_inr)}</div>
                         </>
                       ) : (
                         <span className="text-[#8C8880]">{r.is_rfq ? "Quote pending" : "PO pending"}</span>

@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import Checkpoint, CheckpointHistory, NotificationLog, PurchaseOrder, Style, User
 from app.schemas import OwnerAskReasonRequest
-from app.services.auth import get_accessible_style_ids, get_accessible_user_ids, get_current_user, require_manager_or_owner
+from app.services.auth import ensure_style_access, get_accessible_style_ids, get_accessible_user_ids, get_current_user, require_manager_or_owner
 from app.services.escalation_engine import (
     compute_lag_hours,
     format_duration_human,
@@ -106,6 +106,8 @@ def owner_ask_reason_nudge(
     cp = db.query(Checkpoint).filter(Checkpoint.id == checkpoint_id).first()
     if not cp:
         raise HTTPException(status_code=404, detail="Checkpoint not found")
+    if cp.style_id:
+        ensure_style_access(db, current_user, cp.style_id)
     po = db.query(PurchaseOrder).filter(PurchaseOrder.id == cp.po_id).first()
     if not po:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -131,6 +133,7 @@ def owner_ask_reason_nudge(
         or f"{current_user.name} is asking for an immediate status update, delay reason, and revised target date on {po.buyer_name} — {style_title} (PO {po.po_number}) for '{cp.stage_label}' ({status_phrase})."
     )
 
+    sender_role_title = "CEO Follow-Up" if current_user.role == "owner" else "Manager Follow-Up"
     created = []
     for ch in ("app_push", "whatsapp"):
         log = record_notification(
@@ -139,7 +142,7 @@ def owner_ask_reason_nudge(
             channel=ch,
             escalation_level=99,
             event_type="owner_ask_reason",
-            title=f"Owner Follow-Up · {po.buyer_name} · {cp.stage_label}",
+            title=f"{sender_role_title} · {po.buyer_name} · {cp.stage_label}",
             message_body=f"Hi {target.name.split()[0]}{cover_note}, {msg}",
             po_id=po.id,
             style_id=style.id if style else None,
@@ -173,6 +176,12 @@ def acknowledge_notification(
     log = db.query(NotificationLog).filter(NotificationLog.id == log_id).first()
     if not log:
         raise HTTPException(status_code=404, detail="Notification log not found")
+    allowed_uids = get_accessible_user_ids(db, current_user)
+    allowed_sids = get_accessible_style_ids(db, current_user)
+    if allowed_uids is not None:
+        can_ack = (log.recipient_id in allowed_uids) or (log.style_id is not None and allowed_sids is not None and log.style_id in allowed_sids)
+        if not can_ack:
+            raise HTTPException(status_code=403, detail="You do not have permission to acknowledge this alert.")
     now = datetime.now(timezone.utc)
     log.delivery_status = "acknowledged"
     log.delivered_at = log.delivered_at or now
