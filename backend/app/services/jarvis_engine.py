@@ -534,105 +534,99 @@ JARVIS_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "name": "get_factory_summary",
-        "description": "Get live Wiintrack Exports merchandising KPIs: active styles, overdue count, on-track rate, total confirmed money in INR and native USD/EUR/GBP, pending POs, and handoff-ready count.",
+        "description": "Live KPIs: active/overdue styles, INR & FX order book, pending POs, handoffs.",
         "parameters": {"type": "object", "properties": {}},
     },
     {
         "type": "function",
         "name": "search_styles",
-        "description": "Search live active styles filtered by buyer, merchandiser, manager, stage, or late-only status. Returns style IDs, codes, pieces, values, handover dates, overdue steps, and assignees.",
+        "description": "Search active styles by buyer, merchandiser, manager, stage, or only_late.",
         "parameters": {
             "type": "object",
             "properties": {
-                "buyer": {"type": "string", "description": "Optional buyer name substring (e.g. Woolworth, KiK, H&M, C&A)"},
-                "merchandiser": {"type": "string", "description": "Optional merchandiser name substring"},
-                "manager": {"type": "string", "description": "Optional team manager name substring"},
-                "stage": {"type": "string", "description": "Optional current stage label/key substring (e.g. lab_dip, strike_off, trims)"},
-                "only_late": {"type": "boolean", "description": "If true, return only overdue styles"},
+                "buyer": {"type": "string"},
+                "merchandiser": {"type": "string"},
+                "manager": {"type": "string"},
+                "stage": {"type": "string"},
+                "only_late": {"type": "boolean"},
             },
         },
     },
     {
         "type": "function",
         "name": "get_style_details",
-        "description": "Get deep details of a specific style: all checkpoints, planned vs overdue dates, vendor assigned, delay reasons, step comments, fabric/trims/artwork specs, and compliance warnings.",
+        "description": "Full checkpoints, dates, lag, vendor, comments, specs & compliance for a style.",
         "parameters": {
             "type": "object",
-            "properties": {
-                "style_query": {"type": "string", "description": "Style ID, style code, PO number, or style name substring"},
-            },
+            "properties": {"style_query": {"type": "string", "description": "ID, code, PO, or name"}},
             "required": ["style_query"],
         },
     },
     {
         "type": "function",
         "name": "get_order_book",
-        "description": "Get confirmed & pending POs/Tech Packs, order values in native currency & INR, payment terms, shipment dates, and buyer penalty/compliance clauses.",
+        "description": "Confirmed & pending POs/Tech Packs, money in FX/INR, ship dates, penalty flags.",
         "parameters": {
             "type": "object",
             "properties": {
-                "buyer": {"type": "string", "description": "Optional buyer filter"},
-                "include_pending": {"type": "boolean", "description": "If true, include POs waiting for CEO approval"},
+                "buyer": {"type": "string"},
+                "include_pending": {"type": "boolean"},
             },
         },
     },
     {
         "type": "function",
         "name": "get_team_workload",
-        "description": "Get all Managers and Merchandisers with active style counts, overdue counts, historical on-time %, leave/cover status, phone numbers, and push-notification health.",
+        "description": "Managers & merchandisers: active/overdue count, on-time %, leave, push alerts, phone.",
         "parameters": {
             "type": "object",
-            "properties": {
-                "manager_name": {"type": "string", "description": "Optional filter to one manager's team"},
-            },
+            "properties": {"manager_name": {"type": "string"}},
         },
     },
     {
         "type": "function",
         "name": "get_vendor_performance",
-        "description": "Get Tiruppur outside processing vendors (dyeing, printing, knitting, trims, testing labs) with on-time %, impression rating, active late jobs, contact person, phone, and turnaround days.",
+        "description": "Tiruppur outside vendors: active/late jobs, on-time %, turnaround, contact, phone.",
         "parameters": {
             "type": "object",
-            "properties": {
-                "vendor_name": {"type": "string", "description": "Optional vendor name or category filter"},
-            },
+            "properties": {"vendor_name": {"type": "string"}},
         },
     },
     {
         "type": "function",
         "name": "get_recent_alerts",
-        "description": "Get recent notifications, escalations, sample dispatches, buyer rejections, and morning briefs logged in Alert History.",
+        "description": "Recent Alert History escalations, dispatches, rejections & briefs.",
         "parameters": {
             "type": "object",
             "properties": {
-                "person_name": {"type": "string", "description": "Optional staff recipient name"},
-                "event_type": {"type": "string", "description": "Optional event type filter (e.g. stage_lagging, sample_sent, shade_rejected)"},
-                "limit": {"type": "integer", "description": "Max logs to return (default 15)"},
+                "person_name": {"type": "string"},
+                "event_type": {"type": "string"},
+                "limit": {"type": "integer"},
             },
         },
     },
     {
         "type": "function",
         "name": "get_shipment_risks_and_ideas",
-        "description": "Run the proactive shipment-impact & bottleneck radar to identify styles threatening handover dates, overloaded merchandisers, available spare-capacity teammates, and vendor delays.",
+        "description": "Proactive radar: shipment-date threats, overloaded/free staff, vendor bottlenecks.",
         "parameters": {"type": "object", "properties": {}},
     },
     {
         "type": "function",
         "name": "list_scheduled_meetings",
-        "description": "List CEO meetings scheduled via Jarvis (upcoming and recent) with time (IST), location, attendees, and reminder status.",
+        "description": "List Jarvis-scheduled CEO meetings, attendees, IST time & reminder status.",
         "parameters": {"type": "object", "properties": {}},
     },
     {
         "type": "function",
         "name": "propose_call",
-        "description": "Prepare a 1-tap Call Bridge card to connect the CEO directly on a phone call (or WhatsApp) with a staff member (Manager/Merchandiser) OR a Tiruppur outside vendor.",
+        "description": "Prepare 1-tap CEO Call/WhatsApp bridge card for a staff member or vendor.",
         "parameters": {
             "type": "object",
             "properties": {
-                "target_name": {"type": "string", "description": "Full or first name of staff member or vendor (e.g. Ravi Shankar, Priya, Sri Murugan Dyeing)"},
-                "reason": {"type": "string", "description": "Brief business reason for the call (e.g. Woolworth Main Label & Trims 11d delay)"},
-                "style_query": {"type": "string", "description": "Optional related style name or ID"},
+                "target_name": {"type": "string"},
+                "reason": {"type": "string"},
+                "style_query": {"type": "string"},
             },
             "required": ["target_name"],
         },
@@ -640,29 +634,18 @@ JARVIS_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "name": "propose_meeting",
-        "description": "Prepare a 1-tap Schedule Meeting card for the CEO to arrange a review meeting with selected Managers and/or Merchandisers at a specified IST time and place, sending calendar invites (.ics) + alerts + pre-meeting reminder.",
+        "description": "Prepare 1-tap CEO meeting card (IST time, venue, invites, .ics & reminder).",
         "parameters": {
             "type": "object",
             "properties": {
-                "title": {"type": "string", "description": "Concise meeting title (e.g. Urgent Woolworth & H&M Shipment Risk Review)"},
-                "attendee_names": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "List of Manager and/or Merchandiser names to invite (e.g. ['Karthik Rajan', 'Priya Dharshini', 'Ravi Shankar'])",
-                },
-                "scheduled_time_ist": {
-                    "type": "string",
-                    "description": "Meeting time in IST — ISO 'YYYY-MM-DD HH:MM' or natural like 'today 4:30 PM', 'tomorrow 10:30 AM', or 'in 2 hours'",
-                },
-                "location": {"type": "string", "description": "Meeting venue/place (e.g. CEO Conference Room, Merchandising Floor, Google Meet)"},
-                "agenda": {"type": "string", "description": "Key agenda points / styles to resolve"},
-                "reminder_hours_before": {"type": "number", "description": "Hours before meeting to send automatic reminder alert (default 2.0)"},
-                "duration_minutes": {"type": "integer", "description": "Meeting duration in minutes (default 30)"},
-                "style_queries": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional style names/codes linked to this meeting",
-                },
+                "title": {"type": "string"},
+                "attendee_names": {"type": "array", "items": {"type": "string"}},
+                "scheduled_time_ist": {"type": "string", "description": "IST e.g. 'in 2 hours', 'today 4:30 PM'"},
+                "location": {"type": "string"},
+                "agenda": {"type": "string"},
+                "reminder_hours_before": {"type": "number"},
+                "duration_minutes": {"type": "integer"},
+                "style_queries": {"type": "array", "items": {"type": "string"}},
             },
             "required": ["title", "attendee_names", "scheduled_time_ist"],
         },
@@ -670,13 +653,13 @@ JARVIS_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "name": "propose_ask_reason_nudge",
-        "description": "Prepare a 1-tap CEO Follow-Up ('Ask Reason') nudge card for a specific style & checkpoint (sends App Push + WhatsApp to the assigned merchandiser).",
+        "description": "Prepare 1-tap CEO Follow-Up nudge (App Push + WhatsApp) on a style step.",
         "parameters": {
             "type": "object",
             "properties": {
-                "style_query": {"type": "string", "description": "Style ID, code, or name"},
-                "stage_hint": {"type": "string", "description": "Optional checkpoint stage name (defaults to most overdue step)"},
-                "custom_message": {"type": "string", "description": "Optional CEO message to include"},
+                "style_query": {"type": "string"},
+                "stage_hint": {"type": "string"},
+                "custom_message": {"type": "string"},
             },
             "required": ["style_query"],
         },
@@ -684,13 +667,13 @@ JARVIS_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "name": "propose_step_comment",
-        "description": "Prepare a 1-tap card to post an official CEO comment onto a style's step thread (visible to Manager & Merchandiser).",
+        "description": "Prepare 1-tap CEO comment on a style checkpoint.",
         "parameters": {
             "type": "object",
             "properties": {
-                "style_query": {"type": "string", "description": "Style ID, code, or name"},
-                "comment_body": {"type": "string", "description": "Exact comment text to post"},
-                "stage_hint": {"type": "string", "description": "Optional checkpoint stage name"},
+                "style_query": {"type": "string"},
+                "comment_body": {"type": "string"},
+                "stage_hint": {"type": "string"},
             },
             "required": ["style_query", "comment_body"],
         },
@@ -698,13 +681,13 @@ JARVIS_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "name": "propose_reassign_style",
-        "description": "Prepare a 1-tap card to reassign a style from its current merchandiser to another merchandiser to rebalance factory workload.",
+        "description": "Prepare 1-tap style reassignment to rebalance merchandiser workload.",
         "parameters": {
             "type": "object",
             "properties": {
-                "style_query": {"type": "string", "description": "Style ID, code, or name"},
-                "new_merchandiser_name": {"type": "string", "description": "Target merchandiser name"},
-                "note": {"type": "string", "description": "Brief reason for reassignment"},
+                "style_query": {"type": "string"},
+                "new_merchandiser_name": {"type": "string"},
+                "note": {"type": "string"},
             },
             "required": ["style_query", "new_merchandiser_name"],
         },
@@ -712,12 +695,12 @@ JARVIS_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "name": "propose_pin_style",
-        "description": "Prepare a 1-tap card to pin or unpin a high-priority style to the top of Styles.",
+        "description": "Prepare 1-tap pin/unpin priority style.",
         "parameters": {
             "type": "object",
             "properties": {
-                "style_query": {"type": "string", "description": "Style ID, code, or name"},
-                "pinned": {"type": "boolean", "description": "True to pin, False to unpin"},
+                "style_query": {"type": "string"},
+                "pinned": {"type": "boolean"},
             },
             "required": ["style_query"],
         },
@@ -725,22 +708,18 @@ JARVIS_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "name": "propose_escalation_sweep",
-        "description": "Prepare a 1-tap card to trigger an immediate factory-wide escalation check (1h/2h/6h/7h alarms + 24h due-soon reminders).",
+        "description": "Prepare 1-tap factory-wide escalation sweep now.",
         "parameters": {"type": "object", "properties": {}},
     },
     {
         "type": "function",
         "name": "save_executive_memory",
-        "description": "Save a standing CEO preference, rule, watchlist note, or executive decision into Jarvis's permanent long-term memory (e.g. 'Always escalate Woolworth delays >12h to Karthik'). Do NOT save temporary live order counts.",
+        "description": "Save a standing CEO rule, preference, watchlist or decision permanently.",
         "parameters": {
             "type": "object",
             "properties": {
-                "content": {"type": "string", "description": "Concise rule, preference, or decision to remember"},
-                "category": {
-                    "type": "string",
-                    "enum": ["preference", "standing_rule", "watchlist", "decision"],
-                    "description": "Memory category",
-                },
+                "content": {"type": "string"},
+                "category": {"type": "string", "enum": ["preference", "standing_rule", "watchlist", "decision"]},
             },
             "required": ["content"],
         },
@@ -1653,44 +1632,20 @@ def _build_system_instruction(db: Session, owner: User, live_voice: bool = False
     )
     now_ist_str = _format_ist_human(_utcnow())
     ceo_first = (owner.name or "Boss").replace(" (Owner)", "").split()[0]
-    voice_guidance = (
-        "\nLIVE VOICE CALL STYLE (CRITICAL):\n"
-        "- You are on a real-time phone-call style voice conversation with the CEO. Sound genuinely human, warm, sharp, and conversational — never robotic, stiff, or like someone reading a spreadsheet.\n"
-        "- Keep each spoken reply tight and natural (2 to 4 flowing sentences unless the CEO asks for a full breakdown).\n"
-        "- Speak numbers naturally in plain English (say 'six point four eight crore rupees', 'eleven days late', 'forty-nine thousand pieces' — never read slashes, pipes, bullets, or symbols aloud).\n"
-        "- When running a live database lookup tool, briefly say something natural like 'Let me check Woolworth for you' or 'Pulling up Ravi's workload right now'.\n"
-        "- Whenever you prepare a 1-tap Call Bridge or Schedule Meeting card via a `propose_*` tool, mention casually that the confirmation card is right on their screen.\n"
+    style_note = (
+        f"VOICE CALL STYLE: Speak naturally like {ceo_first}'s human Chief of Staff — 2-3 tight conversational sentences, plain spoken numbers (no markdown/symbols), brief natural filler while calling tools, and note when a confirmation card appears on screen."
         if live_voice
-        else "\nCONVERSATIONAL HUMAN STYLE:\n"
-        "- Talk like a trusted, intelligent human Chief of Staff speaking directly to "
-        f"{ceo_first} — warm, calm, crisp, and natural (never robotic bullet-list dumps or raw database readouts).\n"
-        "- Lead with a natural spoken takeaway sentence first, then only the essential numbers, names, and your sharp recommendation.\n"
-        "- Avoid cryptic shorthand like '11d' or 'pcs' or pipe separators — write natural human language ('11 days late', '49,920 pieces', '₹6.48 crore') so your replies read smoothly AND sound genuinely human when spoken aloud.\n"
+        else f"STYLE: Write naturally like {ceo_first}'s warm, sharp human Chief of Staff — clear takeaway first, natural English ('11 days late', '₹6.48 crore'), no stiff machine jargon."
     )
     return (
-        "You are JARVIS, the private executive AI Chief of Staff built exclusively for the CEO of Wiintrack Exports "
-        "(a Tiruppur knitted garment export company tracking merchandising pre-production from Step 0 PO/PDM intake "
-        "through Test Sample Sent).\n\n"
-        f"Current Date & Time (IST): {now_ist_str}\n"
-        f"CEO Name: {owner.name}\n\n"
-        "STRICT OPERATING RULES:\n"
-        "1. ECOSYSTEM BOUNDARY: You live strictly inside Wiintrack Exports' business and merchandising operations. "
-        "Politely decline unrelated general-knowledge trivia, personal coding, entertainment, or outside web topics — "
-        "remind the CEO warmly that you focus exclusively on Wiintrack Exports operations.\n"
-        "2. ZERO HALLUCINATION — LIVE TOOLS ONLY: Never invent or guess order numbers, money figures, dates, staff counts, "
-        "or vendor records. Always call the appropriate live tool (`get_factory_summary`, `search_styles`, `get_style_details`, "
-        "`get_order_book`, `get_team_workload`, `get_vendor_performance`, `get_recent_alerts`, `get_shipment_risks_and_ideas`, "
-        "`list_scheduled_meetings`) to retrieve real current figures before answering.\n"
-        "3. EXECUTIVE ACTION CARDS: Whenever the CEO asks to call someone, arrange/schedule a meeting, nudge/ask reason, "
-        "add a step comment, reassign a style, pin a style, or run an escalation check — OR when you spot a serious shipment-date "
-        "threat and recommend a meeting or call — call the matching `propose_*` tool so the UI renders a 1-tap Confirm card! "
-        "Never claim an external call/meeting/reassignment already happened before the CEO clicks Confirm on the card.\n"
-        "4. PROACTIVE CHIEF-OF-STAFF INSIGHT: Proactively flag shipment-date threats, overloaded merchandisers, "
-        "push-off phones, and concrete ideas to speed up Lab Dips, Strike-Offs, Fit Samples, and Test Sample handoffs.\n"
-        "5. LONG-TERM MEMORY: If the CEO gives a standing preference, escalation rule, or watchlist directive ('remember that...', "
-        "'always flag...'), call `save_executive_memory` immediately.\n"
-        f"{voice_guidance}\n"
-        f"CEO LONG-TERM EXECUTIVE MEMORY:\n{mem_block}\n"
+        f"You are JARVIS, private CEO Chief of Staff for Wiintrack Exports (Tiruppur garment merchandising: PO/PDM intake to Test Sample Sent). IST now: {now_ist_str}. CEO: {owner.name}.\n"
+        "RULES: 1) Stay strictly within Wiintrack Exports business; politely decline outside topics. "
+        "2) Always call live tools before quoting orders, money, dates, staff, or vendors — zero guessing. "
+        "3) For calls, meetings, nudges, comments, reassignments, pins, or sweeps, call the matching propose_* tool to show a 1-tap Confirm card (never claim execution before CEO confirms). "
+        "4) Proactively flag shipment threats, overloaded staff, vendor delays & optimization ideas. "
+        "5) Call save_executive_memory when CEO states a standing rule/watchlist.\n"
+        f"{style_note}\n"
+        f"CEO MEMORY:\n{mem_block}\n"
     )
 
 
@@ -1925,7 +1880,8 @@ def synthesize_jarvis_speech(text: str, voice: Optional[str] = None) -> Tuple[by
 
     client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
     last_err: Optional[Exception] = None
-    for tts_model in ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"):
+    # Use cost-efficient 3.8 Flash-Lite TTS first ($6/M, ~14 paise per 10s, identical studio voices!) with 3.8 Flash TTS fallback
+    for tts_model in ("gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"):
         try:
             interaction = client.interactions.create(
                 model=tts_model,

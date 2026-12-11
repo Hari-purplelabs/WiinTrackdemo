@@ -245,6 +245,8 @@ export default function JarvisDrawer({
   const [liveMuted, setLiveMuted] = useState(false);
   const [liveSeconds, setLiveSeconds] = useState(0);
   const [micLevel, setMicLevel] = useState(0);
+  const [micStreamingVoice, setMicStreamingVoice] = useState(false);
+  const [idleRemaining, setIdleRemaining] = useState<number | null>(null);
   const [jarvisSpeaking, setJarvisSpeaking] = useState(false);
   const [liveToolLabel, setLiveToolLabel] = useState<string | null>(null);
   const [liveUserTranscript, setLiveUserTranscript] = useState("");
@@ -262,6 +264,14 @@ export default function JarvisDrawer({
   const wsRef = useRef<WebSocket | null>(null);
   const micStreamerRef = useRef<LiveMicStreamer | null>(null);
   const pcmPlayerRef = useRef<LivePcmPlayer | null>(null);
+  const lastActivityRef = useRef<number>(Date.now());
+  const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const activeVoiceBusyRef = useRef<boolean>(false);
+
+  const touchLiveActivity = useCallback(() => {
+    lastActivityRef.current = Date.now();
+    setIdleRemaining(null);
+  }, []);
 
   const loadRadar = useCallback(async () => {
     try {
@@ -331,15 +341,88 @@ export default function JarvisDrawer({
     }
   }, [selectedVoice]);
 
-  // Call duration timer
+  // Track active voice/tool state so idle timer only counts true silence
+  useEffect(() => {
+    activeVoiceBusyRef.current = jarvisSpeaking || micStreamingVoice || Boolean(liveToolLabel);
+    if (activeVoiceBusyRef.current) {
+      lastActivityRef.current = Date.now();
+      setIdleRemaining(null);
+    }
+  }, [jarvisSpeaking, micStreamingVoice, liveToolLabel]);
+
+  // End Live Voice Call cleanly (releases mic, speaker, wake lock, and WebSocket)
+  const endLiveCall = useCallback(
+    (notice?: string) => {
+      if (wsRef.current) {
+        try {
+          if (wsRef.current.readyState === WebSocket.OPEN) {
+            wsRef.current.send(JSON.stringify({ type: "end" }));
+          }
+          wsRef.current.close();
+        } catch {
+          // ignore
+        }
+        wsRef.current = null;
+      }
+      if (micStreamerRef.current) {
+        micStreamerRef.current.stop();
+        micStreamerRef.current = null;
+      }
+      if (pcmPlayerRef.current) {
+        pcmPlayerRef.current.close();
+        pcmPlayerRef.current = null;
+      }
+      if (wakeLockRef.current) {
+        wakeLockRef.current.release().catch(() => {});
+        wakeLockRef.current = null;
+      }
+      setLiveState("idle");
+      setLiveMuted(false);
+      setMicLevel(0);
+      setMicStreamingVoice(false);
+      setIdleRemaining(null);
+      setJarvisSpeaking(false);
+      setLiveToolLabel(null);
+      setLiveUserTranscript("");
+      setLiveAsstTranscript("");
+      setLiveActions([]);
+      setLiveRefs([]);
+      if (notice) {
+        setVoiceStatus(notice);
+        setTimeout(() => setVoiceStatus(null), 5500);
+      }
+      loadSessions();
+      loadRadar();
+    },
+    [loadRadar, loadSessions]
+  );
+
+  // Call duration timer + 60-second idle auto-end to save API tokens
   useEffect(() => {
     if (liveState !== "active") {
       setLiveSeconds(0);
+      setIdleRemaining(null);
       return;
     }
-    const id = setInterval(() => setLiveSeconds((s) => s + 1), 1000);
+    lastActivityRef.current = Date.now();
+    const id = setInterval(() => {
+      setLiveSeconds((s) => s + 1);
+      if (activeVoiceBusyRef.current) {
+        lastActivityRef.current = Date.now();
+        setIdleRemaining(null);
+        return;
+      }
+      const idleSecs = Math.floor((Date.now() - lastActivityRef.current) / 1000);
+      if (idleSecs >= 60) {
+        endLiveCall("Live Call auto-ended after 60s of silence to save API tokens.");
+      } else if (idleSecs >= 45) {
+        setIdleRemaining(60 - idleSecs);
+      } else {
+        setIdleRemaining(null);
+      }
+    }, 1000);
     return () => clearInterval(id);
-  }, [liveState]);
+  }, [liveState, endLiveCall]);
 
   // Cmd+J / Ctrl+J global shortcut
   useEffect(() => {
@@ -378,40 +461,6 @@ export default function JarvisDrawer({
     setLoadingTtsId(null);
   }, []);
 
-  // End Live Voice Call cleanly (releases mic, speaker, and WebSocket)
-  const endLiveCall = useCallback(() => {
-    if (wsRef.current) {
-      try {
-        if (wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({ type: "end" }));
-        }
-        wsRef.current.close();
-      } catch {
-        // ignore
-      }
-      wsRef.current = null;
-    }
-    if (micStreamerRef.current) {
-      micStreamerRef.current.stop();
-      micStreamerRef.current = null;
-    }
-    if (pcmPlayerRef.current) {
-      pcmPlayerRef.current.close();
-      pcmPlayerRef.current = null;
-    }
-    setLiveState("idle");
-    setLiveMuted(false);
-    setMicLevel(0);
-    setJarvisSpeaking(false);
-    setLiveToolLabel(null);
-    setLiveUserTranscript("");
-    setLiveAsstTranscript("");
-    setLiveActions([]);
-    setLiveRefs([]);
-    loadSessions();
-    loadRadar();
-  }, [loadRadar, loadSessions]);
-
   useEffect(() => {
     return () => {
       stopSpeaking();
@@ -445,23 +494,48 @@ export default function JarvisDrawer({
     setLiveRefs([]);
     setLiveToolLabel(null);
 
-    const player = new LivePcmPlayer((sp) => setJarvisSpeaking(sp));
-    pcmPlayerRef.current = player;
-
     const mic = new LiveMicStreamer();
     micStreamerRef.current = mic;
 
+    const player = new LivePcmPlayer((sp) => {
+      setJarvisSpeaking(sp);
+      mic.setAssistantSpeaking(sp);
+      if (sp) touchLiveActivity();
+    });
+    pcmPlayerRef.current = player;
+
+    // Request Screen Wake Lock so mobile phones don't auto-lock during a hands-free driving call
+    if (typeof navigator !== "undefined" && "wakeLock" in navigator) {
+      (navigator as unknown as { wakeLock?: { request: (t: string) => Promise<{ release: () => Promise<void> }> } })
+        .wakeLock?.request("screen")
+        .then((wl) => {
+          wakeLockRef.current = wl;
+        })
+        .catch(() => {});
+    }
+
     try {
-      // Request microphone first so permission dialog happens immediately on user gesture
-      await mic.start(
-        (b64Pcm16) => {
+      // Request microphone with RMS Silence Gating + 200ms pre-roll + automatic audio_stream_end
+      await mic.start({
+        onPcm16Base64: (b64Pcm16) => {
           const ws = wsRef.current;
           if (ws && ws.readyState === WebSocket.OPEN) {
+            touchLiveActivity();
             ws.send(JSON.stringify({ type: "audio", data: b64Pcm16 }));
           }
         },
-        (lvl) => setMicLevel(lvl)
-      );
+        onSpeechEnd: () => {
+          const ws = wsRef.current;
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "audio_end" }));
+          }
+        },
+        onGateChange: (streaming) => {
+          setMicStreamingVoice(streaming);
+          if (streaming) touchLiveActivity();
+        },
+        onLevel: (lvl) => setMicLevel(lvl),
+      });
     } catch (err) {
       endLiveCall();
       setChatError(
@@ -481,22 +555,28 @@ export default function JarvisDrawer({
         const msg = JSON.parse(ev.data);
         switch (msg.type) {
           case "ready":
+            touchLiveActivity();
             setLiveState("active");
             if (msg.session_id) setActiveSessionId(Number(msg.session_id));
             break;
           case "audio":
+            touchLiveActivity();
             if (msg.data) pcmPlayerRef.current?.enqueueBase64Pcm24k(msg.data);
             break;
           case "interrupted":
+            touchLiveActivity();
             pcmPlayerRef.current?.interrupt();
             break;
           case "input_transcript":
+            touchLiveActivity();
             if (msg.text) setLiveUserTranscript((prev) => `${prev}${msg.text}`);
             break;
           case "output_transcript":
+            touchLiveActivity();
             if (msg.text) setLiveAsstTranscript((prev) => `${prev}${msg.text}`);
             break;
           case "tool_activity":
+            touchLiveActivity();
             if (msg.status === "running") {
               setLiveToolLabel(TOOL_FRIENDLY_NAMES[msg.tool] || `Checking ${msg.tool}…`);
             } else {
@@ -504,6 +584,7 @@ export default function JarvisDrawer({
             }
             break;
           case "action_cards":
+            touchLiveActivity();
             if (Array.isArray(msg.actions) && msg.actions.length > 0) {
               setLiveActions((prev) => [...prev, ...msg.actions]);
             }
@@ -520,6 +601,7 @@ export default function JarvisDrawer({
             }
             break;
           case "turn_complete": {
+            touchLiveActivity();
             const appended: JarvisMessageItem[] = [];
             if (msg.user_message) appended.push(msg.user_message);
             if (msg.assistant_message) appended.push(msg.assistant_message);
@@ -527,15 +609,20 @@ export default function JarvisDrawer({
               setMessages((prev) => [...prev, ...appended]);
             }
             setLiveUserTranscript("");
-            setLiveAsstTranscript("");
-            setLiveActions([]);
-            setLiveRefs([]);
-            setLiveToolLabel(null);
+            if (msg.assistant_message) {
+              setLiveAsstTranscript("");
+              setLiveActions([]);
+              setLiveRefs([]);
+              setLiveToolLabel(null);
+            }
             loadSessions();
             loadRadar();
             loadMemories();
             break;
           }
+          case "idle_timeout":
+            endLiveCall(msg.message || "Live Call auto-ended after inactivity to save API tokens.");
+            break;
           case "error":
             setChatError(msg.message || "Live Voice Call error.");
             endLiveCall();
@@ -561,7 +648,7 @@ export default function JarvisDrawer({
         endLiveCall();
       }
     };
-  }, [activeSessionId, endLiveCall, liveState, loadMemories, loadRadar, loadSessions, selectedVoice, stopSpeaking]);
+  }, [activeSessionId, endLiveCall, liveState, loadMemories, loadRadar, loadSessions, selectedVoice, stopSpeaking, touchLiveActivity]);
 
   const toggleLiveMute = () => {
     const next = !liveMuted;
@@ -626,6 +713,7 @@ export default function JarvisDrawer({
 
       // If CEO is currently inside an active Live Voice Call, inject text directly into the live call!
       if (liveState === "active" && wsRef.current?.readyState === WebSocket.OPEN) {
+        touchLiveActivity();
         setLiveUserTranscript((prev) => (prev ? `${prev} ${text}` : text));
         wsRef.current.send(JSON.stringify({ type: "text", text }));
         return;
@@ -834,7 +922,7 @@ export default function JarvisDrawer({
     } else if (ref.kind === "vendor" && ref.id) {
       onOpenVendor(Number(ref.id));
       if (liveState === "idle") setOpen(false);
-    } else if (ref.kind === "user" && ref.id) {
+    } else if ((ref.kind === "user" || ref.kind === "person") && ref.id) {
       onOpenPerson(Number(ref.id));
       if (liveState === "idle") setOpen(false);
     }
@@ -973,7 +1061,7 @@ export default function JarvisDrawer({
               ) : (
                 <button
                   type="button"
-                  onClick={endLiveCall}
+                  onClick={() => endLiveCall()}
                   title="End Live Voice Call"
                   className="inline-flex items-center gap-1.5 rounded-xl bg-[#C23B35] px-3 py-1.5 text-[11.5px] font-semibold text-white shadow-sm transition hover:bg-[#A72F2A]"
                 >
@@ -1187,12 +1275,16 @@ export default function JarvisDrawer({
                           {fmtCallDuration(liveSeconds)}
                         </span>
                       </div>
-                      <div className="mt-0.5 text-[11px] text-white/70">
-                        {liveToolLabel
-                          ? liveToolLabel
-                          : jarvisSpeaking
-                            ? "Speak anytime to interrupt naturally · Gemini 3.8 Live"
-                            : `Human voice: ${selectedVoice} · Hands-free bidirectional audio`}
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-white/70">
+                        <span>
+                          {liveToolLabel
+                            ? liveToolLabel
+                            : jarvisSpeaking
+                              ? "Interrupt anytime · Gemini 3.8 Live"
+                              : micStreamingVoice
+                                ? "Voice active · streaming audio"
+                                : "Silence gated · saving audio tokens"}
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -1213,7 +1305,7 @@ export default function JarvisDrawer({
                     </button>
                     <button
                       type="button"
-                      onClick={endLiveCall}
+                      onClick={() => endLiveCall()}
                       title="End Live Voice Call"
                       className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#C23B35] text-white hover:bg-[#A62D27]"
                     >
@@ -1221,6 +1313,25 @@ export default function JarvisDrawer({
                     </button>
                   </div>
                 </div>
+
+                {/* 60-Second Idle Auto-End Countdown Warning */}
+                {idleRemaining !== null && (
+                  <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-[#E6A34B]/40 bg-[#E6A34B]/15 px-3 py-1.5 text-[11px] text-[#FADBA2]">
+                    <span>Auto-ending idle call in {idleRemaining}s to save tokens…</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        touchLiveActivity();
+                        if (wsRef.current?.readyState === WebSocket.OPEN) {
+                          wsRef.current.send(JSON.stringify({ type: "keepalive" }));
+                        }
+                      }}
+                      className="rounded-lg bg-white/15 px-2.5 py-0.5 text-[10.5px] font-semibold text-white hover:bg-white/25"
+                    >
+                      Keep Open
+                    </button>
+                  </div>
+                )}
 
                 {/* Live Rolling Transcript Strip */}
                 {(liveUserTranscript || liveAsstTranscript) && (
@@ -1416,7 +1527,7 @@ export default function JarvisDrawer({
                                 >
                                   {r.kind === "style" && <Layers className="h-3 w-3 text-[#DC5F30]" />}
                                   {r.kind === "vendor" && <Building2 className="h-3 w-3 text-[#8E5D0C]" />}
-                                  {r.kind === "user" && <Users className="h-3 w-3 text-[#1E5AA8]" />}
+                                  {(r.kind === "user" || r.kind === "person") && <Users className="h-3 w-3 text-[#1E5AA8]" />}
                                   {r.kind === "buyer" && <Bookmark className="h-3 w-3 text-[#3F6951]" />}
                                   <span className="max-w-[165px] truncate">{r.label}</span>
                                   <ArrowRight className="h-2.5 w-2.5 opacity-60" />

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -408,6 +409,8 @@ async def jarvis_live_voice_ws(websocket: WebSocket):
 
     client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
     stop_event = asyncio.Event()
+    last_activity = [time.monotonic()]
+    server_idle_limit_s = 75.0  # Hard server safety net beyond client 60s auto-end
 
     turn_user_chunks: List[str] = []
     turn_asst_chunks: List[str] = []
@@ -423,8 +426,28 @@ async def jarvis_live_voice_ws(websocket: WebSocket):
                     "model": "gemini-3.8-live",
                     "voice": voice,
                     "session_id": session_id,
+                    "idle_timeout_seconds": 60,
                 }
             )
+
+            async def idle_watchdog() -> None:
+                try:
+                    while not stop_event.is_set():
+                        await asyncio.sleep(3.0)
+                        if time.monotonic() - last_activity[0] >= server_idle_limit_s:
+                            try:
+                                await websocket.send_json(
+                                    {
+                                        "type": "idle_timeout",
+                                        "message": "Live Call ended automatically after inactivity to save tokens.",
+                                    }
+                                )
+                            except Exception:
+                                pass
+                            stop_event.set()
+                            break
+                except asyncio.CancelledError:
+                    pass
 
             async def browser_to_gemini() -> None:
                 try:
@@ -435,6 +458,7 @@ async def jarvis_live_voice_ws(websocket: WebSocket):
                         if mtype == "audio":
                             b64 = msg.get("data") or ""
                             if b64:
+                                last_activity[0] = time.monotonic()
                                 pcm_bytes = base64.b64decode(b64)
                                 await live_session.send_realtime_input(
                                     audio=types.Blob(data=pcm_bytes, mime_type="audio/pcm;rate=16000")
@@ -444,8 +468,12 @@ async def jarvis_live_voice_ws(websocket: WebSocket):
                         elif mtype == "text":
                             txt = str(msg.get("text") or "").strip()
                             if txt:
+                                last_activity[0] = time.monotonic()
                                 turn_user_chunks.append(txt)
                                 await live_session.send_realtime_input(text=txt)
+                        elif mtype == "keepalive":
+                            last_activity[0] = time.monotonic()
+                            await websocket.send_json({"type": "pong"})
                         elif mtype == "ping":
                             await websocket.send_json({"type": "pong"})
                         elif mtype == "end":
@@ -469,6 +497,7 @@ async def jarvis_live_voice_ws(websocket: WebSocket):
                             sc = getattr(response, "server_content", None)
                             if sc:
                                 if getattr(sc, "interrupted", False):
+                                    last_activity[0] = time.monotonic()
                                     await websocket.send_json({"type": "interrupted"})
 
                                 mt = getattr(sc, "model_turn", None)
@@ -476,6 +505,7 @@ async def jarvis_live_voice_ws(websocket: WebSocket):
                                     for part in mt.parts:
                                         inline = getattr(part, "inline_data", None)
                                         if inline and getattr(inline, "data", None):
+                                            last_activity[0] = time.monotonic()
                                             raw_audio = inline.data
                                             b64_audio = (
                                                 base64.b64encode(raw_audio).decode("ascii")
@@ -486,37 +516,51 @@ async def jarvis_live_voice_ws(websocket: WebSocket):
 
                                 in_tr = getattr(sc, "input_transcription", None)
                                 if in_tr and getattr(in_tr, "text", None):
+                                    last_activity[0] = time.monotonic()
                                     turn_user_chunks.append(in_tr.text)
                                     await websocket.send_json({"type": "input_transcript", "text": in_tr.text})
 
                                 out_tr = getattr(sc, "output_transcription", None)
                                 if out_tr and getattr(out_tr, "text", None):
+                                    last_activity[0] = time.monotonic()
                                     turn_asst_chunks.append(out_tr.text)
                                     await websocket.send_json({"type": "output_transcript", "text": out_tr.text})
 
                                 if getattr(sc, "turn_complete", False):
                                     u_full = "".join(turn_user_chunks).strip()
                                     a_full = "".join(turn_asst_chunks).strip()
-                                    saved = await asyncio.to_thread(
-                                        _persist_live_turn,
-                                        owner_id,
-                                        session_id,
-                                        u_full,
-                                        a_full,
-                                        list(turn_actions),
-                                        list(turn_refs),
-                                        list(turn_tools),
-                                    )
-                                    turn_user_chunks.clear()
-                                    turn_asst_chunks.clear()
-                                    turn_actions.clear()
-                                    turn_refs.clear()
-                                    turn_tools.clear()
-                                    await websocket.send_json({"type": "turn_complete", **saved})
+                                    # Prevent duplicate tool bubble: if an async tool just ran and Jarvis hasn't spoken yet,
+                                    # keep turn_actions & turn_refs buffered so they merge cleanly onto Jarvis's spoken reply!
+                                    if not a_full and (turn_actions or turn_tools):
+                                        if u_full:
+                                            saved_u = await asyncio.to_thread(
+                                                _persist_live_turn, owner_id, session_id, u_full, "", [], [], []
+                                            )
+                                            turn_user_chunks.clear()
+                                            if saved_u:
+                                                await websocket.send_json({"type": "turn_complete", **saved_u})
+                                    elif u_full or a_full or turn_actions:
+                                        saved = await asyncio.to_thread(
+                                            _persist_live_turn,
+                                            owner_id,
+                                            session_id,
+                                            u_full,
+                                            a_full,
+                                            list(turn_actions),
+                                            list(turn_refs),
+                                            list(turn_tools),
+                                        )
+                                        turn_user_chunks.clear()
+                                        turn_asst_chunks.clear()
+                                        turn_actions.clear()
+                                        turn_refs.clear()
+                                        turn_tools.clear()
+                                        await websocket.send_json({"type": "turn_complete", **saved})
 
                             # 2. Live non-blocking function calling -> real Wiintrack DB & 1-tap Action Cards!
                             tc = getattr(response, "tool_call", None)
                             if tc and getattr(tc, "function_calls", None):
+                                last_activity[0] = time.monotonic()
                                 fn_responses = []
                                 for call in tc.function_calls:
                                     fn_name = getattr(call, "name", "") or ""
@@ -571,7 +615,8 @@ async def jarvis_live_voice_ws(websocket: WebSocket):
 
             t1 = asyncio.create_task(browser_to_gemini())
             t2 = asyncio.create_task(gemini_to_browser())
-            _, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+            t3 = asyncio.create_task(idle_watchdog())
+            _, pending = await asyncio.wait({t1, t2, t3}, return_when=asyncio.FIRST_COMPLETED)
             stop_event.set()
             for task in pending:
                 task.cancel()
@@ -579,6 +624,18 @@ async def jarvis_live_voice_ws(websocket: WebSocket):
                     await task
                 except Exception:
                     pass
+            # Flush any buffered action cards on disconnect so nothing is lost
+            if turn_actions or turn_asst_chunks:
+                await asyncio.to_thread(
+                    _persist_live_turn,
+                    owner_id,
+                    session_id,
+                    "".join(turn_user_chunks).strip(),
+                    "".join(turn_asst_chunks).strip(),
+                    list(turn_actions),
+                    list(turn_refs),
+                    list(turn_tools),
+                )
     except Exception as exc:
         try:
             await websocket.send_json({"type": "error", "message": f"Could not connect Gemini 3.8 Live: {exc}"})
