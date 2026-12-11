@@ -13,6 +13,7 @@ frontend/node_modules/
 frontend/.next/
 frontend/out/
 frontend/android/app/build/
+*.tsbuildinfo
 
 # OS & editor files
 .DS_Store
