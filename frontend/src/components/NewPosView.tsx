@@ -950,9 +950,26 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                       </div>
                     </div>
                     <div>
-                      <div className="text-[11px] text-[#6B6860]">Styles & Splits</div>
+                      <div className="text-[11px] text-[#6B6860]">
+                        {isNonCommercialDoc || activePo.document_type === "tracker_sheet"
+                          ? "Extracted Styles"
+                          : "Styles & Ship Splits"}
+                      </div>
                       <div className="mt-0.5 font-serif text-xl font-bold tabular-nums text-[#141413]">
-                        {activePo.styles_count} style{activePo.styles_count === 1 ? "" : "s"} · {activePo.sub_pos.length} split{activePo.sub_pos.length === 1 ? "" : "s"}
+                        {isNonCommercialDoc || activePo.document_type === "tracker_sheet" ? (
+                          <>
+                            {activePo.styles_count} style{activePo.styles_count === 1 ? "" : "s"}
+                            {activePo.order_phase && (
+                              <span className="ml-1.5 text-xs font-sans font-medium text-[#6B6860]">
+                                · {activePo.order_phase.replace(/^Tech Pack\s*·?\s*/i, "")}
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            {activePo.styles_count} style{activePo.styles_count === 1 ? "" : "s"} · {activePo.sub_pos.length} split{activePo.sub_pos.length === 1 ? "" : "s"}
+                          </>
+                        )}
                       </div>
                     </div>
                   </div>

@@ -600,9 +600,29 @@ def create_or_revise_po_from_extraction(
         db.refresh(existing)
         return existing, None
 
+    # Strip binary embedded images before any JSON serialization (covers both revision & new PO branches!)
+    extracted_for_json = dict(extracted)
+    if extracted_for_json.get("styles"):
+        extracted_for_json["styles"] = [
+            {k: v for k, v in s.items() if k != "embedded_image_bytes"}
+            for s in extracted_for_json["styles"]
+        ]
+
+    # If an unapproved pending Tech Pack is re-uploaded and now splits into MORE styles (e.g. 2-Pack upgrade: 1 -> 2 styles),
+    # replace the unapproved pending draft cleanly so all split pack styles & cropped thumbnails appear immediately!
+    if (
+        existing
+        and existing.status == "pending_verification"
+        and extracted.get("document_type") == "tech_pack"
+        and len(extracted.get("styles") or []) > len([s for s in existing.styles if s.deleted_at is None])
+    ):
+        db.delete(existing)
+        db.flush()
+        existing = None
+
     if existing:
         old_raw = json.loads(existing.raw_extracted_json or "{}")
-        diffs = compute_revision_diff(old_raw, extracted)
+        diffs = compute_revision_diff(old_raw, extracted_for_json)
         old_rev = existing.revision_number or "00"
         new_rev = extracted.get("revision_number") or (f"{int(old_rev) + 1:02d}" if old_rev.isdigit() else f"{old_rev}R")
         if new_rev == old_rev:
@@ -630,7 +650,7 @@ def create_or_revise_po_from_extraction(
         if extracted.get("sizes"):
             existing.sizes_json = json.dumps(extracted["sizes"])
         existing.stored_pdf_path = stored_pdf_path
-        existing.raw_extracted_json = json.dumps(extracted)
+        existing.raw_extracted_json = json.dumps(extracted_for_json)
 
         # FIX #1: Cascade revision updates to child Styles!
         parsed_styles = extracted.get("styles") or []
@@ -725,14 +745,6 @@ def create_or_revise_po_from_extraction(
         db.commit()
         db.refresh(existing)
         return existing, rev
-
-    # Strip binary embedded images before persisting raw_extracted_json
-    extracted_for_json = dict(extracted)
-    if extracted_for_json.get("styles"):
-        extracted_for_json["styles"] = [
-            {k: v for k, v in s.items() if k != "embedded_image_bytes"}
-            for s in extracted_for_json["styles"]
-        ]
 
     po = PurchaseOrder(
         buyer_name=extracted.get("buyer_name", "Unknown Buyer"),

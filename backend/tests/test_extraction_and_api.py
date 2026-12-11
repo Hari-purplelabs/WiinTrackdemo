@@ -620,12 +620,19 @@ def test_auth_rbac_dag_styles_vendors_and_analytics():
             assert sin_res["document_type"] == "tech_pack"
             assert sin_res["order"]["extraction_engine"] == "deterministic_lpp_sinsay_techpack_v1"
             assert len(sin_res["order"]["size_spec_chart"]) == 17
-            sin_st = client.get(f"/api/styles/{sin_res['order']['style_ids'][0]}", headers=owner_h).json()
-            assert sin_st["sample_size"] == "68"
-            assert sin_st["licensor"] == "Disney"
-            assert len(sin_st["trims_bom"]) >= 10
-            sin_ld = next(c for c in sin_st["checkpoints"] if c["stage_key"] == "lab_dip")
-            assert {c["pantone_code"] for c in sin_ld["colorways"]} == {"13-0003 TCX", "11-0607 TCX"}
+            # 176OJ is a 2-Pack -> splits cleanly into 2 separate tracked styles (02x Solid Print + 01x AOP)!
+            assert len(sin_res["order"]["style_ids"]) == 2
+            sin_st_0 = client.get(f"/api/styles/{sin_res['order']['style_ids'][0]}", headers=owner_h).json()
+            sin_st_1 = client.get(f"/api/styles/{sin_res['order']['style_ids'][1]}", headers=owner_h).json()
+            assert sin_st_0["style_code"] == "176OJ-02X"
+            assert sin_st_1["style_code"] == "176OJ-01X"
+            assert sin_st_0["sample_size"] == "68"
+            assert sin_st_0["licensor"] == "Disney"
+            assert len(sin_st_0["trims_bom"]) >= 10
+            sin_ld_0 = next(c for c in sin_st_0["checkpoints"] if c["stage_key"] == "lab_dip")
+            sin_ld_1 = next(c for c in sin_st_1["checkpoints"] if c["stage_key"] == "lab_dip")
+            assert {c["pantone_code"] for c in sin_ld_0["colorways"]} == {"13-0003 TCX"}
+            assert {c["pantone_code"] for c in sin_ld_1["colorways"]} == {"11-0607 TCX"}
 
             # 7. Attach Sinsay Tech Pack directly onto an existing style via POST /api/styles/{id}/tech-pack (Kavitha M owns KiK Retail Pack)
             tp_attach = client.post(

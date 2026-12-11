@@ -857,6 +857,29 @@ def extract_style_thumbnail_from_pdf_page(
                 pix = None
                 return _frame_garment_studio_png(png_raw), "png"
 
+        # 2.5. LPP / Sinsay Tech Packs ('2 images per page' put full-color garment drawing on LEFT and B&W sketch on RIGHT!)
+        if (
+            ("LPP" in hint_u or "SINSAY" in hint_u or "LPP STYLE - FILES" in page_text_u or "COLOR VERSION" in page_text_u)
+            and page_index == 0
+        ):
+            lpp_cands: List[Tuple[float, fitz.Rect]] = []
+            rot_m = page.rotation_matrix
+            for info in page.get_image_info(xrefs=True):
+                w, h = info.get("width", 0), info.get("height", 0)
+                if w < 120 or h < 120 or max(w / max(h, 1), h / max(w, 1)) > 2.4:
+                    continue
+                raw_bbox = fitz.Rect(info.get("bbox", [0, 0, 0, 0]))
+                disp = raw_bbox * rot_m if page.rotation else raw_bbox
+                if disp.y1 < 65 or (disp.x1 - disp.x0) < 60 or (disp.y1 - disp.y0) < 60:
+                    continue
+                lpp_cands.append((disp.x0, fitz.Rect(max(0, disp.x0), max(0, disp.y0), min(pw, disp.x1), min(ph, disp.y1))))
+            if lpp_cands:
+                lpp_cands.sort(key=lambda t: t[0])
+                pix = page.get_pixmap(clip=lpp_cands[0][1], dpi=144)
+                png_raw = pix.tobytes("png")
+                pix = None
+                return _frame_garment_studio_png(png_raw), "png"
+
         # 3. General format-aware extraction on requested page (respecting page rotation via pixmap clip!)
         cand = _best_image_on_page(page, skip_top_px=65.0)
         if cand is not None:
@@ -1362,6 +1385,20 @@ def parse_kik_pdm(
                                         entry[col_lbl] = val
                                 size_spec_chart.append(entry)
             visual_pages = detect_visual_pages_needing_vision(pdf_bytes, norm_pages, doc=doc)
+            # Determine if this LPP Tech Pack contains 2+ separate garment pieces (2-Pack or 2-Piece Top+Bottom set)
+            # and pre-crop individual studio-framed garment thumbnails from Page 1's color illustration!
+            trim_part_words = {"necktape", "neckline", "collar", "cuff", "binding", "waistband", "leg opening", "pocket", "placket", "hood", "lining"}
+            body_recs_preview = [
+                r
+                for r in bom_fabric_records
+                if r["ftype"].lower() == "main fabric" and r["fnotes"].lower().strip() not in trim_part_words
+            ]
+            if len(body_recs_preview) >= 2:
+                notes_set = {r["fnotes"].lower().strip() for r in body_recs_preview}
+                detected_pack_split_axis = "vertical" if ("top" in notes_set and "bottom" in notes_set) else "horizontal"
+                pack_thumbs = _extract_lpp_pack_thumbnails(doc, len(body_recs_preview), split_axis=detected_pack_split_axis)
+            else:
+                pack_thumbs = _extract_lpp_pack_thumbnails(doc, 1, split_axis="horizontal")
         except Exception:
             pass
         finally:
@@ -2250,6 +2287,160 @@ def parse_waveplm_tech_pack(
 # Parser 4: LPP / Sinsay Tech Pack
 # ---------------------------------------------------------------------------
 
+def _extract_lpp_pack_thumbnails(
+    doc: fitz.Document,
+    piece_count: int,
+    split_axis: str = "horizontal",
+) -> List[Optional[bytes]]:
+    """
+    Crops individual studio-framed garment thumbnails from Page 1's full-color LPP/Sinsay pack illustration:
+    - Always selects the leftmost color illustration (`img0`), ignoring the right-side B&W tech sketch (`img1`).
+    - For horizontal 2-Packs (e.g. 176LH, 176OJ, 175LH): strips top title ('176LH / 2-pack') & bottom shade codes
+      ('12x / 08x') via vertical row-density segmentation, then splits cleanly along the cleanest seam near center.
+    - For vertical 2-Piece Sets (e.g. 421KY Top + Bottom Shorts): skips top header banner and isolates the 2
+      tallest vertical garment segments cleanly.
+    """
+    if piece_count < 1 or len(doc) == 0:
+        return []
+    try:
+        page = doc[0]
+        pw, ph = page.rect.width, page.rect.height
+        rot_m = page.rotation_matrix
+        cands: List[Tuple[float, fitz.Rect]] = []
+        for info in page.get_image_info(xrefs=True):
+            w, h = info.get("width", 0), info.get("height", 0)
+            if w < 120 or h < 120 or max(w / max(h, 1), h / max(w, 1)) > 2.4:
+                continue
+            raw_bbox = fitz.Rect(info.get("bbox", [0, 0, 0, 0]))
+            disp = raw_bbox * rot_m if page.rotation else raw_bbox
+            if disp.y1 < 65 or (disp.x1 - disp.x0) < 60 or (disp.y1 - disp.y0) < 60:
+                continue
+            cands.append((disp.x0, fitz.Rect(max(0, disp.x0), max(0, disp.y0), min(pw, disp.x1), min(ph, disp.y1))))
+        if not cands:
+            return [None] * piece_count
+        cands.sort(key=lambda t: t[0])
+        pix = page.get_pixmap(clip=cands[0][1], dpi=160)
+        raw_png = pix.tobytes("png")
+        pix = None
+
+        if piece_count == 1:
+            return [_frame_garment_studio_png(raw_png)]
+
+        im = Image.open(io.BytesIO(raw_png)).convert("RGB")
+        try:
+            W, H = im.size
+            gray = im.convert("L")
+            px = gray.load()
+            # Compute non-white pixel count per row
+            row_counts = [0] * H
+            for y in range(H):
+                cnt = 0
+                for x in range(0, W, 2):
+                    if px[x, y] < 245:
+                        cnt += 1
+                row_counts[y] = cnt
+
+            # Segment vertical bands separated by >= 6 pure-white rows
+            v_bands: List[Tuple[int, int]] = []
+            in_b = False
+            b_start = 0
+            gap = 0
+            for y in range(H):
+                if row_counts[y] >= 3:
+                    if not in_b:
+                        in_b = True
+                        b_start = y
+                    gap = 0
+                else:
+                    if in_b:
+                        gap += 1
+                        if gap >= 6:
+                            v_bands.append((b_start, y - gap))
+                            in_b = False
+            if in_b:
+                v_bands.append((b_start, H - 1))
+
+            out_bytes: List[Optional[bytes]] = []
+            if split_axis == "vertical":
+                # Filter out small header banners / caption text (< 14% of image height)
+                garment_bands = [(y0, y1) for (y0, y1) in v_bands if (y1 - y0) >= int(H * 0.14)]
+                if len(garment_bands) >= piece_count:
+                    # Pick top N tallest garment bands in top-to-bottom order
+                    top_n = sorted(
+                        sorted(garment_bands, key=lambda b: (b[1] - b[0]), reverse=True)[:piece_count],
+                        key=lambda b: b[0],
+                    )
+                    for y0, y1 in top_n:
+                        pad = 6
+                        crop = im.crop((0, max(0, y0 - pad), W, min(H, y1 + pad)))
+                        buf = io.BytesIO()
+                        crop.save(buf, format="PNG")
+                        out_bytes.append(_frame_garment_studio_png(buf.getvalue()))
+                    return out_bytes
+                # Fallback equal vertical split of main body
+                y_start = int(H * 0.18)
+                y_end = int(H * 0.92)
+                step = max(1, (y_end - y_start) // piece_count)
+                for i in range(piece_count):
+                    crop = im.crop((0, y_start + i * step, W, min(H, y_start + (i + 1) * step)))
+                    buf = io.BytesIO()
+                    crop.save(buf, format="PNG")
+                    out_bytes.append(_frame_garment_studio_png(buf.getvalue()))
+                return out_bytes
+
+            # Horizontal 2-Pack split: pick the tallest vertical band (= the garments, skipping title & bottom labels!)
+            if v_bands:
+                gy0, gy1 = max(v_bands, key=lambda b: b[1] - b[0])
+            else:
+                gy0, gy1 = int(H * 0.18), int(H * 0.86)
+
+            # Trim sparse top/bottom label rows (e.g. '2-pack' or 'rib' sitting within 2-5px of garments!)
+            max_row_density = max(row_counts[gy0 : gy1 + 1] or [1])
+            min_body_density = max(6, int(max_row_density * 0.28))
+            while gy0 < gy1 - 20 and row_counts[gy0] < min_body_density:
+                gy0 += 1
+            while gy1 > gy0 + 20 and row_counts[gy1] < min_body_density:
+                gy1 -= 1
+
+            # Find tight horizontal extent within the garment vertical band
+            col_counts = [0] * W
+            for x in range(W):
+                cnt = 0
+                for y in range(gy0, gy1 + 1, 2):
+                    if px[x, y] < 245:
+                        cnt += 1
+                col_counts[x] = cnt
+            non_empty_cols = [x for x in range(W) if col_counts[x] >= 2]
+            gx0 = non_empty_cols[0] if non_empty_cols else 0
+            gx1 = non_empty_cols[-1] if non_empty_cols else (W - 1)
+            gw = max(1, gx1 - gx0)
+
+            # Find cleanest low-density vertical cut(s) tightly centered near 1/N boundary (47%-53%)
+            cuts = [gx0]
+            for i in range(1, piece_count):
+                approx = gx0 + int(round(gw * i / piece_count))
+                lo = max(gx0 + 10, approx - int(gw * 0.035))
+                hi = min(gx1 - 10, approx + int(gw * 0.035))
+                best_x = min(range(lo, hi + 1), key=lambda cx: col_counts[cx]) if hi > lo else approx
+                cuts.append(best_x)
+            cuts.append(gx1)
+
+            pad = 4
+            for i in range(piece_count):
+                # Never pad across an interior cut seam so adjacent garments don't bleed in!
+                cx0 = max(0, cuts[i] - (pad if i == 0 else 0))
+                cx1 = min(W, cuts[i + 1] + (pad if i == piece_count - 1 else 0))
+                crop = im.crop((cx0, max(0, gy0 - pad), cx1, min(H, gy1 + pad)))
+                buf = io.BytesIO()
+                crop.save(buf, format="PNG")
+                out_bytes.append(_frame_garment_studio_png(buf.getvalue()))
+            return out_bytes
+        finally:
+            im.close()
+    except Exception:
+        return [None] * piece_count
+
+
 def _humanize_lpp_subclass(subclass: str) -> str:
     raw = (subclass or "").strip()
     if not raw:
@@ -2350,6 +2541,7 @@ def parse_lpp_sinsay_tech_pack(
 
     # Parse BOM (Fabrics + Trimmings), ALL distinct Metric MS Measurement Spec tables, & Comment for Supplier pages
     components: List[Dict[str, Any]] = []
+    bom_fabric_records: List[Dict[str, Any]] = []
     trims_bom: List[Dict[str, str]] = []
     size_spec_chart: List[Dict[str, Any]] = []
     seen_spec_charts: List[str] = []
@@ -2360,6 +2552,8 @@ def parse_lpp_sinsay_tech_pack(
     seen_color_keys: set[Tuple[str, str]] = set()
     supplier_comments: List[str] = []
     seen_supplier_comments: set[str] = set()
+    pack_thumbs: List[Optional[bytes]] = []
+    detected_pack_split_axis: str = "horizontal"
 
     def _add_colorway(tag: str, pcode: str, fab_str: str) -> None:
         clean_tag = re.sub(r"\s+", " ", (tag or "Main")).strip(" ,;:-") or "Main"
@@ -2451,13 +2645,13 @@ def parse_lpp_sinsay_tech_pack(
                                 # Normalize 'tcx Pantone 13-0003' -> 'Pantone 13-0003 TCX'
                                 fcol = re.sub(r"\b(tcx|tpg|tpx)\s+(pantone\s+\d{2}\s*-\s*\d{4})\b", r"\2 \1", fcol, flags=re.I)
                                 fab_str = " · ".join(x for x in [fcode, fdesc, fcomp, fconst, ffin] if x)
-                                components.append(
-                                    {
-                                        "component_name": f"{ftype} ({fnotes})" if fnotes else ftype,
-                                        "fabric": fab_str,
-                                        "color_spec": fcol,
-                                    }
-                                )
+                                comp_obj = {
+                                    "component_name": f"{ftype} ({fnotes})" if fnotes else ftype,
+                                    "fabric": fab_str,
+                                    "color_spec": fcol,
+                                }
+                                components.append(comp_obj)
+                                row_colorways: List[Tuple[str, str]] = []
                                 # Extract ALL Pantone codes in cell (e.g., '12x, 12-0806 tcx y/d stripes 01x, 11-0601 tcx')
                                 p_matches = list(re.finditer(r"(\d{2}\s*-\s*\d{4}\s*(?:TCX|TPG|TPX))", fcol, re.I))
                                 if p_matches:
@@ -2474,12 +2668,26 @@ def parse_lpp_sinsay_tech_pack(
                                         else:
                                             tag = ftype
                                         _add_colorway(tag, pm.group(1), fab_str)
+                                        row_colorways.append((tag, re.sub(r"\s+", " ", re.sub(r"\s*-\s*", "-", pm.group(1).upper())).strip()))
                                 else:
                                     # Capture solid non-Pantone shades (e.g. 'Black' on 421KY bottom shorts)
                                     fcol_clean = fcol.strip()
                                     if fcol_clean and fcol_clean.lower() not in ("dtm", "x", "+", "no", "yes") and len(fcol_clean) <= 40:
                                         solid_tag = f"{fnotes}: {fcol_clean}" if fnotes else fcol_clean
                                         _add_colorway(solid_tag, "", fab_str)
+                                        row_colorways.append((solid_tag, ""))
+                                bom_fabric_records.append(
+                                    {
+                                        "ftype": ftype,
+                                        "fcode": fcode,
+                                        "fdesc": fdesc,
+                                        "fnotes": fnotes,
+                                        "fcol": fcol,
+                                        "fab_str": fab_str,
+                                        "comp_obj": comp_obj,
+                                        "colorways": row_colorways,
+                                    }
+                                )
 
                             elif mode == "trims" and non_empty:
                                 cat = _get_span_cell(cells, spans, "category")
@@ -2562,6 +2770,20 @@ def parse_lpp_sinsay_tech_pack(
                                 seen_spec_charts.append(chart_title)
 
             visual_pages = detect_visual_pages_needing_vision(pdf_bytes, norm_pages, doc=doc)
+            # Determine if this LPP Tech Pack contains 2+ separate garment pieces (2-Pack or 2-Piece Top+Bottom set)
+            # and pre-crop individual studio-framed garment thumbnails from Page 1's color illustration!
+            trim_part_words = {"necktape", "neckline", "collar", "cuff", "binding", "waistband", "leg opening", "pocket", "placket", "hood", "lining"}
+            body_recs_preview = [
+                r
+                for r in bom_fabric_records
+                if r["ftype"].lower() == "main fabric" and r["fnotes"].lower().strip() not in trim_part_words
+            ]
+            if len(body_recs_preview) >= 2:
+                notes_set = {r["fnotes"].lower().strip() for r in body_recs_preview}
+                detected_pack_split_axis = "vertical" if ("top" in notes_set and "bottom" in notes_set) else "horizontal"
+                pack_thumbs = _extract_lpp_pack_thumbnails(doc, len(body_recs_preview), split_axis=detected_pack_split_axis)
+            else:
+                pack_thumbs = _extract_lpp_pack_thumbnails(doc, 1, split_axis="horizontal")
         except Exception:
             pass
         finally:
@@ -2714,48 +2936,224 @@ def parse_lpp_sinsay_tech_pack(
         test_parts.append("LPP quality & safety testing")
     dynamic_testing_req = " · ".join(test_parts)
 
-    style_entry = {
-        "style_code": style_code,
-        "pdm_number": f"{style_code}-{color_version}" if color_version else style_code,
-        "style_name": display_style_name,
-        "garment_category": eng_sub or subclass or garment_class or "Garment",
-        "season": season,
-        "department": dept or "LPP SINSAY",
-        "wgr": intake,
-        "licensor": licensor,
-        "license_name": license_name,
-        "fob_price": 0.0,
-        "sample_size": sample_size,
-        "photo_size": "",
-        "document_type": "tech_pack",
-        "is_rfq": False,
-        "spec_status": "complete",
-        "fabric_description": fabric_summary,
-        "colors": colors_display,
-        "sizes": sizes,
-        "total_pieces": 0,
-        "total_value": 0.0,
-        "shipment_date": None,
-        "inputs_readiness": inputs_readiness,
-        "components": components,
-        "trims_bom": trims_bom,
-        "compliance_checklist": compliance_checklist,
-        "artwork_specs": [{"combo": c["color_name"], "body_pantone": c["pantone_code"], "print_type": c["notes"]} for c in colorways_strike_off],
-        "revision_comments": supplier_comments,
-        "size_spec_chart": size_spec_chart,
-        "triggered_optional_checkpoints": triggered_opt,
-        "auto_na_checkpoints": [],
-        "colorways_lab_dip": colorways_lab_dip,
-        "colorways_strike_off": colorways_strike_off,
-        "start_page": 0,
-    }
-    if vision_data:
-        merge_vision_data_into_style_entry(style_entry, vision_data)
+    # Split 2-Pack / Multi-Garment LPP Tech Packs (e.g. 176LH 12x + 08x, 176OJ 02x + 01x, 175LH 12x + 08x,
+    # 421KY Top + Bottom) into distinct tracked Style entries, each with its own cropped garment thumbnail,
+    # own fabric, own Pantone colorways, own trims, and matching measurement spec chart!
+    trim_part_words = {"necktape", "neckline", "collar", "cuff", "binding", "waistband", "leg opening", "pocket", "placket", "hood", "lining"}
+    body_recs = [
+        r
+        for r in bom_fabric_records
+        if r["ftype"].lower() == "main fabric" and r["fnotes"].lower().strip() not in trim_part_words
+    ]
+    shared_secondary_comps = [
+        r["comp_obj"]
+        for r in bom_fabric_records
+        if r not in body_recs and r["fnotes"].lower().strip() not in ("necktape", "neckline")
+    ]
+    top_trim_comps = [
+        r["comp_obj"]
+        for r in bom_fabric_records
+        if r not in body_recs and r["fnotes"].lower().strip() in ("necktape", "neckline")
+    ]
+
+    styles_out: List[Dict[str, Any]] = []
+    if len(body_recs) >= 2:
+        notes_set = {r["fnotes"].lower().strip() for r in body_recs}
+        is_top_bottom_set = "top" in notes_set and "bottom" in notes_set
+        pack_label_noun = f"{len(body_recs)}-Piece Set" if is_top_bottom_set else f"{len(body_recs)}-Pack"
+
+        # Identify all piece shade codes across body records (e.g. {'12x', '08x'} or {'02x', '01x'})
+        all_piece_codes: List[str] = []
+        for idx_r, br in enumerate(body_recs):
+            if is_top_bottom_set:
+                pc = "TOP" if br["fnotes"].lower().strip() == "top" else ("BTM" if br["fnotes"].lower().strip() == "bottom" else f"P{idx_r + 1}")
+            else:
+                cm_p = re.search(r"\b(\d{2}[xX])\b", br["fcol"])
+                pc = cm_p.group(1).upper() if cm_p else f"P{idx_r + 1}"
+            all_piece_codes.append(pc)
+        all_piece_codes_lower = {c.lower() for c in all_piece_codes}
+
+        for idx_r, br in enumerate(body_recs):
+            pc = all_piece_codes[idx_r]
+            pc_l = pc.lower()
+            other_codes = all_piece_codes_lower - {pc_l}
+
+            # Filter trims: include shared trims + trims explicitly tagged for THIS piece (exclude trims solely for sibling piece!)
+            piece_trims: List[Dict[str, str]] = []
+            piece_art_tags: List[str] = []
+            for t in trims_bom:
+                t_blob = f"{t.get('category', '')} {t.get('description', '')} {t.get('position', '')} {t.get('notes', '')}".lower()
+                mentions_self = (pc_l in t_blob) if not is_top_bottom_set else (
+                    ("top" in t_blob if pc == "TOP" else "bottom" in t_blob)
+                )
+                mentions_other = (
+                    any(oc in t_blob for oc in other_codes)
+                    if not is_top_bottom_set
+                    else (("bottom" in t_blob and "top" not in t_blob) if pc == "TOP" else ("top" in t_blob and "bottom" not in t_blob))
+                )
+                if mentions_other and not mentions_self:
+                    continue
+                piece_trims.append(t)
+                if mentions_self:
+                    cat_l = (t.get("category") or "").lower()
+                    if "pattern" in cat_l:
+                        piece_art_tags.append("AOP")
+                    elif "print" in cat_l:
+                        piece_art_tags.append("Placement Print")
+                    elif "3d" in cat_l:
+                        piece_art_tags.append("3D Ears")
+
+            if "stripe" in br["fcol"].lower() and "Stripes" not in piece_art_tags:
+                piece_art_tags.insert(0, "Y/D Stripes")
+
+            # Filter measurement spec charts matching this garment piece
+            fab_blob_l = f"{br['fcode']} {br['fdesc']} {br['fnotes']}".lower()
+            piece_spec_rows: List[Dict[str, Any]] = []
+            if len(seen_spec_charts) >= 2:
+                for row_s in size_spec_chart:
+                    cn_l = str(row_s.get("chart_name") or "").lower()
+                    if is_top_bottom_set:
+                        if pc == "TOP" and any(k in cn_l for k in ("t-shirt", "shirt", "top", "hoodie", "sweat")):
+                            piece_spec_rows.append(row_s)
+                        elif pc == "BTM" and any(k in cn_l for k in ("short", "bottom", "pant", "trouser", "leggin")):
+                            piece_spec_rows.append(row_s)
+                    else:
+                        is_rib_piece = "rib" in fab_blob_l
+                        is_sj_piece = any(k in fab_blob_l for k in ("s/j", "single", "jersey"))
+                        if is_rib_piece and "rib" in cn_l:
+                            piece_spec_rows.append(row_s)
+                        elif is_sj_piece and any(k in cn_l for k in ("s/j", "single", "jersey")):
+                            piece_spec_rows.append(row_s)
+            if not piece_spec_rows:
+                piece_spec_rows = list(size_spec_chart)
+
+            # Build per-piece colorways & components
+            piece_ld: List[Dict[str, str]] = []
+            piece_so: List[Dict[str, str]] = []
+            piece_colors: List[str] = []
+            for tag, pcode in br["colorways"]:
+                piece_ld.append({"color_name": tag, "pantone_code": pcode, "notes": br["fab_str"]})
+                piece_so.append({"color_name": tag, "pantone_code": pcode, "notes": f"{' · '.join(piece_art_tags) or 'Print/AOP'} on {tag}"})
+                piece_colors.append(f"{tag} ({pcode})" if pcode else tag)
+
+            piece_comps = [br["comp_obj"]] + (top_trim_comps if (is_top_bottom_set and pc == "TOP") else []) + shared_secondary_comps
+            piece_fab_summary = " + ".join(_dedupe_list([c["fabric"] for c in piece_comps if c.get("fabric")])) or br["fab_str"]
+
+            # Clean human-readable garment label for this piece
+            fab_short = "Rib 2x2" if "rib 2x2" in fab_blob_l else ("Rib" if "rib" in fab_blob_l else ("Interlock" if "inter" in fab_blob_l else ("Single Jersey" if any(k in fab_blob_l for k in ("s/j", "single", "jersey")) else (br["fdesc"] or br["fcode"]))))
+            art_suffix = f" ({' + '.join(piece_art_tags)})" if piece_art_tags else ""
+            if is_top_bottom_set:
+                part_title = "Top T-Shirt" if pc == "TOP" else "Bottom Shorts"
+                piece_style_name = f"{style_code} · {part_title} — {eng_sub or full_title}"
+                piece_cat = part_title
+            else:
+                piece_style_name = f"{style_code}-{pc} · {eng_sub or full_title} — {pc_l} {fab_short}{art_suffix}"
+                piece_cat = eng_sub or subclass or garment_class or "Garment"
+
+            # Per-piece optional checkpoints (only enable Artwork CAD if piece has print/AOP!)
+            piece_opt = [t for t in triggered_opt if t["key"] != "artwork_cad"]
+            if not is_top_bottom_set or pc == "TOP" or piece_art_tags:
+                if any(t["key"] == "artwork_cad" for t in triggered_opt):
+                    piece_opt.append(
+                        {
+                            "key": "artwork_cad",
+                            "label": "Artwork CAD",
+                            "reason": f"{' + '.join(piece_art_tags) or 'Print/AOP'} artwork on {style_code}-{pc}.",
+                        }
+                    )
+
+            piece_entry: Dict[str, Any] = {
+                "style_code": f"{style_code}-{pc}",
+                "pdm_number": f"{style_code}-{pc}",
+                "style_name": piece_style_name,
+                "garment_category": piece_cat,
+                "season": season,
+                "department": dept or "LPP SINSAY",
+                "wgr": intake,
+                "licensor": licensor,
+                "license_name": license_name,
+                "fob_price": 0.0,
+                "sample_size": sample_size,
+                "photo_size": "",
+                "document_type": "tech_pack",
+                "is_rfq": False,
+                "spec_status": "complete",
+                "fabric_description": piece_fab_summary,
+                "packaging_notes": f"Part {idx_r + 1} of {len(body_recs)} ({pack_label_noun} · LPP Master {style_code}-{color_version or 'PACK'}). Trims: {trim_codes_str[:120]}",
+                "colors": piece_colors,
+                "sizes": sizes,
+                "total_pieces": 0,
+                "total_value": 0.0,
+                "shipment_date": None,
+                "inputs_readiness": inputs_readiness,
+                "components": piece_comps,
+                "trims_bom": piece_trims,
+                "compliance_checklist": compliance_checklist,
+                "artwork_specs": [{"combo": c["color_name"], "body_pantone": c["pantone_code"], "print_type": c["notes"]} for c in piece_so],
+                "revision_comments": supplier_comments,
+                "size_spec_chart": piece_spec_rows,
+                "triggered_optional_checkpoints": piece_opt,
+                "auto_na_checkpoints": [],
+                "colorways_lab_dip": piece_ld,
+                "colorways_strike_off": piece_so,
+                "start_page": 0,
+            }
+            if idx_r < len(pack_thumbs) and pack_thumbs[idx_r]:
+                piece_entry["embedded_image_bytes"] = pack_thumbs[idx_r]
+            if vision_data:
+                merge_vision_data_into_style_entry(piece_entry, vision_data)
+            styles_out.append(piece_entry)
+
+        po_order_phase = f"Tech Pack · {pack_label_noun} ({intake or season})"
+        po_display_title = f"{full_title} — {eng_sub} ({pack_label_noun})" if eng_sub else f"{display_style_name} ({pack_label_noun})"
+    else:
+        style_entry: Dict[str, Any] = {
+            "style_code": style_code,
+            "pdm_number": f"{style_code}-{color_version}" if color_version else style_code,
+            "style_name": display_style_name,
+            "garment_category": eng_sub or subclass or garment_class or "Garment",
+            "season": season,
+            "department": dept or "LPP SINSAY",
+            "wgr": intake,
+            "licensor": licensor,
+            "license_name": license_name,
+            "fob_price": 0.0,
+            "sample_size": sample_size,
+            "photo_size": "",
+            "document_type": "tech_pack",
+            "is_rfq": False,
+            "spec_status": "complete",
+            "fabric_description": fabric_summary,
+            "colors": colors_display,
+            "sizes": sizes,
+            "total_pieces": 0,
+            "total_value": 0.0,
+            "shipment_date": None,
+            "inputs_readiness": inputs_readiness,
+            "components": components,
+            "trims_bom": trims_bom,
+            "compliance_checklist": compliance_checklist,
+            "artwork_specs": [{"combo": c["color_name"], "body_pantone": c["pantone_code"], "print_type": c["notes"]} for c in colorways_strike_off],
+            "revision_comments": supplier_comments,
+            "size_spec_chart": size_spec_chart,
+            "triggered_optional_checkpoints": triggered_opt,
+            "auto_na_checkpoints": [],
+            "colorways_lab_dip": colorways_lab_dip,
+            "colorways_strike_off": colorways_strike_off,
+            "start_page": 0,
+        }
+        if pack_thumbs and pack_thumbs[0]:
+            style_entry["embedded_image_bytes"] = pack_thumbs[0]
+        if vision_data:
+            merge_vision_data_into_style_entry(style_entry, vision_data)
+        styles_out = [style_entry]
+        po_order_phase = f"Tech Pack ({intake or season})"
+        po_display_title = style_entry["style_name"]
 
     return {
         "document_type": "tech_pack",
         "is_rfq": False,
-        "order_phase": f"Tech Pack ({intake or season})",
+        "order_phase": po_order_phase,
         "buyer_name": "LPP S.A.",
         "brand_name": "Sinsay",
         "po_number": f"TP-{style_code}-{color_version}" if color_version else f"TP-{style_code}",
@@ -2769,7 +3167,7 @@ def parse_lpp_sinsay_tech_pack(
         "port_of_loading": "",
         "forwarder": "",
         "style_code": style_code,
-        "style_name": style_entry["style_name"],
+        "style_name": po_display_title,
         "season": season,
         "hs_code": "",
         "fabric_description": fabric_summary,
@@ -2777,7 +3175,7 @@ def parse_lpp_sinsay_tech_pack(
         "sizes": sizes,
         "total_pieces": 0,
         "total_value": 0.0,
-        "styles": [style_entry],
+        "styles": styles_out,
         "sub_pos": [],
         "sample_deadlines": {
             "po_received": doc_date,
