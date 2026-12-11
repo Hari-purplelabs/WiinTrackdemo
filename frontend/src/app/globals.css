@@ -22,13 +22,11 @@
   }
 
   body {
-    background-color: #EFECE5;
+    background-color: #F4F3F0;
     background-image:
-      radial-gradient(ellipse 58% 46% at 6% 4%, rgba(244, 154, 108, 0.30) 0%, transparent 62%),
-      radial-gradient(ellipse 46% 44% at 88% 8%, rgba(235, 192, 92, 0.28) 0%, transparent 58%),
-      radial-gradient(ellipse 52% 46% at 94% 62%, rgba(102, 184, 144, 0.24) 0%, transparent 58%),
-      radial-gradient(ellipse 56% 46% at 32% 96%, rgba(226, 168, 128, 0.24) 0%, transparent 62%),
-      radial-gradient(circle 420px at 56% 24%, rgba(255, 255, 255, 0.65) 0%, transparent 72%);
+      radial-gradient(ellipse 70% 50% at 18% 0%, rgba(255, 255, 255, 0.92) 0%, transparent 65%),
+      radial-gradient(ellipse 60% 48% at 88% 12%, rgba(235, 233, 228, 0.72) 0%, transparent 62%),
+      radial-gradient(ellipse 64% 52% at 50% 100%, rgba(228, 225, 218, 0.58) 0%, transparent 65%);
     background-attachment: fixed;
     color: #161514;
     -webkit-font-smoothing: antialiased;

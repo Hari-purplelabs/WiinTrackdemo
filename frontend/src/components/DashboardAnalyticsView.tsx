@@ -412,7 +412,7 @@ export default function DashboardAnalyticsView({
           icon={<Wallet className="h-4 w-4 text-[#8D5F08]" />}
           iconBg="wt-gold-icon"
           sparkPoints={[42, 48, 45, 58, 62, 71, 78]}
-          sparkColor="#C6921F"
+          sparkColor="#4F7E63"
           gold
           onClick={() => onGoToTab("order_book")}
         />
@@ -823,7 +823,7 @@ export default function DashboardAnalyticsView({
 
             <div className="flex items-center gap-4 text-[11px] font-medium text-[#7D6C4A]">
               <span className="inline-flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-[#C6921F]" />
+                <span className="h-2 w-2 rounded-full bg-[#DC5F30]" />
                 INR Value
               </span>
               <span className="inline-flex items-center gap-1.5">
@@ -837,14 +837,9 @@ export default function DashboardAnalyticsView({
             <svg viewBox={`0 0 ${chartW} ${chartH}`} className="h-[185px] w-full overflow-visible">
               <defs>
                 <linearGradient id="wtRunwayFill" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#D49E24" stopOpacity="0.28" />
-                  <stop offset="70%" stopColor="#E6BC52" stopOpacity="0.07" />
+                  <stop offset="0%" stopColor="#DC5F30" stopOpacity="0.22" />
+                  <stop offset="72%" stopColor="#F0804B" stopOpacity="0.05" />
                   <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
-                </linearGradient>
-                <linearGradient id="wtGoldStroke" x1="0" y1="0" x2="1" y2="0">
-                  <stop offset="0%" stopColor="#B67F12" />
-                  <stop offset="50%" stopColor="#D9A326" />
-                  <stop offset="100%" stopColor="#9C6A0B" />
                 </linearGradient>
               </defs>
 
@@ -857,7 +852,7 @@ export default function DashboardAnalyticsView({
                     x2={chartW - padR}
                     y1={y}
                     y2={y}
-                    stroke="#EBDDBB"
+                    stroke="#ECE4D4"
                     strokeDasharray="3 4"
                     strokeWidth="1"
                   />
@@ -873,15 +868,15 @@ export default function DashboardAnalyticsView({
                 strokeLinecap="round"
               />
               <path d={areaPath} fill="url(#wtRunwayFill)" />
-              <path d={valuePath} fill="none" stroke="url(#wtGoldStroke)" strokeWidth="2.8" strokeLinecap="round" />
+              <path d={valuePath} fill="none" stroke="#DC5F30" strokeWidth="2.5" strokeLinecap="round" />
 
               <line
                 x1={focusedPt.x}
                 x2={focusedPt.x}
                 y1={focusedPt.y}
                 y2={chartH - padB}
-                stroke="#C6921F"
-                strokeOpacity="0.45"
+                stroke="#DC5F30"
+                strokeOpacity="0.4"
                 strokeDasharray="3 3"
               />
 
@@ -899,15 +894,15 @@ export default function DashboardAnalyticsView({
                       cx={pt.x}
                       cy={pt.y}
                       r={isFocused ? 5.5 : 3.2}
-                      fill={isFocused ? "#C6921F" : "#FFFFFF"}
-                      stroke="#B88214"
+                      fill={isFocused ? "#DC5F30" : "#FFFFFF"}
+                      stroke="#DC5F30"
                       strokeWidth={isFocused ? 3 : 2}
                     />
                     <text
                       x={pt.x}
                       y={chartH - 6}
                       textAnchor="middle"
-                      className={`text-[11px] ${isFocused ? "fill-[#6E4906] font-semibold" : "fill-[#8F8063]"}`}
+                      className={`text-[11px] ${isFocused ? "fill-[#161514] font-semibold" : "fill-[#8C8880]"}`}
                     >
                       {runwaySeries[idx].label}
                     </text>
@@ -918,16 +913,16 @@ export default function DashboardAnalyticsView({
 
             {focusedMonth && (
               <div
-                className="wt-glass-pill pointer-events-none absolute top-1 rounded-2xl border-[#EED79A] px-3.5 py-2 transition-all"
+                className="wt-glass-pill pointer-events-none absolute top-1 rounded-2xl border-[#ECEAE4] px-3.5 py-2 transition-all"
                 style={{
                   left: `clamp(8px, calc(${(focusedPt.x / chartW) * 100}% - 68px), calc(100% - 175px))`,
                 }}
               >
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8E6F2E]">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8C8880]">
                   {focusedMonth.label} Shipments
                 </div>
                 <div className="mt-1 flex items-center gap-2 text-xs font-bold text-[#8A5D08] tabular-nums">
-                  <span className="h-2 w-2 rounded-full bg-[#C6921F]" />
+                  <span className="h-2 w-2 rounded-full bg-[#DC5F30]" />
                   {formatInrCompact(focusedMonth.value_inr)}
                 </div>
                 <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[#5B5852] tabular-nums">
@@ -940,7 +935,7 @@ export default function DashboardAnalyticsView({
 
           <div className="mt-4 grid grid-cols-3 gap-4 border-t border-[#EEDCB0]/70 pt-4">
             {currencyEntries.slice(0, 3).map(([curr, amt], idx) => {
-              const dotColors = ["bg-[#C6921F]", "bg-[#568468]", "bg-[#DC5F30]"];
+              const dotColors = ["bg-[#DC5F30]", "bg-[#568468]", "bg-[#64748B]"];
               return (
                 <button
                   key={curr}
