@@ -1,0 +1,1898 @@
+"""
+Jarvis — CEO-Only Executive AI Chief of Staff for Wiintrack Exports.
+
+Architecture:
+- Strictly scoped inside Wiintrack Exports merchandising data (refuses outside non-business queries).
+- Ultra-low token consumption via Gemini Interactions API live Function Calling (fetches only the tiny live
+  slice needed per question) + stateful `previous_interaction_id` conversation memory + compact persistent
+  `JarvisMemory` table for CEO standing rules, preferences, and watchlists (never stale live counts!).
+- Proactive Zero-Token Radar flags imminent shipment-date risks, overloaded/push-off merchandisers, and
+  delayed Tiruppur outside vendors, recommending direct calls or scheduled review meetings.
+- All write / outbound commands (Call Bridge, Schedule Meeting + Calendar Invite + Attendee Alerts,
+  Ask Reason Nudge, Step Comment, Reassign Style, Pin Style, Escalation Sweep) produce structured
+  1-Tap Confirmation Cards so nothing mutates accidentally.
+- Supports natural spoken voice output via Gemini 3.8 Flash-Lite TTS (`gemini-3.8-flash-lite-tts`).
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
+
+from sqlalchemy.orm import Session, selectinload
+
+from app.config import get_effective_gemini_api_key, get_effective_gemini_model
+from app.models import (
+    AppSettings,
+    Checkpoint,
+    CheckpointComment,
+    CheckpointHistory,
+    JarvisMemory,
+    JarvisMessage,
+    JarvisSession,
+    NotificationLog,
+    PurchaseOrder,
+    ScheduledMeeting,
+    Style,
+    User,
+    Vendor,
+)
+from app.services.currency import get_fx_rates, to_inr
+from app.services.dispatchers import dispatch_outbound
+from app.services.escalation_engine import (
+    compute_lag_hours,
+    format_duration_human,
+    format_short_date_str,
+    is_checkpoint_unlocked_dag,
+    notify_style_reassigned,
+    parse_target_datetime,
+    record_notification,
+    resolve_effective_assignee,
+    resolve_effective_assignee_from_map,
+    run_escalation_sweep,
+)
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _now_ist() -> datetime:
+    return datetime.now(IST)
+
+
+def _fmt_inr_compact(val: float) -> str:
+    if val >= 1e7:
+        return f"₹{val / 1e7:.2f} Cr"
+    if val >= 1e5:
+        return f"₹{val / 1e5:.2f} L"
+    return f"₹{val:,.0f}"
+
+
+def _clean_digits(phone: str) -> str:
+    return "".join(ch for ch in (phone or "") if ch.isdigit())
+
+
+def _parse_meeting_time_ist(raw: str) -> datetime:
+    """Parses ISO or natural IST datetime strings ('2026-12-11 16:00', 'today 4:30 PM', 'tomorrow 10:00', 'in 2 hours') -> UTC."""
+    now_ist = _now_ist()
+    s = (raw or "").strip()
+    if not s:
+        # Default: 2 hours from now rounded to next half hour
+        target = (now_ist + timedelta(hours=2)).replace(second=0, microsecond=0)
+        return target.astimezone(timezone.utc)
+
+    low = s.lower()
+    m_in = re.search(r"in\s+(\d+(?:\.\d+)?)\s*(hour|hr|minute|min)", low)
+    if m_in:
+        amt = float(m_in.group(1))
+        unit = m_in.group(2)
+        delta = timedelta(hours=amt) if unit.startswith("h") else timedelta(minutes=amt)
+        return (now_ist + delta).replace(second=0, microsecond=0).astimezone(timezone.utc)
+
+    # ISO-like YYYY-MM-DD[T ]HH:MM
+    iso_clean = s.replace("IST", "").replace("ist", "").strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M%z", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%d %I:%M %p"):
+        try:
+            dt = datetime.strptime(iso_clean, fmt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=IST)
+            return dt.astimezone(timezone.utc)
+        except ValueError:
+            continue
+
+    # Natural "today 4:30 PM" / "tomorrow 11 am" / "4 PM"
+    base_date = now_ist.date()
+    if "tomorrow" in low:
+        base_date = base_date + timedelta(days=1)
+    m_time = re.search(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", low)
+    if m_time:
+        hh = int(m_time.group(1))
+        mm = int(m_time.group(2) or 0)
+        ampm = (m_time.group(3) or "").lower()
+        if ampm == "pm" and hh < 12:
+            hh += 12
+        elif ampm == "am" and hh == 12:
+            hh = 0
+        dt_ist = datetime(base_date.year, base_date.month, base_date.day, min(hh, 23), min(mm, 59), tzinfo=IST)
+        if dt_ist <= now_ist and "tomorrow" not in low:
+            dt_ist = dt_ist + timedelta(days=1)
+        return dt_ist.astimezone(timezone.utc)
+
+    return (now_ist + timedelta(hours=2)).replace(second=0, microsecond=0).astimezone(timezone.utc)
+
+
+def _format_ist_human(dt: datetime) -> str:
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    dt_ist = dt.astimezone(IST)
+    return dt_ist.strftime("%d %b %Y, %I:%M %p IST")
+
+
+def _build_google_calendar_url(m: ScheduledMeeting) -> str:
+    start = m.scheduled_for if m.scheduled_for.tzinfo else m.scheduled_for.replace(tzinfo=timezone.utc)
+    end = start + timedelta(minutes=m.duration_minutes or 30)
+    dates = f"{start.strftime('%Y%m%dT%H%M%SZ')}/{end.strftime('%Y%m%dT%H%M%SZ')}"
+    return (
+        "https://calendar.google.com/calendar/render?action=TEMPLATE"
+        f"&text={quote(m.title)}"
+        f"&dates={dates}"
+        f"&details={quote(m.agenda or 'Wiintrack Exports CEO Merchandising Review')}"
+        f"&location={quote(m.location or 'CEO Conference Room')}"
+    )
+
+
+def build_meeting_ics(m: ScheduledMeeting, attendee_emails: List[str]) -> str:
+    start = m.scheduled_for if m.scheduled_for.tzinfo else m.scheduled_for.replace(tzinfo=timezone.utc)
+    end = start + timedelta(minutes=m.duration_minutes or 30)
+    now = _utcnow()
+    esc = lambda s: (s or "").replace("\\", "\\\\").replace("\n", "\\n").replace(",", "\\,").replace(";", "\\;")
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Wiintrack Exports//Jarvis Executive Assistant//EN",
+        "METHOD:REQUEST",
+        "BEGIN:VEVENT",
+        f"UID:wiintrack-meeting-{m.id}@wiintrackexports.com",
+        f"DTSTAMP:{now.strftime('%Y%m%dT%H%M%SZ')}",
+        f"DTSTART:{start.strftime('%Y%m%dT%H%M%SZ')}",
+        f"DTEND:{end.strftime('%Y%m%dT%H%M%SZ')}",
+        f"SUMMARY:{esc(m.title)}",
+        f"DESCRIPTION:{esc(m.agenda or 'Scheduled via Jarvis — Wiintrack Exports')}",
+        f"LOCATION:{esc(m.location or 'CEO Office / Conference Room')}",
+    ]
+    for em in attendee_emails:
+        if em:
+            lines.append(f"ATTENDEE;CN={esc(em)}:mailto:{em}")
+    rem_mins = max(15, int(round((m.reminder_hours_before or 2.0) * 60)))
+    lines.extend(
+        [
+            "BEGIN:VALARM",
+            "ACTION:DISPLAY",
+            f"DESCRIPTION:Reminder: {esc(m.title)}",
+            f"TRIGGER:-PT{rem_mins}M",
+            "END:VALARM",
+            "END:VEVENT",
+            "END:VCALENDAR",
+        ]
+    )
+    return "\r\n".join(lines) + "\r\n"
+
+
+def serialize_meeting(m: ScheduledMeeting, users_map: Dict[int, User]) -> Dict[str, Any]:
+    att_ids = json.loads(m.attendee_ids_json or "[]")
+    style_ids = json.loads(m.related_style_ids_json or "[]")
+    attendees = []
+    for uid in att_ids:
+        u = users_map.get(uid)
+        if u:
+            attendees.append({"id": u.id, "name": u.name, "role": u.role, "email": u.email, "phone": u.phone})
+    sched_utc = m.scheduled_for if m.scheduled_for.tzinfo else m.scheduled_for.replace(tzinfo=timezone.utc)
+    return {
+        "id": m.id,
+        "title": m.title,
+        "agenda": m.agenda,
+        "scheduled_for": sched_utc.isoformat(),
+        "scheduled_for_ist": _format_ist_human(sched_utc),
+        "duration_minutes": m.duration_minutes,
+        "location": m.location,
+        "attendees": attendees,
+        "related_style_ids": style_ids,
+        "reminder_hours_before": m.reminder_hours_before,
+        "reminder_sent": m.reminder_sent_at is not None,
+        "status": m.status,
+        "ics_url": f"/api/jarvis/meetings/{m.id}/ics",
+        "google_calendar_url": _build_google_calendar_url(m),
+        "created_at": m.created_at.isoformat() if m.created_at else None,
+    }
+
+
+def _resolve_style(db: Session, query: str) -> Optional[Style]:
+    q = (query or "").strip()
+    if not q:
+        return None
+    if q.isdigit():
+        st = db.query(Style).options(selectinload(Style.po), selectinload(Style.checkpoints)).filter(Style.id == int(q), Style.deleted_at.is_(None)).first()
+        if st:
+            return st
+    ql = q.lower()
+    styles = (
+        db.query(Style)
+        .options(selectinload(Style.po), selectinload(Style.checkpoints))
+        .filter(Style.deleted_at.is_(None))
+        .all()
+    )
+    # Exact code match first, then substring on style_name / buyer / po_number
+    for s in styles:
+        if (s.style_code or "").lower() == ql:
+            return s
+    for s in styles:
+        hay = f"{s.style_code} {s.style_name} {s.po.buyer_name if s.po else ''} {s.po.po_number if s.po else ''}".lower()
+        if ql in hay:
+            return s
+    tokens = [t for t in re.split(r"\W+", ql) if len(t) >= 3]
+    if tokens:
+        best = None
+        best_score = 0
+        for s in styles:
+            hay = f"{s.style_code} {s.style_name} {s.po.buyer_name if s.po else ''} {s.po.po_number if s.po else ''}".lower()
+            sc = sum(1 for t in tokens if t in hay)
+            if sc > best_score:
+                best_score = sc
+                best = s
+        if best_score > 0:
+            return best
+    return None
+
+
+def _resolve_user(users: List[User], name_query: str, role_filter: Optional[str] = None) -> Optional[User]:
+    ql = (name_query or "").strip().lower()
+    if not ql:
+        return None
+    pool = [u for u in users if u.active and (not role_filter or u.role == role_filter)]
+    for u in pool:
+        if u.name.lower() == ql or u.email.lower() == ql:
+            return u
+    for u in pool:
+        if ql in u.name.lower():
+            return u
+    tok = ql.split()[0]
+    for u in pool:
+        if tok and tok in u.name.lower():
+            return u
+    return None
+
+
+def _resolve_vendor(vendors: List[Vendor], name_query: str) -> Optional[Vendor]:
+    ql = (name_query or "").strip().lower()
+    if not ql:
+        return None
+    for v in vendors:
+        if v.name.lower() == ql:
+            return v
+    for v in vendors:
+        if ql in v.name.lower() or ql in (v.contact_person or "").lower():
+            return v
+    tokens = [t for t in re.split(r"\W+", ql) if len(t) >= 3]
+    best = None
+    best_sc = 0
+    for v in vendors:
+        hay = f"{v.name} {v.category} {v.contact_person}".lower()
+        sc = sum(1 for t in tokens if t in hay)
+        if sc > best_sc:
+            best_sc = sc
+            best = v
+    return best if best_sc > 0 else None
+
+
+def _resolve_checkpoint(style: Style, stage_hint: str = "") -> Optional[Checkpoint]:
+    enabled = [c for c in style.checkpoints if c.is_enabled and c.status not in ("not_applicable",)]
+    hl = (stage_hint or "").strip().lower()
+    if hl:
+        for c in enabled:
+            if hl in c.stage_key.lower() or hl in c.stage_label.lower():
+                return c
+    # Pick worst overdue unlocked step, else first unlocked incomplete step
+    now = _utcnow()
+    unlocked_open = []
+    for c in enabled:
+        if c.status == "approved":
+            continue
+        ok, _ = is_checkpoint_unlocked_dag(c, style.checkpoints)
+        if ok:
+            unlocked_open.append((compute_lag_hours(c, now), c))
+    if unlocked_open:
+        unlocked_open.sort(key=lambda x: x[0], reverse=True)
+        return unlocked_open[0][1]
+    return enabled[0] if enabled else None
+
+
+# ---------------------------------------------------------------------------
+# PROACTIVE ZERO-TOKEN SHIPMENT-RISK & PRODUCTIVITY RADAR
+# ---------------------------------------------------------------------------
+
+def compute_jarvis_radar(db: Session, owner_id: int) -> Dict[str, Any]:
+    """
+    Fast, 0-token live intelligence scan powering the Jarvis badge & Proactive Alerts tab.
+    Flags:
+    1. Shipment-Date Threats (styles whose delays threaten handover buffer) -> recommends CEO review meeting!
+    2. Overloaded / Push-Off Merchandisers -> recommends workload rebalancing or direct call!
+    3. Delayed Tiruppur Outside Vendors -> recommends vendor escalation call!
+    4. Pending Owner Approvals & Upcoming Meetings!
+    """
+    now = _utcnow()
+    cfg = db.query(AppSettings).first()
+    rates = get_fx_rates(cfg)
+    users = db.query(User).filter(User.active == True).all()
+    users_map = {u.id: u for u in users}
+    vendors_map = {v.id: v for v in db.query(Vendor).all()}
+
+    active_styles = (
+        db.query(Style)
+        .options(selectinload(Style.po), selectinload(Style.checkpoints))
+        .filter(Style.status == "active", Style.deleted_at.is_(None))
+        .all()
+    )
+    active_styles = [s for s in active_styles if s.po and s.po.deleted_at is None and s.po.status == "active"]
+    pending_pos = db.query(PurchaseOrder).filter(PurchaseOrder.status == "pending_verification", PurchaseOrder.deleted_at.is_(None)).count()
+
+    alerts: List[Dict[str, Any]] = []
+    shipment_threat_styles: List[Dict[str, Any]] = []
+    merch_load: Dict[int, Dict[str, Any]] = {}
+    vendor_late: Dict[int, Dict[str, Any]] = {}
+    total_inr = 0.0
+    delayed_inr = 0.0
+
+    for st in active_styles:
+        po = st.po
+        val_inr = to_inr(st.total_value or 0.0, po.currency, rates) if not getattr(st, "is_rfq", False) else 0.0
+        total_inr += val_inr
+
+        eff_merch, _ = resolve_effective_assignee_from_map(users_map, st.assigned_merchandiser_id or po.assigned_merchandiser_id, now)
+        mgr_id = st.assigned_manager_id or po.assigned_manager_id or (eff_merch.manager_id if eff_merch else None)
+        mgr = users_map.get(mgr_id) if mgr_id else None
+
+        if eff_merch:
+            ml = merch_load.setdefault(eff_merch.id, {"user": eff_merch, "manager": mgr, "active": 0, "overdue_styles": 0, "max_lag": 0.0})
+            ml["active"] += 1
+
+        enabled = [c for c in st.checkpoints if c.is_enabled]
+        remaining_steps = sum(1 for c in enabled if c.status not in ("approved", "not_applicable"))
+        overdue_list = []
+        for cp in enabled:
+            if cp.status in ("approved", "not_applicable", "awaiting_details"):
+                continue
+            ok, _ = is_checkpoint_unlocked_dag(cp, st.checkpoints)
+            if not ok or cp.clock_mode == "external" or cp.status == "waiting_external":
+                continue
+            lh = compute_lag_hours(cp, now)
+            if lh > 0:
+                overdue_list.append((lh, cp))
+                if cp.vendor_id and cp.vendor_id in vendors_map:
+                    vl = vendor_late.setdefault(cp.vendor_id, {"vendor": vendors_map[cp.vendor_id], "late_jobs": 0, "styles": []})
+                    vl["late_jobs"] += 1
+                    vl["styles"].append(st.style_name)
+
+        ship_raw = st.shipment_date or po.earliest_shipment_date
+        days_to_ship = None
+        if ship_raw:
+            try:
+                sdt = datetime.strptime(ship_raw[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                days_to_ship = (sdt - now).days
+            except ValueError:
+                pass
+
+        if overdue_list:
+            delayed_inr += val_inr
+            overdue_list.sort(key=lambda x: x[0], reverse=True)
+            worst_lag, worst_cp = overdue_list[0]
+            if eff_merch:
+                merch_load[eff_merch.id]["overdue_styles"] += 1
+                merch_load[eff_merch.id]["max_lag"] = max(merch_load[eff_merch.id]["max_lag"], worst_lag)
+
+            # Flag shipment-date impact when overdue >= 48h OR days_to_ship <= 55 with remaining pre-prod steps
+            is_shipment_threat = worst_lag >= 48 or (days_to_ship is not None and days_to_ship <= 55 and remaining_steps >= 4)
+            if is_shipment_threat:
+                shipment_threat_styles.append(
+                    {
+                        "style_id": st.id,
+                        "buyer_name": po.buyer_name,
+                        "po_number": po.po_number,
+                        "style_name": st.style_name,
+                        "stage_label": worst_cp.stage_label,
+                        "lag_hours": worst_lag,
+                        "lag_human": format_duration_human(worst_lag),
+                        "days_to_ship": days_to_ship,
+                        "shipment_date": ship_raw,
+                        "value_inr": val_inr,
+                        "merchandiser": eff_merch.name if eff_merch else "Unassigned",
+                        "manager": mgr.name if mgr else "Unassigned",
+                    }
+                )
+
+    shipment_threat_styles.sort(key=lambda x: (-(x["lag_hours"]), -(x["value_inr"])))
+
+    if shipment_threat_styles:
+        top_t = shipment_threat_styles[0]
+        involved_mgrs = list(dict.fromkeys(x["manager"] for x in shipment_threat_styles[:3] if x["manager"] != "Unassigned"))
+        involved_merchs = list(dict.fromkeys(x["merchandiser"] for x in shipment_threat_styles[:3] if x["merchandiser"] != "Unassigned"))
+        alerts.append(
+            {
+                "id": "radar_shipment_threat",
+                "severity": "critical",
+                "category": "Shipment Threat",
+                "title": f"{len(shipment_threat_styles)} delayed style(s) risking handover schedule ({_fmt_inr_compact(delayed_inr)} exposed)",
+                "detail": (
+                    f"Worst: {top_t['buyer_name']} — {top_t['style_name']} is {top_t['lag_human']} overdue on {top_t['stage_label']} "
+                    f"(Handover {format_short_date_str(top_t['shipment_date'])}, Merchandiser: {top_t['merchandiser']})."
+                ),
+                "recommendation": f"Arrange an urgent review meeting with {', '.join((involved_mgrs + involved_merchs)[:4])}.",
+                "suggested_prompt": (
+                    f"Jarvis, analyze the {len(shipment_threat_styles)} shipment-risk styles starting with {top_t['buyer_name']} {top_t['style_name']}, "
+                    f"and prepare a review meeting with {', '.join((involved_mgrs + involved_merchs)[:4])} in 2 hours at CEO Conference Room."
+                ),
+                "style_id": top_t["style_id"],
+            }
+        )
+
+    # Check overloaded or push-off merchandisers + find best spare-capacity teammate
+    all_merchs = [u for u in users if u.role == "merchandiser"]
+    spare_candidates = []
+    for u in all_merchs:
+        st_m = merch_load.get(u.id, {"active": 0, "overdue_styles": 0})
+        hist = json.loads(u.historical_metrics_json or "{}")
+        rate = int(hist.get("on_time_rate_pct", 90))
+        if st_m["overdue_styles"] == 0 and u.push_permission_status == "granted" and not u.on_leave_until:
+            spare_candidates.append((st_m["active"], -rate, u))
+    spare_candidates.sort(key=lambda x: (x[0], x[1]))
+    best_spare = spare_candidates[0][2] if spare_candidates else None
+
+    for ml in sorted(merch_load.values(), key=lambda x: (-x["overdue_styles"], -x["max_lag"])):
+        u = ml["user"]
+        if ml["overdue_styles"] >= 2 or (u.push_permission_status == "denied" and ml["overdue_styles"] >= 1):
+            push_note = " (phone push alerts are OFF)" if u.push_permission_status == "denied" else ""
+            spare_note = f" Consider rebalancing 1 style to {best_spare.name}." if best_spare and best_spare.id != u.id else ""
+            alerts.append(
+                {
+                    "id": f"radar_staff_{u.id}",
+                    "severity": "high",
+                    "category": "Team Bottleneck",
+                    "title": f"{u.name} has {ml['overdue_styles']} overdue style(s){push_note}",
+                    "detail": f"Handling {ml['active']} active styles under {ml['manager'].name if ml['manager'] else 'Team'}.{spare_note}",
+                    "recommendation": f"Call {u.name} directly or rebalance workload.",
+                    "suggested_prompt": f"Jarvis, connect me on a call with {u.name} regarding their overdue styles and suggest who can take 1 style off their plate.",
+                }
+            )
+            break
+
+    if vendor_late:
+        worst_v = sorted(vendor_late.values(), key=lambda x: -x["late_jobs"])[0]
+        v = worst_v["vendor"]
+        alerts.append(
+            {
+                "id": f"radar_vendor_{v.id}",
+                "severity": "medium",
+                "category": "Outside Vendor Delay",
+                "title": f"{v.name} is holding {worst_v['late_jobs']} overdue job(s)",
+                "detail": f"Affected: {', '.join(worst_v['styles'][:2])} · Contact: {v.contact_person} ({v.phone}).",
+                "recommendation": f"Escalate directly with {v.contact_person} at {v.name}.",
+                "suggested_prompt": f"Jarvis, check {v.name}'s track record and connect a call with {v.contact_person} if we should escalate.",
+            }
+        )
+
+    if pending_pos > 0:
+        alerts.append(
+            {
+                "id": "radar_pending_pos",
+                "severity": "info",
+                "category": "Owner Approval Queue",
+                "title": f"{pending_pos} incoming PO / Tech Pack document(s) waiting for CEO approval",
+                "detail": "Review extracted styles & assign Managers/Merchandisers in New POs to start Day-1 parallel sampling.",
+                "recommendation": "Review New POs queue.",
+                "suggested_prompt": "Jarvis, summarize all pending POs and Tech Packs waiting for my approval and recommend who should handle them.",
+            }
+        )
+
+    upcoming_meetings = (
+        db.query(ScheduledMeeting)
+        .filter(ScheduledMeeting.status == "scheduled", ScheduledMeeting.scheduled_for >= now - timedelta(hours=1))
+        .order_by(ScheduledMeeting.scheduled_for.asc())
+        .all()
+    )
+    memories_count = db.query(JarvisMemory).filter(JarvisMemory.owner_id == owner_id, JarvisMemory.active == True).count()
+
+    return {
+        "risk_count": sum(1 for a in alerts if a["severity"] in ("critical", "high")),
+        "total_alerts": len(alerts),
+        "alerts": alerts,
+        "shipment_threats": shipment_threat_styles[:6],
+        "upcoming_meetings_count": len(upcoming_meetings),
+        "memories_count": memories_count,
+        "quick_stats": {
+            "active_styles": len(active_styles),
+            "pending_pos": pending_pos,
+            "total_value_inr_label": _fmt_inr_compact(total_inr),
+            "delayed_value_inr_label": _fmt_inr_compact(delayed_inr),
+            "gemini_ready": bool(get_effective_gemini_api_key()),
+            "gemini_model": get_effective_gemini_model(),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# GEMINI INTERACTIONS API TOOL DECLARATIONS
+# ---------------------------------------------------------------------------
+
+JARVIS_TOOLS: List[Dict[str, Any]] = [
+    {
+        "type": "function",
+        "name": "get_factory_summary",
+        "description": "Get live Wiintrack Exports merchandising KPIs: active styles, overdue count, on-track rate, total confirmed money in INR and native USD/EUR/GBP, pending POs, and handoff-ready count.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "type": "function",
+        "name": "search_styles",
+        "description": "Search live active styles filtered by buyer, merchandiser, manager, stage, or late-only status. Returns style IDs, codes, pieces, values, handover dates, overdue steps, and assignees.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "buyer": {"type": "string", "description": "Optional buyer name substring (e.g. Woolworth, KiK, H&M, C&A)"},
+                "merchandiser": {"type": "string", "description": "Optional merchandiser name substring"},
+                "manager": {"type": "string", "description": "Optional team manager name substring"},
+                "stage": {"type": "string", "description": "Optional current stage label/key substring (e.g. lab_dip, strike_off, trims)"},
+                "only_late": {"type": "boolean", "description": "If true, return only overdue styles"},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "get_style_details",
+        "description": "Get deep details of a specific style: all checkpoints, planned vs overdue dates, vendor assigned, delay reasons, step comments, fabric/trims/artwork specs, and compliance warnings.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "style_query": {"type": "string", "description": "Style ID, style code, PO number, or style name substring"},
+            },
+            "required": ["style_query"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "get_order_book",
+        "description": "Get confirmed & pending POs/Tech Packs, order values in native currency & INR, payment terms, shipment dates, and buyer penalty/compliance clauses.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "buyer": {"type": "string", "description": "Optional buyer filter"},
+                "include_pending": {"type": "boolean", "description": "If true, include POs waiting for CEO approval"},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "get_team_workload",
+        "description": "Get all Managers and Merchandisers with active style counts, overdue counts, historical on-time %, leave/cover status, phone numbers, and push-notification health.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "manager_name": {"type": "string", "description": "Optional filter to one manager's team"},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "get_vendor_performance",
+        "description": "Get Tiruppur outside processing vendors (dyeing, printing, knitting, trims, testing labs) with on-time %, impression rating, active late jobs, contact person, phone, and turnaround days.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "vendor_name": {"type": "string", "description": "Optional vendor name or category filter"},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "get_recent_alerts",
+        "description": "Get recent notifications, escalations, sample dispatches, buyer rejections, and morning briefs logged in Alert History.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "person_name": {"type": "string", "description": "Optional staff recipient name"},
+                "event_type": {"type": "string", "description": "Optional event type filter (e.g. stage_lagging, sample_sent, shade_rejected)"},
+                "limit": {"type": "integer", "description": "Max logs to return (default 15)"},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "get_shipment_risks_and_ideas",
+        "description": "Run the proactive shipment-impact & bottleneck radar to identify styles threatening handover dates, overloaded merchandisers, available spare-capacity teammates, and vendor delays.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "type": "function",
+        "name": "list_scheduled_meetings",
+        "description": "List CEO meetings scheduled via Jarvis (upcoming and recent) with time (IST), location, attendees, and reminder status.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "type": "function",
+        "name": "propose_call",
+        "description": "Prepare a 1-tap Call Bridge card to connect the CEO directly on a phone call (or WhatsApp) with a staff member (Manager/Merchandiser) OR a Tiruppur outside vendor.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target_name": {"type": "string", "description": "Full or first name of staff member or vendor (e.g. Ravi Shankar, Priya, Sri Murugan Dyeing)"},
+                "reason": {"type": "string", "description": "Brief business reason for the call (e.g. Woolworth Main Label & Trims 11d delay)"},
+                "style_query": {"type": "string", "description": "Optional related style name or ID"},
+            },
+            "required": ["target_name"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "propose_meeting",
+        "description": "Prepare a 1-tap Schedule Meeting card for the CEO to arrange a review meeting with selected Managers and/or Merchandisers at a specified IST time and place, sending calendar invites (.ics) + alerts + pre-meeting reminder.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Concise meeting title (e.g. Urgent Woolworth & H&M Shipment Risk Review)"},
+                "attendee_names": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of Manager and/or Merchandiser names to invite (e.g. ['Karthik Rajan', 'Priya Dharshini', 'Ravi Shankar'])",
+                },
+                "scheduled_time_ist": {
+                    "type": "string",
+                    "description": "Meeting time in IST — ISO 'YYYY-MM-DD HH:MM' or natural like 'today 4:30 PM', 'tomorrow 10:30 AM', or 'in 2 hours'",
+                },
+                "location": {"type": "string", "description": "Meeting venue/place (e.g. CEO Conference Room, Merchandising Floor, Google Meet)"},
+                "agenda": {"type": "string", "description": "Key agenda points / styles to resolve"},
+                "reminder_hours_before": {"type": "number", "description": "Hours before meeting to send automatic reminder alert (default 2.0)"},
+                "duration_minutes": {"type": "integer", "description": "Meeting duration in minutes (default 30)"},
+                "style_queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional style names/codes linked to this meeting",
+                },
+            },
+            "required": ["title", "attendee_names", "scheduled_time_ist"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "propose_ask_reason_nudge",
+        "description": "Prepare a 1-tap CEO Follow-Up ('Ask Reason') nudge card for a specific style & checkpoint (sends App Push + WhatsApp to the assigned merchandiser).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "style_query": {"type": "string", "description": "Style ID, code, or name"},
+                "stage_hint": {"type": "string", "description": "Optional checkpoint stage name (defaults to most overdue step)"},
+                "custom_message": {"type": "string", "description": "Optional CEO message to include"},
+            },
+            "required": ["style_query"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "propose_step_comment",
+        "description": "Prepare a 1-tap card to post an official CEO comment onto a style's step thread (visible to Manager & Merchandiser).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "style_query": {"type": "string", "description": "Style ID, code, or name"},
+                "comment_body": {"type": "string", "description": "Exact comment text to post"},
+                "stage_hint": {"type": "string", "description": "Optional checkpoint stage name"},
+            },
+            "required": ["style_query", "comment_body"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "propose_reassign_style",
+        "description": "Prepare a 1-tap card to reassign a style from its current merchandiser to another merchandiser to rebalance factory workload.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "style_query": {"type": "string", "description": "Style ID, code, or name"},
+                "new_merchandiser_name": {"type": "string", "description": "Target merchandiser name"},
+                "note": {"type": "string", "description": "Brief reason for reassignment"},
+            },
+            "required": ["style_query", "new_merchandiser_name"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "propose_pin_style",
+        "description": "Prepare a 1-tap card to pin or unpin a high-priority style to the top of Styles.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "style_query": {"type": "string", "description": "Style ID, code, or name"},
+                "pinned": {"type": "boolean", "description": "True to pin, False to unpin"},
+            },
+            "required": ["style_query"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "propose_escalation_sweep",
+        "description": "Prepare a 1-tap card to trigger an immediate factory-wide escalation check (1h/2h/6h/7h alarms + 24h due-soon reminders).",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "type": "function",
+        "name": "save_executive_memory",
+        "description": "Save a standing CEO preference, rule, watchlist note, or executive decision into Jarvis's permanent long-term memory (e.g. 'Always escalate Woolworth delays >12h to Karthik'). Do NOT save temporary live order counts.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string", "description": "Concise rule, preference, or decision to remember"},
+                "category": {
+                    "type": "string",
+                    "enum": ["preference", "standing_rule", "watchlist", "decision"],
+                    "description": "Memory category",
+                },
+            },
+            "required": ["content"],
+        },
+    },
+]
+
+
+# ---------------------------------------------------------------------------
+# TOOL RUNTIME IMPLEMENTATION (READ + ACTION PROPOSAL)
+# ---------------------------------------------------------------------------
+
+def _execute_tool(
+    db: Session,
+    owner: User,
+    name: str,
+    args: Dict[str, Any],
+    proposed_actions: List[Dict[str, Any]],
+    references: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    now = _utcnow()
+    cfg = db.query(AppSettings).first()
+    rates = get_fx_rates(cfg)
+    users = db.query(User).all()
+    users_map = {u.id: u for u in users}
+    vendors = db.query(Vendor).all()
+    vendors_map = {v.id: v for v in vendors}
+
+    def _add_ref(kind: str, ref_id: Any, label: str, sub: str = "") -> None:
+        key = (kind, str(ref_id))
+        if not any((r["kind"], str(r["id"])) == key for r in references):
+            references.append({"kind": kind, "id": ref_id, "label": label, "sub": sub})
+
+    if name == "get_factory_summary":
+        active_styles = (
+            db.query(Style)
+            .options(selectinload(Style.po), selectinload(Style.checkpoints))
+            .filter(Style.status == "active", Style.deleted_at.is_(None))
+            .all()
+        )
+        active_styles = [s for s in active_styles if s.po and s.po.deleted_at is None and s.po.status == "active"]
+        pending_pos = db.query(PurchaseOrder).filter(PurchaseOrder.status == "pending_verification", PurchaseOrder.deleted_at.is_(None)).all()
+        by_curr: Dict[str, float] = {}
+        total_inr = 0.0
+        total_pcs = 0
+        late_cnt = 0
+        handoff_cnt = 0
+        for st in active_styles:
+            if not getattr(st, "is_rfq", False):
+                c = st.po.currency or "USD"
+                by_curr[c] = round(by_curr.get(c, 0.0) + (st.total_value or 0.0), 2)
+                total_inr += to_inr(st.total_value or 0.0, c, rates)
+                total_pcs += st.total_pieces or 0
+            en = [x for x in st.checkpoints if x.is_enabled]
+            is_late = any(
+                x.status not in ("approved", "not_applicable", "awaiting_details", "waiting_external")
+                and x.clock_mode != "external"
+                and is_checkpoint_unlocked_dag(x, st.checkpoints)[0]
+                and compute_lag_hours(x, now) > 0
+                for x in en
+            )
+            if is_late:
+                late_cnt += 1
+            test_cp = next((x for x in en if x.stage_key == "testing_sample"), None)
+            if test_cp and test_cp.status in ("waiting_external", "submitted", "approved"):
+                handoff_cnt += 1
+        return {
+            "as_of_ist": _format_ist_human(now),
+            "active_styles": len(active_styles),
+            "overdue_styles": late_cnt,
+            "on_track_styles": max(len(active_styles) - late_cnt, 0),
+            "handoff_ready_styles": handoff_cnt,
+            "pending_owner_approval_count": len(pending_pos),
+            "total_confirmed_pieces": total_pcs,
+            "total_confirmed_value_inr": _fmt_inr_compact(total_inr),
+            "totals_by_currency": by_curr,
+        }
+
+    if name == "search_styles":
+        buyer_f = (args.get("buyer") or "").strip().lower()
+        merch_f = (args.get("merchandiser") or "").strip().lower()
+        mgr_f = (args.get("manager") or "").strip().lower()
+        stage_f = (args.get("stage") or "").strip().lower()
+        only_late = bool(args.get("only_late", False))
+
+        styles = (
+            db.query(Style)
+            .options(selectinload(Style.po), selectinload(Style.checkpoints))
+            .filter(Style.status == "active", Style.deleted_at.is_(None))
+            .all()
+        )
+        rows = []
+        for st in styles:
+            if not st.po or st.po.deleted_at is not None or st.po.status != "active":
+                continue
+            po = st.po
+            eff_m, _ = resolve_effective_assignee_from_map(users_map, st.assigned_merchandiser_id or po.assigned_merchandiser_id, now)
+            mgr_id = st.assigned_manager_id or po.assigned_manager_id or (eff_m.manager_id if eff_m else None)
+            mgr = users_map.get(mgr_id) if mgr_id else None
+            m_name = eff_m.name if eff_m else "Unassigned"
+            mg_name = mgr.name if mgr else "Unassigned"
+
+            if buyer_f and buyer_f not in po.buyer_name.lower():
+                continue
+            if merch_f and merch_f not in m_name.lower():
+                continue
+            if mgr_f and mgr_f not in mg_name.lower():
+                continue
+
+            en = [c for c in st.checkpoints if c.is_enabled]
+            active_stages = []
+            overdue_stages = []
+            for cp in en:
+                if cp.status in ("approved", "not_applicable"):
+                    continue
+                ok, _ = is_checkpoint_unlocked_dag(cp, st.checkpoints)
+                if not ok:
+                    continue
+                lh = compute_lag_hours(cp, now) if (cp.clock_mode != "external" and cp.status != "waiting_external") else 0.0
+                active_stages.append({"stage": cp.stage_label, "key": cp.stage_key, "status": cp.status, "target_date": cp.target_date, "lag_hours": lh})
+                if lh > 0:
+                    overdue_stages.append(f"{cp.stage_label} ({format_duration_human(lh)} late)")
+
+            if stage_f and not any(stage_f in a["stage"].lower() or stage_f in a["key"].lower() for a in active_stages):
+                continue
+            if only_late and not overdue_stages:
+                continue
+
+            val_inr = to_inr(st.total_value or 0.0, po.currency, rates)
+            rows.append(
+                {
+                    "style_id": st.id,
+                    "buyer": po.buyer_name,
+                    "po_number": po.po_number,
+                    "style_code": st.style_code,
+                    "style_name": st.style_name,
+                    "pieces": st.total_pieces,
+                    "value": f"{st.total_value:,.0f} {po.currency} ({_fmt_inr_compact(val_inr)})",
+                    "shipment_date": st.shipment_date or po.earliest_shipment_date,
+                    "merchandiser": m_name,
+                    "manager": mg_name,
+                    "completed_steps": sum(1 for c in en if c.status in ("approved", "not_applicable")),
+                    "total_steps": len(en),
+                    "overdue_steps": overdue_stages,
+                    "active_steps": [a["stage"] for a in active_stages[:4]],
+                }
+            )
+            if len(rows) <= 6:
+                _add_ref("style", st.id, st.style_name, f"{po.buyer_name} · PO {po.po_number}")
+        rows.sort(key=lambda r: (0 if r["overdue_steps"] else 1, -(len(r["overdue_steps"]))))
+        return {"count": len(rows), "styles": rows[:20]}
+
+    if name == "get_style_details":
+        st = _resolve_style(db, str(args.get("style_query") or ""))
+        if not st or not st.po:
+            return {"error": f"No style matched '{args.get('style_query')}'."}
+        po = st.po
+        _add_ref("style", st.id, st.style_name, f"{po.buyer_name} · PO {po.po_number}")
+        eff_m, orig = resolve_effective_assignee_from_map(users_map, st.assigned_merchandiser_id or po.assigned_merchandiser_id, now)
+        mgr_id = st.assigned_manager_id or po.assigned_manager_id or (eff_m.manager_id if eff_m else None)
+        mgr = users_map.get(mgr_id) if mgr_id else None
+        cps_out = []
+        for cp in sorted([c for c in st.checkpoints if c.is_enabled], key=lambda x: x.sort_order):
+            ok, blockers = is_checkpoint_unlocked_dag(cp, st.checkpoints)
+            lh = compute_lag_hours(cp, now) if (ok and cp.clock_mode != "external" and cp.status not in ("approved", "not_applicable", "waiting_external")) else 0.0
+            v = vendors_map.get(cp.vendor_id) if cp.vendor_id else None
+            cps_out.append(
+                {
+                    "id": cp.id,
+                    "stage": cp.stage_label,
+                    "status": cp.status,
+                    "unlocked": ok,
+                    "target_date": cp.target_date,
+                    "overdue": format_duration_human(lh) if lh > 0 else None,
+                    "vendor": v.name if v else None,
+                    "delay_reason": f"{cp.delay_reason_category}: {cp.delay_reason_note}" if cp.delay_reason_category else None,
+                    "revised_eta": cp.revised_eta,
+                    "remarks": cp.remarks or None,
+                    "comments_count": len(cp.comments or []),
+                }
+            )
+        return {
+            "style_id": st.id,
+            "buyer": po.buyer_name,
+            "po_number": po.po_number,
+            "style_code": st.style_code,
+            "style_name": st.style_name,
+            "fabric": st.fabric_description,
+            "pieces": st.total_pieces,
+            "value": f"{st.total_value:,.0f} {po.currency} ({_fmt_inr_compact(to_inr(st.total_value or 0.0, po.currency, rates))})",
+            "shipment_date": st.shipment_date or po.earliest_shipment_date,
+            "merchandiser": eff_m.name if eff_m else "Unassigned",
+            "merchandiser_phone": eff_m.phone if eff_m else "",
+            "covering_for": orig.name if orig else None,
+            "manager": mgr.name if mgr else "Unassigned",
+            "checkpoints": cps_out,
+            "penalty_warnings": json.loads(po.penalty_warnings_json or "[]")[:5],
+        }
+
+    if name == "get_order_book":
+        buyer_f = (args.get("buyer") or "").strip().lower()
+        include_pending = bool(args.get("include_pending", True))
+        pos = db.query(PurchaseOrder).options(selectinload(PurchaseOrder.styles)).filter(PurchaseOrder.deleted_at.is_(None)).all()
+        out = []
+        for p in pos:
+            if not include_pending and p.status == "pending_verification":
+                continue
+            if buyer_f and buyer_f not in p.buyer_name.lower():
+                continue
+            val_inr = to_inr(p.total_value or 0.0, p.currency or "USD", rates)
+            out.append(
+                {
+                    "po_id": p.id,
+                    "buyer": p.buyer_name,
+                    "po_number": p.po_number,
+                    "status": p.status,
+                    "document_type": p.document_type,
+                    "styles_count": len([s for s in p.styles if s.deleted_at is None]),
+                    "pieces": p.total_pieces,
+                    "value": f"{p.total_value:,.0f} {p.currency} ({_fmt_inr_compact(val_inr)})" if p.total_value else "PO Pending",
+                    "shipment_date": p.earliest_shipment_date,
+                    "payment_terms": p.payment_terms,
+                    "flags_count": len(json.loads(p.penalty_warnings_json or "[]")),
+                }
+            )
+            if len(out) <= 5 and p.status != "pending_verification":
+                _add_ref("buyer", p.buyer_name, p.buyer_name, f"PO {p.po_number}")
+        return {"count": len(out), "orders": out[:20]}
+
+    if name == "get_team_workload":
+        mgr_f = (args.get("manager_name") or "").strip().lower()
+        active_styles = (
+            db.query(Style)
+            .options(selectinload(Style.po), selectinload(Style.checkpoints))
+            .filter(Style.status == "active", Style.deleted_at.is_(None))
+            .all()
+        )
+        counts: Dict[int, Dict[str, int]] = {}
+        for st in active_styles:
+            if not st.po or st.po.deleted_at is not None or st.po.status != "active":
+                continue
+            eff_m, _ = resolve_effective_assignee_from_map(users_map, st.assigned_merchandiser_id or st.po.assigned_merchandiser_id, now)
+            if not eff_m:
+                continue
+            b = counts.setdefault(eff_m.id, {"active": 0, "overdue": 0})
+            b["active"] += 1
+            is_late = any(
+                c.is_enabled
+                and c.status not in ("approved", "not_applicable", "awaiting_details", "waiting_external")
+                and c.clock_mode != "external"
+                and is_checkpoint_unlocked_dag(c, st.checkpoints)[0]
+                and compute_lag_hours(c, now) > 0
+                for c in st.checkpoints
+            )
+            if is_late:
+                b["overdue"] += 1
+        team_out = []
+        for u in users:
+            if not u.active or u.role == "owner":
+                continue
+            mgr_name = users_map[u.manager_id].name if u.manager_id in users_map else ""
+            if mgr_f and mgr_f not in mgr_name.lower() and mgr_f not in u.name.lower():
+                continue
+            hist = json.loads(u.historical_metrics_json or "{}")
+            c = counts.get(u.id, {"active": 0, "overdue": 0})
+            team_out.append(
+                {
+                    "user_id": u.id,
+                    "name": u.name,
+                    "role": u.role,
+                    "manager": mgr_name,
+                    "phone": u.phone,
+                    "active_styles": c["active"],
+                    "overdue_styles": c["overdue"],
+                    "on_time_rate_pct": int(hist.get("on_time_rate_pct", 90)),
+                    "push_alerts": u.push_permission_status,
+                    "on_leave": bool(u.on_leave_until and (u.on_leave_until if u.on_leave_until.tzinfo else u.on_leave_until.replace(tzinfo=timezone.utc)) > now),
+                }
+            )
+        return {"team": team_out}
+
+    if name == "get_vendor_performance":
+        vf = (args.get("vendor_name") or "").strip().lower()
+        active_cps = (
+            db.query(Checkpoint)
+            .options(selectinload(Checkpoint.style).selectinload(Style.po), selectinload(Checkpoint.style).selectinload(Style.checkpoints))
+            .filter(Checkpoint.vendor_id.isnot(None))
+            .all()
+        )
+        by_v: Dict[int, Dict[str, int]] = {}
+        for cp in active_cps:
+            st = cp.style
+            if not st or st.deleted_at is not None or st.status != "active" or not st.po or st.po.deleted_at is not None:
+                continue
+            if not cp.is_enabled or cp.status in ("approved", "not_applicable"):
+                continue
+            vb = by_v.setdefault(cp.vendor_id, {"active": 0, "late": 0})
+            vb["active"] += 1
+            if is_checkpoint_unlocked_dag(cp, st.checkpoints)[0] and compute_lag_hours(cp, now) > 0:
+                vb["late"] += 1
+        out = []
+        for v in vendors:
+            if vf and vf not in v.name.lower() and vf not in v.category.lower():
+                continue
+            st_v = by_v.get(v.id, {"active": 0, "late": 0})
+            base_rate = 92 if (v.avg_turnaround_days or 4) <= 4 else 84
+            adj_rate = max(50, base_rate - st_v["late"] * 6)
+            out.append(
+                {
+                    "vendor_id": v.id,
+                    "name": v.name,
+                    "category": v.category,
+                    "contact_person": v.contact_person,
+                    "phone": v.phone,
+                    "distance_km": v.distance_km,
+                    "avg_turnaround_days": v.avg_turnaround_days,
+                    "past_orders": v.past_orders_count,
+                    "active_jobs": st_v["active"],
+                    "late_jobs": st_v["late"],
+                    "on_time_rate_pct": adj_rate,
+                }
+            )
+            if vf and len(out) <= 4:
+                _add_ref("vendor", v.id, v.name, f"{v.category} · {v.distance_km} km")
+        out.sort(key=lambda x: (-x["late_jobs"], -x["active_jobs"]))
+        return {"vendors": out[:15]}
+
+    if name == "get_recent_alerts":
+        pf = (args.get("person_name") or "").strip().lower()
+        ef = (args.get("event_type") or "").strip().lower()
+        lim = min(int(args.get("limit") or 15), 30)
+        logs = db.query(NotificationLog).order_by(NotificationLog.sent_at.desc()).limit(80).all()
+        out = []
+        for lg in logs:
+            rec_name = users_map[lg.recipient_id].name if lg.recipient_id in users_map else "Unknown"
+            if pf and pf not in rec_name.lower():
+                continue
+            if ef and ef not in lg.event_type.lower():
+                continue
+            out.append(
+                {
+                    "time_ist": _format_ist_human(lg.sent_at) if lg.sent_at else "",
+                    "recipient": rec_name,
+                    "channel": lg.channel,
+                    "event_type": lg.event_type,
+                    "title": lg.title,
+                    "message": lg.message_body,
+                    "status": lg.delivery_status,
+                }
+            )
+            if len(out) >= lim:
+                break
+        return {"count": len(out), "alerts": out}
+
+    if name == "get_shipment_risks_and_ideas":
+        return compute_jarvis_radar(db, owner.id)
+
+    if name == "list_scheduled_meetings":
+        ms = db.query(ScheduledMeeting).order_by(ScheduledMeeting.scheduled_for.desc()).limit(15).all()
+        return {"meetings": [serialize_meeting(m, users_map) for m in ms]}
+
+    # --- ACTION PROPOSAL TOOLS (Validate + Return 1-Tap Confirm Card!) ---
+    if name == "propose_call":
+        target_q = str(args.get("target_name") or "")
+        reason = str(args.get("reason") or "CEO follow-up on active merchandising status")
+        st = _resolve_style(db, str(args.get("style_query") or "")) if args.get("style_query") else None
+        u = _resolve_user(users, target_q)
+        v = None if u else _resolve_vendor(vendors, target_q)
+        if not u and not v:
+            return {"error": f"Could not find staff member or vendor matching '{target_q}'."}
+        if u:
+            _add_ref("person", u.id, u.name, f"{u.role.title()} · {u.phone}")
+            action = {
+                "id": f"act_{uuid.uuid4().hex[:8]}",
+                "type": "initiate_call",
+                "title": f"Connect Call with {u.name}",
+                "summary": f"{u.role.title()} · {u.phone} — {reason}",
+                "status": "pending",
+                "payload": {
+                    "target_kind": "user",
+                    "target_id": u.id,
+                    "target_name": u.name,
+                    "target_role": u.role,
+                    "phone": u.phone,
+                    "whatsapp": u.whatsapp_number or u.phone,
+                    "reason": reason,
+                    "style_id": st.id if st else None,
+                },
+            }
+        else:
+            _add_ref("vendor", v.id, v.name, f"{v.category} · {v.phone}")
+            action = {
+                "id": f"act_{uuid.uuid4().hex[:8]}",
+                "type": "initiate_call",
+                "title": f"Connect Call with {v.name} ({v.contact_person})",
+                "summary": f"{v.category} Vendor · {v.phone} — {reason}",
+                "status": "pending",
+                "payload": {
+                    "target_kind": "vendor",
+                    "target_id": v.id,
+                    "target_name": f"{v.name} ({v.contact_person})",
+                    "target_role": v.category,
+                    "phone": v.phone,
+                    "whatsapp": v.whatsapp_number or v.phone,
+                    "reason": reason,
+                    "style_id": st.id if st else None,
+                },
+            }
+        proposed_actions.append(action)
+        return {"action_card_prepared": True, "action_id": action["id"], "target": action["payload"]["target_name"], "phone": action["payload"]["phone"]}
+
+    if name == "propose_meeting":
+        title = str(args.get("title") or "CEO Merchandising Review Meeting").strip()
+        raw_names = args.get("attendee_names") or []
+        if isinstance(raw_names, str):
+            raw_names = [x.strip() for x in raw_names.split(",") if x.strip()]
+        matched_users: List[User] = []
+        for nm in raw_names:
+            if nm.lower() in ("all managers", "managers"):
+                for m in users:
+                    if m.active and m.role == "manager" and m.id not in {x.id for x in matched_users}:
+                        matched_users.append(m)
+            elif nm.lower() in ("all merchandisers", "merchandisers", "all staff"):
+                for m in users:
+                    if m.active and m.role == "merchandiser" and m.id not in {x.id for x in matched_users}:
+                        matched_users.append(m)
+            else:
+                u = _resolve_user(users, nm)
+                if u and u.id not in {x.id for x in matched_users}:
+                    matched_users.append(u)
+        if not matched_users:
+            matched_users = [m for m in users if m.active and m.role == "manager"]
+
+        sched_utc = _parse_meeting_time_ist(str(args.get("scheduled_time_ist") or "in 2 hours"))
+        location = str(args.get("location") or "CEO Conference Room").strip()
+        agenda = str(args.get("agenda") or "Review delayed styles, safeguard shipment dates & assign immediate corrective actions.").strip()
+        rem_h = float(args.get("reminder_hours_before") if args.get("reminder_hours_before") is not None else 2.0)
+        dur = int(args.get("duration_minutes") or 30)
+
+        rel_style_ids: List[int] = []
+        for sq in (args.get("style_queries") or []):
+            st = _resolve_style(db, str(sq))
+            if st and st.id not in rel_style_ids:
+                rel_style_ids.append(st.id)
+                _add_ref("style", st.id, st.style_name, f"{st.po.buyer_name if st.po else ''}")
+
+        action = {
+            "id": f"act_{uuid.uuid4().hex[:8]}",
+            "type": "schedule_meeting",
+            "title": f"Schedule Meeting: {title}",
+            "summary": (
+                f"{_format_ist_human(sched_utc)} · {location} · "
+                f"Attendees ({len(matched_users)}): {', '.join(u.name for u in matched_users)} · "
+                f"Auto-reminder {rem_h:g}h ahead"
+            ),
+            "status": "pending",
+            "payload": {
+                "title": title,
+                "scheduled_for_iso": sched_utc.isoformat(),
+                "scheduled_for_ist": _format_ist_human(sched_utc),
+                "duration_minutes": dur,
+                "location": location,
+                "agenda": agenda,
+                "attendee_ids": [u.id for u in matched_users],
+                "attendee_names": [u.name for u in matched_users],
+                "reminder_hours_before": rem_h,
+                "related_style_ids": rel_style_ids,
+            },
+        }
+        proposed_actions.append(action)
+        return {"action_card_prepared": True, "action_id": action["id"], "scheduled_for_ist": action["payload"]["scheduled_for_ist"], "attendees": action["payload"]["attendee_names"]}
+
+    if name == "propose_ask_reason_nudge":
+        st = _resolve_style(db, str(args.get("style_query") or ""))
+        if not st or not st.po:
+            return {"error": f"Could not find style '{args.get('style_query')}'."}
+        cp = _resolve_checkpoint(st, str(args.get("stage_hint") or ""))
+        if not cp:
+            return {"error": "No checkpoint found on that style."}
+        eff_m, _ = resolve_effective_assignee_from_map(users_map, st.assigned_merchandiser_id or st.po.assigned_merchandiser_id, now)
+        _add_ref("style", st.id, st.style_name, f"{st.po.buyer_name} · PO {st.po.po_number}")
+        action = {
+            "id": f"act_{uuid.uuid4().hex[:8]}",
+            "type": "nudge_ask_reason",
+            "title": f"Send CEO Follow-Up to {eff_m.name if eff_m else 'Merchandiser'}",
+            "summary": f"{st.po.buyer_name} · {st.style_name} · Step: {cp.stage_label}",
+            "status": "pending",
+            "payload": {
+                "checkpoint_id": cp.id,
+                "style_id": st.id,
+                "style_name": st.style_name,
+                "stage_label": cp.stage_label,
+                "recipient_name": eff_m.name if eff_m else "Merchandiser",
+                "custom_message": str(args.get("custom_message") or "").strip(),
+            },
+        }
+        proposed_actions.append(action)
+        return {"action_card_prepared": True, "action_id": action["id"], "style": st.style_name, "stage": cp.stage_label}
+
+    if name == "propose_step_comment":
+        st = _resolve_style(db, str(args.get("style_query") or ""))
+        if not st or not st.po:
+            return {"error": f"Could not find style '{args.get('style_query')}'."}
+        cp = _resolve_checkpoint(st, str(args.get("stage_hint") or ""))
+        if not cp:
+            return {"error": "No checkpoint found on that style."}
+        body = str(args.get("comment_body") or "").strip()
+        if not body:
+            return {"error": "Comment body is empty."}
+        _add_ref("style", st.id, st.style_name, f"{st.po.buyer_name} · PO {st.po.po_number}")
+        action = {
+            "id": f"act_{uuid.uuid4().hex[:8]}",
+            "type": "add_step_comment",
+            "title": f"Post CEO Comment on {cp.stage_label}",
+            "summary": f"{st.style_name}: \"{body}\"",
+            "status": "pending",
+            "payload": {
+                "checkpoint_id": cp.id,
+                "style_id": st.id,
+                "style_name": st.style_name,
+                "stage_label": cp.stage_label,
+                "body": body,
+            },
+        }
+        proposed_actions.append(action)
+        return {"action_card_prepared": True, "action_id": action["id"]}
+
+    if name == "propose_reassign_style":
+        st = _resolve_style(db, str(args.get("style_query") or ""))
+        if not st or not st.po:
+            return {"error": f"Could not find style '{args.get('style_query')}'."}
+        new_m = _resolve_user(users, str(args.get("new_merchandiser_name") or ""), role_filter="merchandiser")
+        if not new_m:
+            return {"error": f"Could not find merchandiser '{args.get('new_merchandiser_name')}'."}
+        old_m = users_map.get(st.assigned_merchandiser_id)
+        _add_ref("style", st.id, st.style_name, f"{st.po.buyer_name} · PO {st.po.po_number}")
+        action = {
+            "id": f"act_{uuid.uuid4().hex[:8]}",
+            "type": "reassign_style",
+            "title": f"Reassign {st.style_name} → {new_m.name}",
+            "summary": f"Transfer from {old_m.name if old_m else 'Unassigned'} to {new_m.name} ({users_map[new_m.manager_id].name if new_m.manager_id in users_map else 'Team'})",
+            "status": "pending",
+            "payload": {
+                "style_id": st.id,
+                "style_name": st.style_name,
+                "new_merchandiser_id": new_m.id,
+                "new_merchandiser_name": new_m.name,
+                "new_manager_id": new_m.manager_id,
+                "note": str(args.get("note") or "Reassigned via Jarvis CEO command").strip(),
+            },
+        }
+        proposed_actions.append(action)
+        return {"action_card_prepared": True, "action_id": action["id"]}
+
+    if name == "propose_pin_style":
+        st = _resolve_style(db, str(args.get("style_query") or ""))
+        if not st or not st.po:
+            return {"error": f"Could not find style '{args.get('style_query')}'."}
+        pinned = bool(args.get("pinned", True))
+        _add_ref("style", st.id, st.style_name, f"{st.po.buyer_name} · PO {st.po.po_number}")
+        action = {
+            "id": f"act_{uuid.uuid4().hex[:8]}",
+            "type": "pin_style",
+            "title": f"{'Pin' if pinned else 'Unpin'} Priority Style: {st.style_name}",
+            "summary": f"{st.po.buyer_name} · PO {st.po.po_number}",
+            "status": "pending",
+            "payload": {"style_id": st.id, "pinned": pinned, "style_name": st.style_name},
+        }
+        proposed_actions.append(action)
+        return {"action_card_prepared": True, "action_id": action["id"]}
+
+    if name == "propose_escalation_sweep":
+        action = {
+            "id": f"act_{uuid.uuid4().hex[:8]}",
+            "type": "run_escalation_sweep",
+            "title": "Run Factory-Wide Escalation Check Now",
+            "summary": "Evaluates all active styles against 1h/2h/6h/7h thresholds and dispatches overdue/due-soon alerts.",
+            "status": "pending",
+            "payload": {},
+        }
+        proposed_actions.append(action)
+        return {"action_card_prepared": True, "action_id": action["id"]}
+
+    if name == "save_executive_memory":
+        content = str(args.get("content") or "").strip()
+        cat = str(args.get("category") or "standing_rule").strip()
+        if cat not in ("preference", "standing_rule", "watchlist", "decision"):
+            cat = "standing_rule"
+        if not content:
+            return {"error": "Empty memory content"}
+        mem = JarvisMemory(owner_id=owner.id, category=cat, content=content[:500], active=True)
+        db.add(mem)
+        db.commit()
+        db.refresh(mem)
+        return {"saved": True, "memory_id": mem.id, "category": cat, "content": mem.content}
+
+    return {"error": f"Unknown tool '{name}'"}
+
+
+# ---------------------------------------------------------------------------
+# EXECUTE CONFIRMED 1-TAP CEO ACTION CARD
+# ---------------------------------------------------------------------------
+
+def execute_jarvis_action(
+    db: Session,
+    owner: User,
+    action_type: str,
+    payload: Dict[str, Any],
+) -> Dict[str, Any]:
+    now = _utcnow()
+    cfg = db.query(AppSettings).first()
+    users_map = {u.id: u for u in db.query(User).all()}
+
+    if action_type == "initiate_call":
+        phone = str(payload.get("phone") or "").strip()
+        wa = str(payload.get("whatsapp") or phone).strip()
+        target_name = str(payload.get("target_name") or "Contact").strip()
+        reason = str(payload.get("reason") or "CEO Merchandising Call").strip()
+        style_id = payload.get("style_id")
+
+        # Try live Exotel bridge if configured, else honest ready-to-dial tel:/WhatsApp bridge + audit log
+        disp_status, disp_mode, _ = dispatch_outbound(
+            channel="voice_call",
+            recipient_phone=phone,
+            recipient_email="",
+            push_token="",
+            push_permission_status="granted",
+            title=f"CEO Call Bridge · {target_name}",
+            body=reason,
+            integrations_json=cfg.integrations_json if cfg else "{}",
+        )
+        target_user = users_map.get(payload.get("target_id")) if payload.get("target_kind") == "user" else None
+        if target_user:
+            record_notification(
+                db,
+                recipient=target_user,
+                channel="voice_call",
+                escalation_level=99,
+                event_type="jarvis_ceo_call",
+                title=f"CEO Direct Call · {owner.name.replace(' (Owner)', '')}",
+                message_body=f"CEO requested an immediate call with {target_user.name}: {reason}",
+                style_id=style_id,
+                triggered_by_id=owner.id,
+                skip_live_dispatch=True,
+                delivery_status="sent" if disp_mode == "live" else "delivered",
+            )
+            db.commit()
+        wa_digits = _clean_digits(wa)
+        return {
+            "ok": True,
+            "mode": disp_mode,
+            "message": (
+                f"Live Exotel call bridge ringing {target_name} ({phone}) now!"
+                if disp_mode == "live"
+                else f"Call ready for {target_name} ({phone}) — tap Dial Now or WhatsApp below (logged in Alert History)."
+            ),
+            "tel_url": f"tel:{phone.replace(' ', '')}",
+            "whatsapp_url": f"https://wa.me/{wa_digits}?text={quote(f'Hi {target_name.split()[0]}, CEO calling from Wiintrack Exports regarding: {reason}')}" if wa_digits else "",
+            "phone": phone,
+        }
+
+    if action_type == "schedule_meeting":
+        title = str(payload.get("title") or "CEO Merchandising Review").strip()
+        sched_raw = str(payload.get("scheduled_for_iso") or "")
+        sched_dt = _parse_meeting_time_ist(sched_raw) if not sched_raw else datetime.fromisoformat(sched_raw.replace("Z", "+00:00"))
+        if sched_dt.tzinfo is None:
+            sched_dt = sched_dt.replace(tzinfo=timezone.utc)
+        location = str(payload.get("location") or "CEO Conference Room").strip()
+        agenda = str(payload.get("agenda") or "").strip()
+        dur = int(payload.get("duration_minutes") or 30)
+        rem_h = float(payload.get("reminder_hours_before") if payload.get("reminder_hours_before") is not None else 2.0)
+        att_ids = [int(x) for x in (payload.get("attendee_ids") or []) if int(x) in users_map]
+        style_ids = [int(x) for x in (payload.get("related_style_ids") or [])]
+
+        meeting = ScheduledMeeting(
+            created_by_id=owner.id,
+            title=title,
+            agenda=agenda,
+            scheduled_for=sched_dt,
+            duration_minutes=dur,
+            location=location,
+            attendee_ids_json=json.dumps(att_ids),
+            related_style_ids_json=json.dumps(style_ids),
+            reminder_hours_before=rem_h,
+            status="scheduled",
+        )
+        db.add(meeting)
+        db.flush()
+
+        when_ist = _format_ist_human(sched_dt)
+        notified_names = []
+        for uid in att_ids:
+            u = users_map.get(uid)
+            if not u:
+                continue
+            notified_names.append(u.name)
+            body = (
+                f"Hi {u.name.split()[0]}, CEO {owner.name.replace(' (Owner)', '')} scheduled a meeting: '{title}' "
+                f"on {when_ist} at {location} ({dur} min). Agenda: {agenda or 'Merchandising status review'}. "
+                f"An automatic reminder will fire {rem_h:g} hour(s) before start."
+            )
+            for ch in ("app_push", "whatsapp", "email"):
+                record_notification(
+                    db,
+                    recipient=u,
+                    channel=ch,
+                    escalation_level=0,
+                    event_type="meeting_scheduled",
+                    title=f"Meeting Scheduled · {title} · {when_ist}",
+                    message_body=body,
+                    style_id=style_ids[0] if style_ids else None,
+                    triggered_by_id=owner.id,
+                )
+        db.commit()
+        db.refresh(meeting)
+        ser = serialize_meeting(meeting, users_map)
+        return {
+            "ok": True,
+            "message": f"Meeting '{title}' scheduled for {when_ist} at {location}. Invited & notified {len(notified_names)} attendee(s): {', '.join(notified_names)}.",
+            "meeting": ser,
+            "ics_url": ser["ics_url"],
+            "google_calendar_url": ser["google_calendar_url"],
+        }
+
+    if action_type == "nudge_ask_reason":
+        cp_id = int(payload["checkpoint_id"])
+        cp = db.query(Checkpoint).filter(Checkpoint.id == cp_id).first()
+        if not cp:
+            return {"ok": False, "message": "Checkpoint not found."}
+        po = db.query(PurchaseOrder).filter(PurchaseOrder.id == cp.po_id).first()
+        st = db.query(Style).filter(Style.id == cp.style_id).first() if cp.style_id else None
+        target_uid = (st.assigned_merchandiser_id if st else None) or (po.assigned_merchandiser_id if po else None)
+        target, orig = resolve_effective_assignee(db, target_uid)
+        if not target:
+            return {"ok": False, "message": "No merchandiser assigned to this style."}
+        lag_h = compute_lag_hours(cp, now)
+        cp.owner_asked_reason_at = now
+        custom_msg = str(payload.get("custom_message") or "").strip()
+        cover_note = f" (covering for {orig.name})" if orig else ""
+        msg = custom_msg or (
+            f"{owner.name.replace(' (Owner)', '')} is requesting an immediate status update, delay reason, and revised target date on "
+            f"{po.buyer_name if po else ''} — {st.style_name if st else ''} for '{cp.stage_label}' "
+            f"({f'overdue by {format_duration_human(lag_h)}' if lag_h > 0 else 'urgent CEO review'})."
+        )
+        for ch in ("app_push", "whatsapp"):
+            record_notification(
+                db,
+                recipient=target,
+                channel=ch,
+                escalation_level=99,
+                event_type="owner_ask_reason",
+                title=f"CEO Follow-Up · {po.buyer_name if po else ''} · {cp.stage_label}",
+                message_body=f"Hi {target.name.split()[0]}{cover_note}, {msg}",
+                po_id=cp.po_id,
+                style_id=cp.style_id,
+                checkpoint_id=cp.id,
+                triggered_by_id=owner.id,
+            )
+        db.add(
+            CheckpointHistory(
+                checkpoint_id=cp.id,
+                po_id=cp.po_id,
+                actor_id=owner.id,
+                action_type="owner_nudge",
+                old_status=cp.status,
+                new_status=cp.status,
+                revision_round=cp.revision_round,
+                note=f"Jarvis CEO nudge sent to {target.name}: {msg}",
+            )
+        )
+        db.commit()
+        return {"ok": True, "message": f"Sent CEO Follow-Up (App Push + WhatsApp) to {target.name} on {cp.stage_label}."}
+
+    if action_type == "add_step_comment":
+        cp_id = int(payload["checkpoint_id"])
+        body = str(payload.get("body") or "").strip()
+        cp = db.query(Checkpoint).filter(Checkpoint.id == cp_id).first()
+        if not cp or not body:
+            return {"ok": False, "message": "Checkpoint or comment missing."}
+        db.add(CheckpointComment(checkpoint_id=cp.id, po_id=cp.po_id, author_id=owner.id, body=body))
+        db.add(
+            CheckpointHistory(
+                checkpoint_id=cp.id,
+                po_id=cp.po_id,
+                actor_id=owner.id,
+                action_type="comment_added",
+                old_status=cp.status,
+                new_status=cp.status,
+                revision_round=cp.revision_round,
+                note=f"CEO comment via Jarvis: {body[:180]}",
+            )
+        )
+        db.commit()
+        return {"ok": True, "message": f"Posted CEO comment on '{cp.stage_label}': \"{body}\""}
+
+    if action_type == "reassign_style":
+        st_id = int(payload["style_id"])
+        new_mid = int(payload["new_merchandiser_id"])
+        new_mgr_id = payload.get("new_manager_id")
+        note = str(payload.get("note") or "Reassigned via Jarvis")
+        st = db.query(Style).options(selectinload(Style.po), selectinload(Style.checkpoints)).filter(Style.id == st_id, Style.deleted_at.is_(None)).first()
+        if not st or new_mid not in users_map:
+            return {"ok": False, "message": "Style or merchandiser not found."}
+        old_mid = st.assigned_merchandiser_id
+        st.assigned_merchandiser_id = new_mid
+        if new_mgr_id and int(new_mgr_id) in users_map:
+            st.assigned_manager_id = int(new_mgr_id)
+        if st.po and len(st.po.styles) <= 1:
+            st.po.assigned_merchandiser_id = new_mid
+        if st.checkpoints:
+            db.add(
+                CheckpointHistory(
+                    checkpoint_id=st.checkpoints[0].id,
+                    po_id=st.po_id,
+                    actor_id=owner.id,
+                    action_type="reassigned",
+                    note=f"Jarvis reassigned style from #{old_mid} to {users_map[new_mid].name}: {note}",
+                )
+            )
+        notify_style_reassigned(db, st, new_mid, owner, note)
+        db.commit()
+        return {"ok": True, "message": f"Reassigned '{st.style_name}' to {users_map[new_mid].name} and sent notification."}
+
+    if action_type == "pin_style":
+        st_id = int(payload["style_id"])
+        pinned = bool(payload.get("pinned", True))
+        st = db.query(Style).filter(Style.id == st_id, Style.deleted_at.is_(None)).first()
+        if not st:
+            return {"ok": False, "message": "Style not found."}
+        st.pinned = pinned
+        db.commit()
+        return {"ok": True, "message": f"{'Pinned' if pinned else 'Unpinned'} '{st.style_name}'."}
+
+    if action_type == "run_escalation_sweep":
+        res = run_escalation_sweep(db)
+        return {"ok": True, "message": f"Escalation sweep completed — {res.get('triggered', 0)} timely alert(s) dispatched."}
+
+    return {"ok": False, "message": f"Unsupported action type: {action_type}"}
+
+
+# ---------------------------------------------------------------------------
+# AUTOMATIC PRE-MEETING REMINDERS (RUN BY BACKGROUND SCHEDULER!)
+# ---------------------------------------------------------------------------
+
+def send_due_meeting_reminders(db: Session) -> int:
+    """Fires automatic pre-meeting reminders (e.g. 2 hours ahead) to all attendees + CEO."""
+    now = _utcnow()
+    meetings = (
+        db.query(ScheduledMeeting)
+        .filter(
+            ScheduledMeeting.status == "scheduled",
+            ScheduledMeeting.reminder_sent_at.is_(None),
+            ScheduledMeeting.scheduled_for > now - timedelta(minutes=15),
+        )
+        .all()
+    )
+    if not meetings:
+        return 0
+    users_map = {u.id: u for u in db.query(User).all()}
+    sent = 0
+    for m in meetings:
+        sched = m.scheduled_for if m.scheduled_for.tzinfo else m.scheduled_for.replace(tzinfo=timezone.utc)
+        hours_until = (sched - now).total_seconds() / 3600.0
+        lead = float(m.reminder_hours_before or 2.0)
+        if hours_until <= lead:
+            att_ids = json.loads(m.attendee_ids_json or "[]")
+            rec_ids = list(dict.fromkeys([m.created_by_id] + [int(x) for x in att_ids]))
+            when_ist = _format_ist_human(sched)
+            in_lbl = format_duration_human(max(hours_until, 0.25))
+            for uid in rec_ids:
+                u = users_map.get(uid)
+                if not u:
+                    continue
+                for ch in ("app_push", "whatsapp"):
+                    record_notification(
+                        db,
+                        recipient=u,
+                        channel=ch,
+                        escalation_level=0,
+                        event_type="meeting_reminder",
+                        title=f"Meeting in {in_lbl} · {m.title}",
+                        message_body=(
+                            f"Reminder: '{m.title}' starts in {in_lbl} ({when_ist}) at {m.location}. "
+                            f"Agenda: {m.agenda or 'Merchandising status review'}."
+                        ),
+                        triggered_by_id=m.created_by_id,
+                    )
+            m.reminder_sent_at = now
+            sent += 1
+    if sent > 0:
+        db.commit()
+    return sent
+
+
+# ---------------------------------------------------------------------------
+# MAIN JARVIS CONVERSATION ORCHESTRATOR (GEMINI INTERACTIONS API)
+# ---------------------------------------------------------------------------
+
+def _build_system_instruction(db: Session, owner: User) -> str:
+    memories = (
+        db.query(JarvisMemory)
+        .filter(JarvisMemory.owner_id == owner.id, JarvisMemory.active == True)
+        .order_by(JarvisMemory.created_at.desc())
+        .limit(20)
+        .all()
+    )
+    mem_block = (
+        "\n".join(f"- [{m.category}] {m.content}" for m in memories)
+        if memories
+        else "- No custom CEO standing rules saved yet."
+    )
+    now_ist_str = _format_ist_human(_utcnow())
+    return (
+        "You are JARVIS, the private executive AI Chief of Staff built exclusively for the CEO of Wiintrack Exports "
+        "(a Tiruppur knitted garment export company tracking merchandising pre-production from Step 0 PO/PDM intake "
+        "through Test Sample Sent).\n\n"
+        f"Current Date & Time (IST): {now_ist_str}\n"
+        f"CEO Name: {owner.name}\n\n"
+        "STRICT OPERATING RULES:\n"
+        "1. ECOSYSTEM BOUNDARY: You live strictly inside Wiintrack Exports' business and merchandising operations. "
+        "Politely decline unrelated general-knowledge trivia, personal coding, entertainment, or outside web topics — "
+        "remind the CEO you operate strictly on Wiintrack Exports data and operations.\n"
+        "2. ZERO HALLUCINATION — LIVE TOOLS ONLY: Never invent or guess order numbers, money figures, dates, staff counts, "
+        "or vendor records. Always call the appropriate live tool (`get_factory_summary`, `search_styles`, `get_style_details`, "
+        "`get_order_book`, `get_team_workload`, `get_vendor_performance`, `get_recent_alerts`, `get_shipment_risks_and_ideas`, "
+        "`list_scheduled_meetings`) to retrieve real current figures before answering.\n"
+        "3. EXECUTIVE ACTION CARDS: Whenever the CEO asks to call someone, arrange/schedule a meeting, nudge/ask reason, "
+        "add a step comment, reassign a style, pin a style, or run an escalation check — OR when you spot a serious shipment-date "
+        "threat and recommend a meeting or call — call the matching `propose_*` tool so the UI renders a 1-tap Confirm card! "
+        "Never claim an external call/meeting/reassignment already happened before the CEO clicks Confirm on the card.\n"
+        "4. PROACTIVE CHIEF-OF-STAFF VOICE: Be sharp, confident, concise, and numbers-first (like Tony Stark's Jarvis for a garment CEO). "
+        "Quote currency cleanly (INR Cr/L + native USD/EUR/GBP when relevant). Proactively flag shipment-date threats, overloaded merchandisers, "
+        "push-off phones, and concrete ideas to speed up Lab Dips, Strike-Offs, Fit Samples, and Test Sample handoffs.\n"
+        "5. LONG-TERM MEMORY: If the CEO gives a standing preference, escalation rule, or watchlist directive ('remember that...', "
+        "'always flag...'), call `save_executive_memory` immediately.\n\n"
+        f"CEO LONG-TERM EXECUTIVE MEMORY:\n{mem_block}\n"
+    )
+
+
+def chat_with_jarvis(
+    db: Session,
+    owner: User,
+    message: str,
+    session_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Runs one stateful turn with Jarvis via Gemini Interactions API + live function calling."""
+    text_in = (message or "").strip()
+    if not text_in:
+        raise ValueError("Message cannot be empty.")
+
+    # Load or create session
+    sess: Optional[JarvisSession] = None
+    if session_id:
+        sess = db.query(JarvisSession).filter(JarvisSession.id == session_id, JarvisSession.owner_id == owner.id).first()
+    if not sess:
+        short_title = text_in[:56] + ("…" if len(text_in) > 56 else "")
+        sess = JarvisSession(owner_id=owner.id, title=short_title, model_used=get_effective_gemini_model())
+        db.add(sess)
+        db.flush()
+
+    user_msg = JarvisMessage(session_id=sess.id, role="user", content=text_in)
+    db.add(user_msg)
+    db.flush()
+
+    proposed_actions: List[Dict[str, Any]] = []
+    references: List[Dict[str, Any]] = []
+    tools_used: List[str] = []
+
+    api_key = get_effective_gemini_api_key()
+    model_name = get_effective_gemini_model()
+
+    if not api_key:
+        radar = compute_jarvis_radar(db, owner.id)
+        qs = radar["quick_stats"]
+        reply_text = (
+            f"Jarvis live telemetry is ready ({qs['active_styles']} active styles · {qs['total_value_inr_label']} order book · "
+            f"{radar['risk_count']} priority risk(s)), but your **Gemini API key** is not active on the server yet.\n\n"
+            "Go to **Settings → FX, Email & APIs**, paste your Gemini API key (or add `GEMINI_API_KEY` in Render Environment for permanent persistence), and ask me again!"
+        )
+        asst_msg = JarvisMessage(
+            session_id=sess.id,
+            role="assistant",
+            content=reply_text,
+            proposed_actions_json="[]",
+            references_json="[]",
+            tools_used_json=json.dumps(["radar_fallback"]),
+        )
+        db.add(asst_msg)
+        sess.updated_at = _utcnow()
+        db.commit()
+        db.refresh(asst_msg)
+        return _serialize_chat_turn(sess, asst_msg, model_name="offline_fallback")
+
+    from google import genai  # type: ignore
+
+    client = genai.Client(api_key=api_key)
+    sys_inst = _build_system_instruction(db, owner)
+
+    prev_id: Optional[str] = (sess.last_interaction_id or "").strip() or None
+    turn_input: Any = text_in
+    interaction = None
+    max_tool_rounds = 6
+
+    for _round in range(max_tool_rounds):
+        kwargs: Dict[str, Any] = {
+            "model": model_name,
+            "system_instruction": sys_inst,
+            "input": turn_input,
+            "tools": JARVIS_TOOLS,
+            "store": True,
+        }
+        if prev_id:
+            kwargs["previous_interaction_id"] = prev_id
+
+        try:
+            interaction = client.interactions.create(**kwargs)
+        except Exception as exc:
+            # If a stored previous_interaction_id expired or changed model, cleanly retry fresh turn once!
+            if prev_id and _round == 0:
+                kwargs.pop("previous_interaction_id", None)
+                prev_id = None
+                interaction = client.interactions.create(**kwargs)
+            else:
+                raise exc
+
+        prev_id = interaction.id
+        fn_results = []
+        for step in getattr(interaction, "steps", None) or []:
+            if getattr(step, "type", None) == "function_call":
+                fn_name = getattr(step, "name", "")
+                fn_args = getattr(step, "arguments", None) or {}
+                if isinstance(fn_args, str):
+                    try:
+                        fn_args = json.loads(fn_args)
+                    except Exception:
+                        fn_args = {}
+                tools_used.append(fn_name)
+                result_obj = _execute_tool(db, owner, fn_name, fn_args, proposed_actions, references)
+                fn_results.append(
+                    {
+                        "type": "function_result",
+                        "name": fn_name,
+                        "call_id": getattr(step, "id", ""),
+                        "result": [{"type": "text", "text": json.dumps(result_obj, default=str)}],
+                    }
+                )
+        if not fn_results:
+            break
+        turn_input = fn_results
+
+    reply_text = ((getattr(interaction, "output_text", None) or "").strip()) if interaction else ""
+    if not reply_text:
+        reply_text = (
+            "I've prepared the executive action below for your confirmation."
+            if proposed_actions
+            else "Standing by — how would you like me to proceed?"
+        )
+
+    sess.last_interaction_id = prev_id or ""
+    sess.model_used = model_name
+    sess.updated_at = _utcnow()
+
+    asst_msg = JarvisMessage(
+        session_id=sess.id,
+        role="assistant",
+        content=reply_text,
+        proposed_actions_json=json.dumps(proposed_actions),
+        references_json=json.dumps(references),
+        tools_used_json=json.dumps(list(dict.fromkeys(tools_used))),
+    )
+    db.add(asst_msg)
+    db.commit()
+    db.refresh(asst_msg)
+    return _serialize_chat_turn(sess, asst_msg, model_name=model_name)
+
+
+def _serialize_chat_turn(sess: JarvisSession, msg: JarvisMessage, model_name: str) -> Dict[str, Any]:
+    return {
+        "session_id": sess.id,
+        "session_title": sess.title,
+        "model_used": model_name,
+        "message": serialize_jarvis_message(msg),
+    }
+
+
+def serialize_jarvis_message(msg: JarvisMessage) -> Dict[str, Any]:
+    return {
+        "id": msg.id,
+        "role": msg.role,
+        "content": msg.content,
+        "proposed_actions": json.loads(msg.proposed_actions_json or "[]"),
+        "references": json.loads(msg.references_json or "[]"),
+        "tools_used": json.loads(msg.tools_used_json or "[]"),
+        "created_at": msg.created_at.isoformat() if msg.created_at else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# GEMINI 3.8 FLASH-LITE TTS (NATURAL SPOKEN JARVIS VOICE!)
+# ---------------------------------------------------------------------------
+
+def synthesize_jarvis_speech(text: str) -> Tuple[bytes, str]:
+    """Converts Jarvis reply text into crisp executive speech WAV via Gemini 3.8 Flash-Lite TTS."""
+    api_key = get_effective_gemini_api_key()
+    if not api_key:
+        raise ValueError("Gemini API key is not configured.")
+
+    # Strip markdown symbols so spoken voice sounds natural and clean
+    clean = re.sub(r"[`*_#>]+", "", text or "")
+    clean = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    if not clean:
+        raise ValueError("No text to speak.")
+    # Keep TTS crisp & snappy (first ~900 chars)
+    if len(clean) > 950:
+        clean = clean[:940].rsplit(".", 1)[0] + "."
+
+    from google import genai  # type: ignore
+
+    client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+    interaction = client.interactions.create(
+        model="gemini-3.8-flash-lite-tts",
+        input=[
+            {
+                "type": "user_input",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": clean,
+                        "annotations": [
+                            {
+                                "type": "speech_metadata",
+                                "speaker": "Jarvis",
+                                "style": "calm, articulate, confident executive chief-of-staff — crisp, warm, and concise",
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+        response_format={"type": "audio"},
+        generation_config={
+            "speech_config": {
+                "speakers": [
+                    {"speaker": "Jarvis", "voice": "Charon"},
+                ],
+            }
+        },
+        store=False,
+    )
+    out_audio = getattr(interaction, "output_audio", None)
+    if not out_audio or not getattr(out_audio, "data", None):
+        raise RuntimeError("Gemini TTS did not return audio data.")
+    wav_bytes = base64.b64decode(out_audio.data)
+    mime = getattr(out_audio, "mime_type", None) or "audio/wav"
+    return wav_bytes, mime

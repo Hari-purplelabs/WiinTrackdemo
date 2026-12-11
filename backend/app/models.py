@@ -468,3 +468,71 @@ class AppSettings(Base):
     integrations_json = Column(Text, default="{}")
 
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class JarvisSession(Base):
+    """CEO-only Jarvis AI executive assistant conversation thread (backed by Gemini Interactions previous_interaction_id)."""
+    __tablename__ = "jarvis_sessions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    title = Column(String(200), default="Executive Brief")
+    last_interaction_id = Column(String(180), default="")
+    model_used = Column(String(80), default="gemini-4-hydrogen")
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+    owner = relationship("User", foreign_keys=[owner_id])
+    messages = relationship("JarvisMessage", back_populates="session", cascade="all, delete-orphan", order_by="JarvisMessage.created_at.asc()")
+
+
+class JarvisMessage(Base):
+    """Persisted Jarvis conversation turns, clickable entity links & 1-tap executable action cards."""
+    __tablename__ = "jarvis_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    session_id = Column(Integer, ForeignKey("jarvis_sessions.id"), nullable=False, index=True)
+    role = Column(String(20), nullable=False)  # user | assistant
+    content = Column(Text, nullable=False)
+    proposed_actions_json = Column(Text, default="[]")
+    references_json = Column(Text, default="[]")
+    tools_used_json = Column(Text, default="[]")
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+    session = relationship("JarvisSession", back_populates="messages")
+
+
+class JarvisMemory(Base):
+    """Long-term CEO Executive Memory — standing rules, preferences, watchlists & past directives (never stale live numbers!)."""
+    __tablename__ = "jarvis_memories"
+
+    id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    category = Column(String(40), default="standing_rule")  # preference | standing_rule | watchlist | decision
+    content = Column(Text, nullable=False)
+    active = Column(Boolean, default=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+    owner = relationship("User", foreign_keys=[owner_id])
+
+
+class ScheduledMeeting(Base):
+    """CEO review meetings arranged via Jarvis — notifies attendees, generates .ics invites & fires automatic pre-meeting reminders."""
+    __tablename__ = "scheduled_meetings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    created_by_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    title = Column(String(240), nullable=False)
+    agenda = Column(Text, default="")
+    scheduled_for = Column(DateTime(timezone=True), nullable=False, index=True)
+    duration_minutes = Column(Integer, default=30)
+    location = Column(String(200), default="CEO Office / Conference Room")
+    attendee_ids_json = Column(Text, default="[]")
+    related_style_ids_json = Column(Text, default="[]")
+    reminder_hours_before = Column(Float, default=2.0)
+    reminder_sent_at = Column(DateTime(timezone=True), nullable=True)
+    status = Column(String(32), default="scheduled")  # scheduled | completed | cancelled
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+    creator = relationship("User", foreign_keys=[created_by_id])

@@ -942,3 +942,127 @@ export interface StaffWorkspaceData {
     acknowledged_at: string | null;
   }>;
 }
+
+// ---------------------------------------------------------------------------
+// JARVIS CEO-ONLY EXECUTIVE ASSISTANT
+// ---------------------------------------------------------------------------
+
+export interface JarvisRadarAlert {
+  id: string;
+  severity: "critical" | "high" | "medium" | "info";
+  category: string;
+  title: string;
+  detail: string;
+  recommendation: string;
+  suggested_prompt: string;
+  style_id?: number;
+}
+
+export interface JarvisShipmentThreat {
+  style_id: number;
+  buyer_name: string;
+  po_number: string;
+  style_name: string;
+  stage_label: string;
+  lag_hours: number;
+  lag_human: string;
+  days_to_ship: number | null;
+  shipment_date: string | null;
+  value_inr: number;
+  merchandiser: string;
+  manager: string;
+}
+
+export interface JarvisRadarData {
+  risk_count: number;
+  total_alerts: number;
+  alerts: JarvisRadarAlert[];
+  shipment_threats: JarvisShipmentThreat[];
+  upcoming_meetings_count: number;
+  memories_count: number;
+  quick_stats: {
+    active_styles: number;
+    pending_pos: number;
+    total_value_inr_label: string;
+    delayed_value_inr_label: string;
+    gemini_ready: boolean;
+    gemini_model: string;
+  };
+}
+
+export interface JarvisActionCard {
+  id: string;
+  type:
+    | "initiate_call"
+    | "schedule_meeting"
+    | "nudge_ask_reason"
+    | "add_step_comment"
+    | "reassign_style"
+    | "pin_style"
+    | "run_escalation_sweep"
+    | string;
+  title: string;
+  summary: string;
+  status: "pending" | "executed" | "dismissed" | "failed";
+  payload: Record<string, unknown>;
+  result?: {
+    ok?: boolean;
+    message?: string;
+    mode?: string;
+    tel_url?: string;
+    whatsapp_url?: string;
+    phone?: string;
+    ics_url?: string;
+    google_calendar_url?: string;
+    meeting?: JarvisMeetingItem;
+  };
+}
+
+export interface JarvisReference {
+  kind: "style" | "buyer" | "vendor" | "user" | string;
+  id: number | string;
+  label: string;
+  sub?: string;
+}
+
+export interface JarvisMessageItem {
+  id: number;
+  role: "user" | "assistant";
+  content: string;
+  proposed_actions: JarvisActionCard[];
+  references: JarvisReference[];
+  tools_used: string[];
+  created_at: string | null;
+}
+
+export interface JarvisSessionSummary {
+  id: number;
+  title: string;
+  model_used: string;
+  updated_at: string | null;
+}
+
+export interface JarvisMemoryItem {
+  id: number;
+  category: "preference" | "standing_rule" | "watchlist" | "decision" | string;
+  content: string;
+  created_at: string | null;
+}
+
+export interface JarvisMeetingItem {
+  id: number;
+  title: string;
+  agenda: string;
+  scheduled_for: string;
+  scheduled_for_ist: string;
+  duration_minutes: number;
+  location: string;
+  attendees: Array<{ id: number; name: string; role: string; email: string; phone: string }>;
+  related_style_ids: number[];
+  reminder_hours_before: number;
+  reminder_sent: boolean;
+  status: "scheduled" | "cancelled" | "completed" | string;
+  ics_url: string;
+  google_calendar_url: string;
+  created_at: string | null;
+}

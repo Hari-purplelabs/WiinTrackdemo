@@ -22,6 +22,7 @@ from app.routers import (
     checkpoints,
     dashboard,
     exports,
+    jarvis as jarvis_router,
     notifications,
     orders,
     settings as settings_router,
@@ -99,6 +100,7 @@ app.include_router(team.router)
 app.include_router(notifications.router)
 app.include_router(settings_router.router)
 app.include_router(exports.router)
+app.include_router(jarvis_router.router)
 
 
 @app.get("/api/health")

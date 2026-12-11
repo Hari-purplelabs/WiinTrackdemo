@@ -19,6 +19,7 @@ from app.database import SessionLocal
 from app.models import AppSettings, Style, User
 from app.services.email_watcher import poll_inbox_once
 from app.services.escalation_engine import notify_daily_briefs, run_escalation_sweep
+from app.services.jarvis_engine import send_due_meeting_reminders
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -69,6 +70,7 @@ class BackgroundScheduler:
 
             sweep = run_escalation_sweep(db)
             self.last_sweep_triggered = int(sweep.get("triggered", 0))
+            send_due_meeting_reminders(db)
 
             # Poll Netcore IMAP if credentials exist
             if cfg:

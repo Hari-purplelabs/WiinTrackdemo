@@ -30,6 +30,10 @@ const EVENT_BADGES: Record<string, { label: string; cls: string }> = {
   revision_diff_alert: { label: "PO Revision", cls: "bg-[#FBF1F0] text-[#9E4742]" },
   push_off_watchdog: { label: "Phone Alerts Off", cls: "bg-[#FBF1F0] text-[#9E4742]" },
   morning_brief: { label: "Morning Brief", cls: "bg-[#F4F2EC] text-[#57534E]" },
+  meeting_scheduled: { label: "Meeting Scheduled", cls: "bg-[#EEF4FA] text-[#1E5AA8]" },
+  meeting_reminder: { label: "Meeting Reminder", cls: "bg-[#FEF9EC] text-[#B45309]" },
+  meeting_cancelled: { label: "Meeting Cancelled", cls: "bg-[#F4F2EC] text-[#7A756D]" },
+  jarvis_ceo_call: { label: "CEO Call Bridge", cls: "bg-[#FBF1EC] text-[#C96442]" },
 };
 
 function fmtIst(iso: string | null): string {
@@ -68,11 +72,11 @@ export default function AlertHistoryView({ users, onOpenStyle, onRefreshParent }
 
   const filteredLogs = useMemo(() => {
     if (!eventFilter) return logs;
-    if (eventFilter === "overdue") return logs.filter((l) => ["stage_lagging", "owner_ask_reason", "push_off_watchdog"].includes(l.event_type));
-    if (eventFilter === "due_soon") return logs.filter((l) => ["silent_risk_24h", "due_soon_reminder", "external_followup"].includes(l.event_type));
+    if (eventFilter === "overdue") return logs.filter((l) => ["stage_lagging", "owner_ask_reason", "push_off_watchdog", "jarvis_ceo_call"].includes(l.event_type));
+    if (eventFilter === "due_soon") return logs.filter((l) => ["silent_risk_24h", "due_soon_reminder", "external_followup", "meeting_reminder"].includes(l.event_type));
     if (eventFilter === "samples") return logs.filter((l) => ["sample_sent", "test_sample_sent", "stage_completed", "production_handoff"].includes(l.event_type));
     if (eventFilter === "rejections") return logs.filter((l) => ["sample_rejected", "shade_rejected", "revision_diff_alert", "delay_reason_received"].includes(l.event_type));
-    if (eventFilter === "briefs") return logs.filter((l) => ["morning_brief", "order_assigned", "style_reassigned", "buyer_input_received"].includes(l.event_type));
+    if (eventFilter === "briefs") return logs.filter((l) => ["morning_brief", "order_assigned", "style_reassigned", "buyer_input_received", "meeting_scheduled", "meeting_cancelled"].includes(l.event_type));
     return logs;
   }, [logs, eventFilter]);
 

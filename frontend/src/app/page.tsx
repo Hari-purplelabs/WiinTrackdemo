@@ -43,6 +43,7 @@ import AssignmentsView from "@/components/AssignmentsView";
 import VendorsView from "@/components/VendorsView";
 import AlertHistoryView from "@/components/AlertHistoryView";
 import SettingsCleanView from "@/components/SettingsCleanView";
+import JarvisDrawer from "@/components/JarvisDrawer";
 import StaffWorkspaceView from "@/components/StaffWorkspaceView";
 import BuyerPoDetailView from "@/components/BuyerPoDetailView";
 import VendorDetailView from "@/components/VendorDetailView";
@@ -1018,6 +1019,19 @@ export default function HomePage() {
           )}
         </main>
       </div>
+
+      {/* CEO-Only Jarvis Executive AI Chief of Staff */}
+      {isOwner && workspaceMode === "owner" && (
+        <JarvisDrawer
+          ownerName={authUser.name}
+          hasBottomFloatingBar={Boolean(selectedStyleId)}
+          onOpenStyle={openStyle}
+          onOpenBuyer={openBuyerPo}
+          onOpenVendor={openVendor}
+          onOpenPerson={(uid) => openPerson(uid)}
+          onRefreshParent={loadAll}
+        />
+      )}
     </div>
   );
 }

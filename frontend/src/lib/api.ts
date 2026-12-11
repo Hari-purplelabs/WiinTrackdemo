@@ -6,6 +6,11 @@ import type {
   CheckpointCommentItem,
   CheckpointItem,
   ColorwayItem,
+  JarvisMeetingItem,
+  JarvisMemoryItem,
+  JarvisMessageItem,
+  JarvisRadarData,
+  JarvisSessionSummary,
   NotificationLogItem,
   OrderBookRow,
   PersonPerformanceData,
@@ -416,4 +421,63 @@ export const api = {
   poPdfPageUrl: (poId: number, pageNum: number) => downloadWithToken(`/api/orders/${poId}/pdf-page/${pageNum}`),
   alertHistoryCsvUrl: () => downloadWithToken("/api/exports/alert-history.csv"),
   staffScorecardCsvUrl: (userId: number) => downloadWithToken(`/api/exports/staff-report/${userId}.csv`),
+
+  // Jarvis CEO-Only Executive Assistant
+  getJarvisRadar: () => req<JarvisRadarData>("/api/jarvis/radar"),
+  listJarvisSessions: () => req<{ sessions: JarvisSessionSummary[] }>("/api/jarvis/sessions"),
+  getJarvisSession: (sessionId: number) =>
+    req<{ id: number; title: string; model_used: string; messages: JarvisMessageItem[] }>(`/api/jarvis/sessions/${sessionId}`),
+  deleteJarvisSession: (sessionId: number) => req<{ deleted: boolean; id: number }>(`/api/jarvis/sessions/${sessionId}`, { method: "DELETE" }),
+  jarvisChat: (message: string, sessionId?: number | null) =>
+    req<{ session_id: number; session_title: string; model_used: string; message: JarvisMessageItem }>("/api/jarvis/chat", {
+      method: "POST",
+      body: JSON.stringify({ message, session_id: sessionId || null }),
+    }),
+  executeJarvisAction: (payload: {
+    message_id?: number;
+    action_id?: string;
+    action_type: string;
+    payload: Record<string, unknown>;
+  }) =>
+    req<{
+      ok: boolean;
+      message: string;
+      mode?: string;
+      tel_url?: string;
+      whatsapp_url?: string;
+      phone?: string;
+      ics_url?: string;
+      google_calendar_url?: string;
+      meeting?: JarvisMeetingItem;
+    }>("/api/jarvis/actions/execute", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  jarvisSpeakBlob: async (text: string): Promise<Blob> => {
+    const token = getAuthToken();
+    const res = await fetch(`${API_BASE}/api/jarvis/speak`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ text }),
+    });
+    if (!res.ok) {
+      throw new ApiError("TTS unavailable", res.status);
+    }
+    return res.blob();
+  },
+  listJarvisMemories: () => req<{ memories: JarvisMemoryItem[] }>("/api/jarvis/memories"),
+  createJarvisMemory: (content: string, category = "standing_rule") =>
+    req<JarvisMemoryItem>("/api/jarvis/memories", {
+      method: "POST",
+      body: JSON.stringify({ content, category }),
+    }),
+  deleteJarvisMemory: (memoryId: number) =>
+    req<{ deleted: boolean; id: number }>(`/api/jarvis/memories/${memoryId}`, { method: "DELETE" }),
+  listJarvisMeetings: () => req<{ meetings: JarvisMeetingItem[] }>("/api/jarvis/meetings"),
+  cancelJarvisMeeting: (meetingId: number) =>
+    req<{ cancelled: boolean; id: number }>(`/api/jarvis/meetings/${meetingId}/cancel`, { method: "POST" }),
+  meetingIcsUrl: (meetingId: number) => `${API_BASE}/api/jarvis/meetings/${meetingId}/ics`,
 };

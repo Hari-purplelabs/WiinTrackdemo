@@ -204,6 +204,138 @@ def test_auth_rbac_dag_styles_vendors_and_analytics():
         ww_cp_id = detail["checkpoints"][1]["id"]
         assert client.post(f"/api/notifications/ask-reason/{ww_cp_id}", json={}, headers=priya_h).status_code == 403
 
+        # ------------------------------------------------------------------
+        # JARVIS CEO-ONLY EXECUTIVE AI ASSISTANT TESTS
+        # ------------------------------------------------------------------
+        # 1. Strictly CEO-only RBAC: Manager Priya & Merchandiser Ravi MUST get 403 Forbidden!
+        for non_ceo_h in (priya_h, merch_h):
+            assert client.get("/api/jarvis/radar", headers=non_ceo_h).status_code == 403
+            assert client.post("/api/jarvis/chat", json={"message": "Give me a brief"}, headers=non_ceo_h).status_code == 403
+            assert client.get("/api/jarvis/meetings", headers=non_ceo_h).status_code == 403
+            assert client.get("/api/jarvis/memories", headers=non_ceo_h).status_code == 403
+            assert client.post(
+                "/api/jarvis/actions/execute",
+                json={"action_type": "run_escalation_sweep", "payload": {}},
+                headers=non_ceo_h,
+            ).status_code == 403
+
+        # 2. Owner Zero-Token Proactive Radar flags shipment threats & delayed styles!
+        radar_res = client.get("/api/jarvis/radar", headers=owner_h)
+        assert radar_res.status_code == 200, radar_res.text
+        radar = radar_res.json()
+        assert radar["risk_count"] >= 1
+        assert len(radar["shipment_threats"]) >= 1
+        assert radar["quick_stats"]["active_styles"] >= 5
+
+        # 3. Owner Chat works gracefully even without live Gemini key + persists sessions
+        chat_res = client.post("/api/jarvis/chat", json={"message": "Give me a 30-second brief"}, headers=owner_h)
+        assert chat_res.status_code == 200, chat_res.text
+        chat_data = chat_res.json()
+        sess_id = chat_data["session_id"]
+        assert chat_data["message"]["role"] == "assistant"
+        assert len(chat_data["message"]["content"]) > 20
+        sess_list = client.get("/api/jarvis/sessions", headers=owner_h).json()["sessions"]
+        assert any(s["id"] == sess_id for s in sess_list)
+        sess_detail = client.get(f"/api/jarvis/sessions/{sess_id}", headers=owner_h).json()
+        assert len(sess_detail["messages"]) == 2
+        assert client.delete(f"/api/jarvis/sessions/{sess_id}", headers=owner_h).status_code == 200
+
+        # 4. Long-Term Executive Memory CRUD
+        mem_create = client.post(
+            "/api/jarvis/memories",
+            json={"category": "standing_rule", "content": "Always escalate Woolworth delays >24h directly to Karthik"},
+            headers=owner_h,
+        )
+        assert mem_create.status_code == 200, mem_create.text
+        mem_id = mem_create.json()["id"]
+        mems = client.get("/api/jarvis/memories", headers=owner_h).json()["memories"]
+        assert any(m["id"] == mem_id for m in mems)
+        assert client.delete(f"/api/jarvis/memories/{mem_id}", headers=owner_h).status_code == 200
+
+        # 5. Execute 1-Tap Meeting Scheduling -> Notifications + .ics Calendar + Auto 2h Reminder + Cancel
+        from datetime import datetime, timedelta, timezone
+        from app.database import SessionLocal as _TestSessionLocal
+        from app.services.jarvis_engine import send_due_meeting_reminders
+
+        priya_u = next(u for u in team if "Priya" in u["name"])
+        soon_iso = (datetime.now(timezone.utc) + timedelta(minutes=90)).isoformat()
+        mtg_exec = client.post(
+            "/api/jarvis/actions/execute",
+            json={
+                "action_type": "schedule_meeting",
+                "payload": {
+                    "title": "Urgent Woolworth & H&M Shipment Review",
+                    "scheduled_for_iso": soon_iso,
+                    "location": "CEO Conference Room",
+                    "agenda": "Unblock Woolworth Trims & H&M Strike-Off",
+                    "duration_minutes": 30,
+                    "reminder_hours_before": 2.0,
+                    "attendee_ids": [priya_u["id"], ravi["id"]],
+                    "related_style_ids": [first["id"]],
+                },
+            },
+            headers=owner_h,
+        )
+        assert mtg_exec.status_code == 200, mtg_exec.text
+        mtg_body = mtg_exec.json()
+        assert mtg_body["ok"] is True
+        mtg_id = mtg_body["meeting"]["id"]
+        assert "calendar.google.com" in mtg_body["google_calendar_url"]
+
+        # Verify downloadable .ics calendar file
+        ics_res = client.get(f"/api/jarvis/meetings/{mtg_id}/ics")
+        assert ics_res.status_code == 200
+        assert "BEGIN:VCALENDAR" in ics_res.text and "CEO Conference Room" in ics_res.text
+
+        # Verify scheduled meeting alert sent to attendees
+        logs_after_mtg = client.get("/api/notifications?limit=30", headers=owner_h).json()["logs"]
+        assert any(l["event_type"] == "meeting_scheduled" and l["recipient_id"] == priya_u["id"] for l in logs_after_mtg)
+
+        # Verify automatic pre-meeting reminder fires cleanly when within 2 hours!
+        _db = _TestSessionLocal()
+        try:
+            rem_sent = send_due_meeting_reminders(_db)
+            assert rem_sent >= 1
+        finally:
+            _db.close()
+        logs_after_rem = client.get("/api/notifications?limit=30", headers=owner_h).json()["logs"]
+        assert any(l["event_type"] == "meeting_reminder" and l["recipient_id"] == ravi["id"] for l in logs_after_rem)
+
+        # Cancel meeting & verify cancellation alert
+        cancel_res = client.post(f"/api/jarvis/meetings/{mtg_id}/cancel", headers=owner_h)
+        assert cancel_res.status_code == 200 and cancel_res.json()["cancelled"] is True
+
+        # 6. Execute 1-Tap Call Bridge & CEO Step Comment via Jarvis
+        call_exec = client.post(
+            "/api/jarvis/actions/execute",
+            json={
+                "action_type": "initiate_call",
+                "payload": {
+                    "target_kind": "user",
+                    "target_id": ravi["id"],
+                    "target_name": ravi["name"],
+                    "phone": ravi["phone"],
+                    "whatsapp": ravi["whatsapp_number"],
+                    "reason": "Woolworth Main Label & Trims 11d overdue",
+                    "style_id": first["id"],
+                },
+            },
+            headers=owner_h,
+        )
+        assert call_exec.status_code == 200 and call_exec.json()["ok"] is True
+        assert call_exec.json()["tel_url"].startswith("tel:")
+        assert "wa.me/" in call_exec.json()["whatsapp_url"]
+
+        comment_exec = client.post(
+            "/api/jarvis/actions/execute",
+            json={
+                "action_type": "add_step_comment",
+                "payload": {"checkpoint_id": ww_cp_id, "body": "CEO Jarvis Check: Escalate trims supplier today."},
+            },
+            headers=owner_h,
+        )
+        assert comment_exec.status_code == 200 and comment_exec.json()["ok"] is True
+
         # Verify Escalation Sweep generates human-readable durations (never raw '.0h' / '94.3h') and timely Due Soon alerts!
         sweep_res = client.post("/api/notifications/run-sweep", headers=owner_h)
         assert sweep_res.status_code == 200

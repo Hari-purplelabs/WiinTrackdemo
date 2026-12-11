@@ -322,6 +322,52 @@
     0 12px 28px rgba(220, 95, 48, 0.22);
 }
 
+/* Jarvis CEO Executive AI Orb & Liquid Glass Drawer */
+@keyframes jarvis-orb-ring {
+  0%, 100% {
+    box-shadow:
+      0 10px 30px -6px rgba(22, 21, 20, 0.34),
+      0 0 0 0 rgba(220, 95, 48, 0.42),
+      inset 0 1.5px 0 rgba(255, 255, 255, 0.38);
+  }
+  50% {
+    box-shadow:
+      0 14px 36px -6px rgba(220, 95, 48, 0.40),
+      0 0 0 8px rgba(220, 95, 48, 0),
+      inset 0 1.5px 0 rgba(255, 255, 255, 0.55);
+  }
+}
+
+.wt-jarvis-orb {
+  background:
+    radial-gradient(circle at 28% 24%, rgba(255, 219, 178, 0.35) 0%, transparent 45%),
+    radial-gradient(circle at 78% 76%, rgba(220, 95, 48, 0.55) 0%, transparent 55%),
+    linear-gradient(145deg, #221F1D 0%, #151413 62%, #2B1D16 100%);
+  border: 1px solid rgba(255, 232, 205, 0.28);
+  animation: jarvis-orb-ring 3.6s ease-in-out infinite;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), border-color 220ms ease;
+}
+.wt-jarvis-orb:hover {
+  transform: translateY(-2px) scale(1.03);
+  border-color: rgba(246, 188, 134, 0.62);
+}
+
+.wt-jarvis-drawer {
+  background: linear-gradient(
+    165deg,
+    rgba(255, 254, 251, 0.88) 0%,
+    rgba(249, 247, 242, 0.82) 52%,
+    rgba(255, 253, 249, 0.90) 100%
+  );
+  backdrop-filter: blur(36px) saturate(210%);
+  -webkit-backdrop-filter: blur(36px) saturate(210%);
+  border-left: 1px solid rgba(255, 255, 255, 0.92);
+  box-shadow:
+    -18px 0 56px -14px rgba(22, 21, 20, 0.22),
+    -1px 0 0 rgba(214, 208, 198, 0.65),
+    inset 1.5px 0 0 rgba(255, 255, 255, 0.95);
+}
+
 /* Soft scrollbar */
 ::-webkit-scrollbar {
   width: 7px;
