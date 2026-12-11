@@ -141,8 +141,18 @@ export interface StyleInputsReadiness {
   po: InputReadinessItem;
   pdm: InputReadinessItem;
   artwork: InputReadinessItem;
+  layout?: InputReadinessItem;
   main_label: InputReadinessItem;
   trims_details: InputReadinessItem;
+}
+
+export interface CheckpointRoundLogItem {
+  round: number;
+  event: "sent" | "commented" | "rev_sent" | "approved" | string;
+  label: string;
+  date: string;
+  raw_date?: string;
+  note?: string;
 }
 
 export interface CheckpointItem {
@@ -183,6 +193,7 @@ export interface CheckpointItem {
   completed_at: string | null;
   completed_by_name: string | null;
   revision_round: number;
+  round_log?: CheckpointRoundLogItem[];
   courier_awb: string;
   remarks: string;
   delay_reason_category: string;
@@ -264,6 +275,11 @@ export interface StyleItem {
     notes?: string;
   }>;
   revision_comments?: string[];
+  packaging_notes?: string;
+  shared_fabric_ref?: string;
+  requested_shipment_window?: string;
+  requested_extension_days?: number | null;
+  factory_schedule?: Record<string, string>;
   inputs_readiness?: StyleInputsReadiness;
   pending_inputs_count?: number;
   merchandising_handoff_ready?: boolean;
@@ -368,6 +384,11 @@ export interface PurchaseOrderItem {
     style_code: string;
     style_name: string;
     pdm_number?: string;
+    wgr?: string;
+    packaging_notes?: string;
+    shared_fabric_ref?: string;
+    requested_shipment_window?: string;
+    requested_extension_days?: number | null;
     licensor?: string;
     license_name?: string;
     fob_price?: number;

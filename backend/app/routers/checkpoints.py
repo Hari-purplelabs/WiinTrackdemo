@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session, selectinload
@@ -43,6 +44,27 @@ from app.services.sheet_sync import export_excel_in_background
 from app.services.storage import save_checkpoint_photo
 
 router = APIRouter(prefix="/api/checkpoints", tags=["checkpoints"])
+
+
+def _append_round_log(cp: Checkpoint, event: str, label: str, dt: datetime, note: str = "") -> None:
+    """Appends a structured chronological round entry (Sent / Commented / Rev Sent / Approved) for CEO tracker fidelity."""
+    try:
+        entries = json.loads(getattr(cp, "round_log_json", "[]") or "[]")
+        if not isinstance(entries, list):
+            entries = []
+    except Exception:
+        entries = []
+    entries.append(
+        {
+            "round": int(cp.revision_round or 1),
+            "event": event,
+            "label": label,
+            "date": dt.strftime("%Y-%m-%d"),
+            "raw_date": dt.strftime("%d/%m"),
+            "note": (note or "").strip()[:160],
+        }
+    )
+    cp.round_log_json = json.dumps(entries[-20:])
 
 
 def _validate_target_date_sanity(target_date: str | None, style: Style | None, po: PurchaseOrder | None) -> None:
@@ -224,8 +246,13 @@ def update_checkpoint(
         elif payload.status == "waiting_external":
             cp.clock_mode = "external"
             cp.external_wait_since = cp.external_wait_since or now
-            if cp.is_sample_stage and not cp.sent_at:
-                cp.sent_at = now
+            if cp.is_sample_stage:
+                if not cp.sent_at or old_status == "rejected":
+                    cp.sent_at = now
+                if old_status != "waiting_external":
+                    ev_key = "rev_sent" if (cp.revision_round or 1) > 1 else "sent"
+                    ev_lbl = "Rev Sent" if ev_key == "rev_sent" else "Sent"
+                    _append_round_log(cp, ev_key, ev_lbl, cp.sent_at or now, cp.remarks)
             if not cp.external_party:
                 cp.external_party = "Testing Lab" if cp.stage_key == "testing_sample" else (po.buyer_name if po else "Buyer")
         elif payload.status == "not_applicable":
@@ -238,6 +265,8 @@ def update_checkpoint(
             cp.completed_at = now
             cp.completed_by_id = actor_id
             cp.clock_mode = "internal"
+            if cp.is_sample_stage and old_status != "approved":
+                _append_round_log(cp, "approved", "Approved", now, cp.remarks)
 
     assignee_id = (style.assigned_merchandiser_id if style else None) or (po.assigned_merchandiser_id if po else None)
     _, orig_merch = resolve_effective_assignee(db, assignee_id)
@@ -346,6 +375,10 @@ async def upload_checkpoint_photo(
             cp.external_wait_since = now
             if cp.is_sample_stage:
                 cp.sent_at = now
+                if old_status != "waiting_external":
+                    ev_key = "rev_sent" if (cp.revision_round or 1) > 1 else "sent"
+                    ev_lbl = "Rev Sent" if ev_key == "rev_sent" else "Sent"
+                    _append_round_log(cp, ev_key, ev_lbl, now, caption)
             if not cp.external_party:
                 cp.external_party = "Testing Lab" if cp.stage_key == "testing_sample" else (po.buyer_name if po else "Buyer")
         elif mark_status in ("submitted", "approved"):
@@ -354,6 +387,8 @@ async def upload_checkpoint_photo(
             cp.completed_at = now
             cp.completed_by_id = actor_id
             cp.clock_mode = "internal"
+            if cp.is_sample_stage and old_status != "approved":
+                _append_round_log(cp, "approved", "Approved", now, caption)
 
     db.add(
         CheckpointHistory(
@@ -615,6 +650,8 @@ def reject_and_loop_checkpoint(
     if cp.style_id:
         ensure_style_access(db, current_user, cp.style_id)
     old_status = cp.status
+    now_rej = datetime.now(timezone.utc)
+    _append_round_log(cp, "commented", "Commented", now_rej, payload.reason)
     cp.status = "rejected"
     cp.revision_round += 1
     cp.clock_mode = "internal"

@@ -11,8 +11,10 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Edit3,
   ExternalLink,
   Eye,
+  Factory,
   FileText,
   FileUp,
   Lock,
@@ -22,6 +24,7 @@ import {
   MessageSquare,
   Mic,
   Navigation,
+  Package,
   Palette,
   Phone,
   Pin,
@@ -182,6 +185,24 @@ export default function StyleDetailView({
   // Interactive Original Tech Pack / Artwork PDF Page Verification Viewer
   const [pdfViewerPage, setPdfViewerPage] = useState<number | null>(null);
 
+  // Multi-Table Measurement Spec Chart active tab (e.g. K005_T-shirt_Regular vs S003_shorts_Regular)
+  const [selectedSpecChart, setSelectedSpecChart] = useState<string>("");
+
+  // Packaging (Wiinvel Notes) / Shipment Extension inline editor
+  const [editingMetaOpen, setEditingMetaOpen] = useState(false);
+  const [packDraft, setPackDraft] = useState("");
+  const [sharedFabDraft, setSharedFabDraft] = useState("");
+  const [reqWinDraft, setReqWinDraft] = useState("");
+  const [reqDaysDraft, setReqDaysDraft] = useState("");
+  const [wgrDraft, setWgrDraft] = useState("");
+  const [savingMeta, setSavingMeta] = useState(false);
+
+  // Optional Collapsible Factory Production Schedule (Cols V–AE from CEO's sheet: Fabric In-House -> PCD -> ETD)
+  const [showFactorySchedule, setShowFactorySchedule] = useState(false);
+  const [editingFactorySched, setEditingFactorySched] = useState(false);
+  const [factorySchedDraft, setFactorySchedDraft] = useState<Record<string, string>>({});
+  const [savingFactorySched, setSavingFactorySched] = useState(false);
+
   const openPdfPage = (pageNum?: number) => {
     if (!style?.has_stored_pdf) return;
     const defaultPage = (style.style_pdf_pages && style.style_pdf_pages[0]) || 1;
@@ -208,6 +229,20 @@ export default function StyleDetailView({
     try {
       const data = await api.getStyle(styleId);
       setStyle(data);
+      setPackDraft(data.packaging_notes || "");
+      setSharedFabDraft(data.shared_fabric_ref || "");
+      setReqWinDraft(data.requested_shipment_window || "");
+      setReqDaysDraft(data.requested_extension_days != null ? String(data.requested_extension_days) : "");
+      setWgrDraft(data.wgr || "");
+      setFactorySchedDraft(data.factory_schedule || {});
+      const chartNames = Array.from(
+        new Set((data.size_spec_chart || []).map((r) => String(r.chart_name || "").trim()).filter(Boolean))
+      );
+      if (chartNames.length > 0) {
+        setSelectedSpecChart((prev) => (prev && chartNames.includes(prev) ? prev : chartNames[0]));
+      } else {
+        setSelectedSpecChart("");
+      }
       const initDraft: Record<string, string> = {};
       const initNa: string[] = [];
       for (const c of data.checkpoints || []) {
@@ -345,7 +380,7 @@ export default function StyleDetailView({
     onRefreshParent();
   };
 
-  const handleCycleInputStatus = async (key: "po" | "pdm" | "artwork" | "main_label" | "trims_details") => {
+  const handleCycleInputStatus = async (key: "po" | "pdm" | "artwork" | "layout" | "main_label" | "trims_details") => {
     const curr = style.inputs_readiness?.[key] || { status: "recd", note: "" };
     const order = key === "po" ? ["recd", "pending", "test_copy"] : ["recd", "pending", "na"];
     const nextStatus = order[(order.indexOf(curr.status) + 1) % order.length];
@@ -353,6 +388,47 @@ export default function StyleDetailView({
     flash("ok", `Updated ${key.replace("_", " ").toUpperCase()} status to ${nextStatus.replace("_", " ").toUpperCase()}.`);
     await load();
     onRefreshParent();
+  };
+
+  const handleSavePackagingMeta = async () => {
+    setSavingMeta(true);
+    try {
+      const parsedDays = reqDaysDraft.trim() !== "" ? parseInt(reqDaysDraft.trim(), 10) : null;
+      await api.updateStyle(style.id, {
+        wgr: wgrDraft.trim(),
+        packaging_notes: packDraft.trim(),
+        shared_fabric_ref: sharedFabDraft.trim(),
+        requested_shipment_window: reqWinDraft.trim(),
+        requested_extension_days: Number.isFinite(parsedDays as number) ? parsedDays : null,
+        actor_id: actorId,
+      });
+      setEditingMetaOpen(false);
+      flash("ok", "Saved packaging, shared fabric & extension details.");
+      await load();
+      onRefreshParent();
+    } catch (e) {
+      flash("err", String(e).replace(/^ApiError:\s*|^Error:\s*/i, ""));
+    } finally {
+      setSavingMeta(false);
+    }
+  };
+
+  const handleSaveFactorySchedule = async () => {
+    setSavingFactorySched(true);
+    try {
+      await api.updateStyle(style.id, {
+        factory_schedule: factorySchedDraft,
+        actor_id: actorId,
+      });
+      setEditingFactorySched(false);
+      flash("ok", "Saved optional factory production schedule.");
+      await load();
+      onRefreshParent();
+    } catch (e) {
+      flash("err", String(e).replace(/^ApiError:\s*|^Error:\s*/i, ""));
+    } finally {
+      setSavingFactorySched(false);
+    }
   };
 
   const handleSaveInputNote = async (key: string) => {
@@ -1452,10 +1528,21 @@ export default function StyleDetailView({
             )}
           </div>
 
-          {/* Extracted Garment Measurement Spec Chart (Size Spec POM Table) */}
+          {/* Extracted Garment Measurement Spec Chart (Supports Multiple Spec Tables e.g. Top + Shorts or Rib + S/J!) */}
           {(style.size_spec_chart || []).length > 0 && (() => {
-            const rows = style.size_spec_chart || [];
-            const reserved = new Set(["code", "measurement", "point", "tolerance"]);
+            const allRows = style.size_spec_chart || [];
+            const chartGroups = Array.from(
+              new Set(allRows.map((r) => String(r.chart_name || "").trim()).filter(Boolean))
+            );
+            const activeChart =
+              chartGroups.length > 1 && selectedSpecChart && chartGroups.includes(selectedSpecChart)
+                ? selectedSpecChart
+                : chartGroups[0] || "";
+            const rows =
+              chartGroups.length > 1 && activeChart
+                ? allRows.filter((r) => String(r.chart_name || "").trim() === activeChart)
+                : allRows;
+            const reserved = new Set(["chart_name", "code", "measurement", "point", "tolerance"]);
             const sizeCols: string[] = [];
             for (const row of rows) {
               for (const k of Object.keys(row)) {
@@ -1469,7 +1556,8 @@ export default function StyleDetailView({
                 <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
                   <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#2F2D2A]">
                     <Ruler className="h-3.5 w-3.5 text-[#DC5F30]" />
-                    Garment Measurement Spec Chart ({rows.length} points)
+                    Garment Measurement Spec Chart ({rows.length} points
+                    {chartGroups.length > 1 ? ` · ${chartGroups.length} tables` : ""})
                   </div>
                   {style.has_stored_pdf && (
                     <button
@@ -1481,6 +1569,28 @@ export default function StyleDetailView({
                     </button>
                   )}
                 </div>
+                {chartGroups.length > 1 && (
+                  <div className="mb-3 flex flex-wrap gap-1.5">
+                    {chartGroups.map((cn) => {
+                      const cnt = allRows.filter((r) => String(r.chart_name || "").trim() === cn).length;
+                      const isSel = cn === activeChart;
+                      return (
+                        <button
+                          key={cn}
+                          type="button"
+                          onClick={() => setSelectedSpecChart(cn)}
+                          className={`rounded-full px-3 py-1 text-[11px] font-semibold transition ${
+                            isSel
+                              ? "bg-[#161514] text-white shadow-sm"
+                              : "border border-[#E4DFD5] bg-white text-[#57534E] hover:border-[#DC5F30]/60 hover:text-[#161514]"
+                          }`}
+                        >
+                          {cn} <span className={isSel ? "text-white/75" : "text-[#8A857C]"}>({cnt})</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
                 <div className="overflow-x-auto rounded-xl border border-[#ECEAE4] bg-white">
                   <table className="w-full text-left text-xs">
                     <thead>
@@ -1516,6 +1626,122 @@ export default function StyleDetailView({
           })()}
         </section>
       )}
+
+      {/* Wiinvel Packaging Spec, WGR, Shared Fabric Ref & Buyer Shipment Extension Bar */}
+      <section className="wt-card p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Package className="h-4 w-4 text-[#DC5F30]" />
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-[#57534E]">
+              Packaging (Wiinvel Notes), WGR &amp; Buyer Shipment Extension
+            </h2>
+            {style.requested_extension_days != null && style.requested_extension_days > 0 && (
+              <span className="rounded-full bg-[#FBF1F0] px-2.5 py-0.5 text-[11px] font-semibold text-[#9E4742]">
+                +{style.requested_extension_days}d Extension Requested
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setEditingMetaOpen((v) => !v)}
+            className="inline-flex items-center gap-1 rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#57534E] hover:border-[#DC5F30]/60 hover:text-[#161514]"
+          >
+            <Edit3 className="h-3 w-3" /> {editingMetaOpen ? "Cancel" : "Edit Notes / Extension"}
+          </button>
+        </div>
+
+        {editingMetaOpen ? (
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+            <div>
+              <label className="font-semibold text-[#57534E]">WGR / Merch Group</label>
+              <input
+                value={wgrDraft}
+                onChange={(e) => setWgrDraft(e.target.value)}
+                placeholder="e.g. 756 / Intake 4"
+                className="mt-1 w-full rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1.5"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="font-semibold text-[#57534E]">Wiinvel / Packaging Notes</label>
+              <input
+                value={packDraft}
+                onChange={(e) => setPackDraft(e.target.value)}
+                placeholder="e.g. HEADER CARD 2 PCS PACK. EACH PACK HAS 1XAOP & 1XSOLID"
+                className="mt-1 w-full rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1.5"
+              />
+            </div>
+            <div>
+              <label className="font-semibold text-[#57534E]">Shared Fabric / AOP Ref</label>
+              <input
+                value={sharedFabDraft}
+                onChange={(e) => setSharedFabDraft(e.target.value)}
+                placeholder="e.g. Same fabric & AOP as order 43914500"
+                className="mt-1 w-full rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1.5"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="font-semibold text-[#57534E]">Requested Shipment Window</label>
+              <input
+                value={reqWinDraft}
+                onChange={(e) => setReqWinDraft(e.target.value)}
+                placeholder="e.g. 29-10-26 TO 11-11-26"
+                className="mt-1 w-full rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1.5"
+              />
+            </div>
+            <div>
+              <label className="font-semibold text-[#57534E]">Requested Days (+ vs PO Del)</label>
+              <input
+                type="number"
+                value={reqDaysDraft}
+                onChange={(e) => setReqDaysDraft(e.target.value)}
+                placeholder="e.g. 59"
+                className="mt-1 w-full rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1.5 tabular-nums"
+              />
+            </div>
+            <div className="flex items-end">
+              <button
+                type="button"
+                disabled={savingMeta}
+                onClick={handleSavePackagingMeta}
+                className="w-full rounded-lg bg-[#161514] px-3 py-2 text-xs font-semibold text-white hover:bg-[#2F2D2A] disabled:opacity-50"
+              >
+                {savingMeta ? "Saving..." : "Save Packaging & Extension"}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+            <div className="rounded-xl border border-[#ECEAE4] bg-[#FAF9F6] px-3 py-2.5">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8A857C]">WGR / Intake</div>
+              <div className="mt-0.5 font-semibold text-[#161514]">{style.wgr || "—"}</div>
+            </div>
+            <div className="rounded-xl border border-[#ECEAE4] bg-[#FAF9F6] px-3 py-2.5 sm:col-span-2">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8A857C]">Wiinvel / Packing Instructions</div>
+              <div className="mt-0.5 font-medium text-[#161514]">
+                {style.packaging_notes || style.packing_and_label_notes || "No packaging notes yet"}
+              </div>
+              {style.shared_fabric_ref && (
+                <div className="mt-1 inline-flex items-center gap-1 rounded-md bg-[#EEF2FF] px-2 py-0.5 text-[10px] font-semibold text-[#3730A3]">
+                  Shared Fabric / AOP: {style.shared_fabric_ref}
+                </div>
+              )}
+            </div>
+            <div className="rounded-xl border border-[#ECEAE4] bg-[#FAF9F6] px-3 py-2.5">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8A857C]">Requested Ship Window</div>
+              <div className="mt-0.5 font-semibold text-[#161514]">
+                {style.requested_shipment_window || "On PO schedule"}
+              </div>
+              {style.requested_extension_days != null && (
+                <div className="mt-0.5 text-[11px] font-medium text-[#9E4742]">
+                  {style.requested_extension_days > 0
+                    ? `+${style.requested_extension_days} days past PO delivery`
+                    : `${style.requested_extension_days} days vs PO delivery`}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
 
       {/* Merchandising Handoff Banner when Test Sample is Sent -> Ready for Mass Production */}
       {style.merchandising_handoff_ready && style.status !== "cleared_for_mass_prod" && (
@@ -1558,17 +1784,18 @@ export default function StyleDetailView({
               </span>
             ) : (
               <span className="rounded-full bg-[#EDF3EE] px-2.5 py-0.5 text-xs font-semibold text-[#3F6951]">
-                All 5 buyer inputs received
+                All 6 buyer inputs received
               </span>
             )}
           </div>
 
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
             {(
               [
                 ["po", "PO"],
                 ["pdm", "PDM (Tech Pack)"],
                 ["artwork", "Artwork"],
+                ["layout", "Lay-out (Pack/Tag)"],
                 ["main_label", "Main Label"],
                 ["trims_details", "Trims Details"],
               ] as const
@@ -1699,6 +1926,25 @@ export default function StyleDetailView({
                       })()}
                     </div>
                     {cp.remarks && <p className="mt-1.5 text-sm text-[#57534E]">{cp.remarks}</p>}
+                    {(cp.round_log || []).length > 0 && (
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                        {(cp.round_log || []).map((rl, rli) => (
+                          <span
+                            key={rli}
+                            title={rl.note || `${rl.label} on ${rl.date}`}
+                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                              rl.event === "approved"
+                                ? "bg-[#EDF3EE] text-[#2E5E42]"
+                                : rl.event === "commented"
+                                ? "bg-[#FBF1F0] text-[#9E4742]"
+                                : "bg-[#EEF2FF] text-[#3730A3]"
+                            }`}
+                          >
+                            R{rl.round} · {rl.label} {rl.raw_date || (rl.date ? rl.date.slice(5) : "")}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     {cp.delay_reason_category && (
                       <p className="mt-2 rounded-lg bg-[#FBF1EC] px-3 py-2 text-xs text-[#9A3412]">
                         <strong>Delay reason ({cp.delay_reason_category}):</strong> {cp.delay_reason_note}
@@ -2201,6 +2447,24 @@ export default function StyleDetailView({
                             </button>
                           )}
                         </div>
+                        {(cp.round_log || []).length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                            {(cp.round_log || []).map((rl, rli) => (
+                              <span
+                                key={rli}
+                                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                  rl.event === "approved"
+                                    ? "bg-[#EDF3EE] text-[#2E5E42]"
+                                    : rl.event === "commented"
+                                    ? "bg-[#FBF1F0] text-[#9E4742]"
+                                    : "bg-[#EEF2FF] text-[#3730A3]"
+                                }`}
+                              >
+                                R{rl.round} · {rl.label} {rl.raw_date || (rl.date ? rl.date.slice(5) : "")}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                         {(cp.colorways || []).length > 0 && (
                           <div className="flex flex-wrap gap-1.5 pt-1">
                             {(cp.colorways || []).map((cw) => (
@@ -2275,6 +2539,97 @@ export default function StyleDetailView({
           </div>
         </section>
       )}
+
+      {/* Optional Collapsible Factory Production Schedule (Post-Merchandising Cols V–AE from CEO Sheet) */}
+      <section className="rounded-2xl border border-[#DCE3EC] bg-white">
+        <button
+          type="button"
+          onClick={() => setShowFactorySchedule(!showFactorySchedule)}
+          className="flex w-full items-center justify-between px-6 py-4 text-left"
+        >
+          <div className="flex items-center gap-2.5">
+            <Factory className="h-4 w-4 text-[#475569]" />
+            <div>
+              <h2 className="font-serif text-base font-semibold text-[#141413]">
+                Factory Production Schedule <span className="font-sans text-xs font-normal text-[#64748B]">(Optional · Post-Merchandising Reference)</span>
+              </h2>
+              <p className="text-xs text-[#6B6860]">
+                Fabric In-House Plan → Fabric Inspection → Size Set → PCD → Printing/Emb → Sewing → Finishing → Final Inspection → ETD
+                {Object.keys(style.factory_schedule || {}).length > 0 && (
+                  <span className="ml-2 font-semibold text-[#334155]">
+                    · {Object.keys(style.factory_schedule || {}).length} milestone(s) filled
+                  </span>
+                )}
+              </p>
+            </div>
+          </div>
+          {showFactorySchedule ? <ChevronUp className="h-4 w-4 text-[#6B6860]" /> : <ChevronDown className="h-4 w-4 text-[#6B6860]" />}
+        </button>
+
+        {showFactorySchedule && (
+          <div className="space-y-3 border-t border-[#E8EDF3] px-6 py-5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] text-[#64748B]">
+                Kept separate from your core Pre-Production Merchandising steps (PO → Test Sample) and synced directly with the CEO Master Excel Export.
+              </span>
+              <button
+                type="button"
+                onClick={() => setEditingFactorySched((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#334155] hover:bg-[#F8FAFC]"
+              >
+                <Edit3 className="h-3 w-3" /> {editingFactorySched ? "Cancel" : "Edit Dates"}
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+              {(
+                [
+                  ["fabric_inhouse_plan", "Fabric In-House Plan"],
+                  ["fabric_inspection", "Fabric Inspection"],
+                  ["sizeset", "Size Set"],
+                  ["pcd", "PCD (Cut Date)"],
+                  ["printing_embroidery", "Printing / Embroidery"],
+                  ["hand_emb_stone", "Hand Emb / Stone"],
+                  ["sewing", "Sewing"],
+                  ["finishing", "Finishing"],
+                  ["final_inspection", "Final Inspection"],
+                  ["etd", "ETD"],
+                ] as const
+              ).map(([k, lbl]) => {
+                const val = (editingFactorySched ? factorySchedDraft[k] : style.factory_schedule?.[k]) || "";
+                return (
+                  <div key={k} className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-[#64748B]">{lbl}</div>
+                    {editingFactorySched ? (
+                      <input
+                        value={val}
+                        onChange={(e) => setFactorySchedDraft((prev) => ({ ...prev, [k]: e.target.value }))}
+                        placeholder="YYYY-MM-DD or N/A"
+                        className="mt-1.5 w-full rounded-lg border border-[#CBD5E1] bg-white px-2 py-1 text-xs font-medium text-[#0F172A]"
+                      />
+                    ) : (
+                      <div className={`mt-1 text-sm font-semibold tabular-nums ${val === "N/A" ? "text-[#94A3B8]" : "text-[#0F172A]"}`}>
+                        {val || "—"}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            {editingFactorySched && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  disabled={savingFactorySched}
+                  onClick={handleSaveFactorySchedule}
+                  className="rounded-xl bg-[#1E293B] px-4 py-2 text-xs font-semibold text-white hover:bg-[#334155] disabled:opacity-50"
+                >
+                  {savingFactorySched ? "Saving..." : "Save Factory Schedule"}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
 
       {/* Collapsible Order Specs, Split Shipments & Buyer Rules */}
       <section className="rounded-2xl border border-[#E6E2D8] bg-white">

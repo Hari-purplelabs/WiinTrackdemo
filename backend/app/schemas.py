@@ -89,6 +89,11 @@ class StyleCreate(BaseModel):
     spec_status: str = "complete"
     inputs_readiness: Optional[Dict[str, Any]] = None
     fabric_description: str = ""
+    packaging_notes: str = ""
+    shared_fabric_ref: str = ""
+    requested_shipment_window: str = ""
+    requested_extension_days: Optional[int] = None
+    factory_schedule: Optional[Dict[str, str]] = None
     colors: List[str] = Field(default_factory=list)
     sizes: List[str] = Field(default_factory=list)
     total_pieces: int = 0
@@ -117,6 +122,11 @@ class StyleUpdate(BaseModel):
     is_rfq: Optional[bool] = None
     spec_status: Optional[str] = None
     inputs_readiness: Optional[Dict[str, Any]] = None
+    packaging_notes: Optional[str] = None
+    shared_fabric_ref: Optional[str] = None
+    requested_shipment_window: Optional[str] = None
+    requested_extension_days: Optional[int] = None
+    factory_schedule: Optional[Dict[str, str]] = None
     actor_id: Optional[int] = None
     note: str = ""
 

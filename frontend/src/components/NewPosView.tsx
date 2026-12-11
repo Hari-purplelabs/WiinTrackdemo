@@ -60,7 +60,7 @@ const PHASE_SPEC = [
     tracks: [
       {
         label: "Track A · Initial Sampling & Approvals (Sent / App)",
-        keys: ["fit_sample", "strike_off", "lab_dip", "trims_labels", "embroidery_approval", "washing_approval"],
+        keys: ["fit_sample", "lab_dip", "artwork_cad", "strike_off", "trims_labels", "embroidery_approval", "washing_approval"],
       },
       {
         label: "Track B · Bulk Fabric Prep (Up to Fabric In-House)",
@@ -82,15 +82,16 @@ const PHASE_SPEC = [
     title: "Final Merchandising Samples (Handoff to Mass Production)",
     subtitle: "Unlocks after PPS approval — ends cleanly at Test Sample Sent / Approved before mass production begins",
     layout: "single" as const,
-    tracks: [{ label: "", keys: ["photo_sample", "ship_sample", "testing_sample", "nominated_lab_docs"] }],
+    tracks: [{ label: "", keys: ["sizeset", "photo_sample", "ship_sample", "testing_sample", "nominated_lab_docs"] }],
   },
 ];
 
 const STAGE_DEPENDENCY_HINT: Record<string, string> = {
   sales_confirmation: "Starts on PO approval",
   fit_sample: "Day 1 · Stitched base garment (fit check)",
-  strike_off: "Day 1 · Print trial on fabric swatch",
   lab_dip: "Day 1 · Dyed shade swatches (mark N/A for White)",
+  artwork_cad: "Day 1 · Print / AOP CAD grading & placement sign-off",
+  strike_off: "Day 1 · Print trial on fabric swatch",
   trims_labels: "Day 1 · Main label, care label & trims",
   embroidery_approval: "Day 1 · Embroidery / rhinestone swatch",
   washing_approval: "Day 1 · Acid / enzyme wash swatch",
@@ -99,6 +100,7 @@ const STAGE_DEPENDENCY_HINT: Record<string, string> = {
   dyeing_complete: "After Knitting + Lab Dips approved",
   fabric_inhouse: "After Dyeing Complete",
   pp_sample: "Needs Phase 2 sampling + Fabric In-House",
+  sizeset: "After PP Sample · Full-size grading set before cutting",
   photo_sample: "After PP Sample · Buyer e-commerce photo size",
   ship_sample: "After PP Sample (PPS)",
   testing_sample: "After PPS · Final merchandising gate",
@@ -115,7 +117,8 @@ const ENGINE_BADGE_MAP: Record<string, { label: string; isAi: boolean }> = {
   deterministic_kik_pdm_v1: { label: "KiK PDM Parser · No AI", isAi: false },
   deterministic_woolworth_artwork_v1: { label: "Woolworth Artwork Parser · No AI", isAi: false },
   deterministic_waveplm_multistyle_v1: { label: "WavePLM Multi-Style Parser · No AI", isAi: false },
-  deterministic_lpp_sinsay_techpack_v1: { label: "Sinsay Tech Pack Parser · No AI", isAi: false },
+  deterministic_lpp_sinsay_techpack_v1: { label: "LPP / Sinsay Tech Pack Parser · No AI", isAi: false },
+  deterministic_ceo_excel_tracker_v1: { label: "CEO Excel Tracker Importer · No AI", isAi: false },
   universal_parser_v2: { label: "Offline Universal Parser · No AI", isAi: false },
   scanned_needs_ocr: { label: "Scanned PDF · Manual / Vision OCR", isAi: false },
 };
@@ -154,6 +157,9 @@ function dedupePoCheckpoints(checkpoints: CheckpointItem[]): CheckpointItem[] {
 }
 
 function getDocTypeBadge(po: PurchaseOrderItem): { label: string; cls: string; category: "po" | "tech_pack" } {
+  if (po.document_type === "tracker_sheet") {
+    return { label: "CEO EXCEL TRACKER", cls: "border border-[#99D5C9] bg-[#EBF7F4] text-[#17594A]", category: "po" };
+  }
   if (po.document_type === "tech_pack") {
     return { label: "TECH PACK", cls: "border border-[#C7D2FE] bg-[#EEF2FF] text-[#3730A3]", category: "tech_pack" };
   }
@@ -574,9 +580,9 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
       {/* Header + Compact Upload Action */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-[26px] font-semibold tracking-[-0.025em] text-[#161514]">PO &amp; Tech Pack Intake</h1>
+          <h1 className="text-[26px] font-semibold tracking-[-0.025em] text-[#161514]">PO, Tech Pack &amp; Tracker Intake</h1>
           <p className="mt-0.5 text-xs text-[#8C8880]">
-            Upload buyer POs, KiK PDMs (RfQ or ERP), Woolworth Artwork sheets, WavePLM bundles, or Sinsay Tech Packs — verify in 3 steps.
+            Upload buyer POs, Tech Packs (LPP/Sinsay, KiK PDM, WavePLM), Woolworth Artwork sheets, or your CEO Excel Tracker (.xlsx) with embedded garment photos.
           </p>
         </div>
 
@@ -598,7 +604,7 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
           </button>
           <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-gradient-to-b from-[#EE7845] to-[#CE5224] px-4 py-2 text-xs font-semibold text-white shadow-[0_4px_12px_rgba(220,95,48,0.26)] transition hover:brightness-105">
             <FileUp className="h-4 w-4" />
-            {uploading ? "Extracting..." : "Upload PO / Tech Pack"}
+            {uploading ? "Extracting..." : "Upload PO / Tech Pack / Excel"}
             <input
               type="file"
               accept=".pdf,.xlsx,.xlsm,.csv"
@@ -746,10 +752,20 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                       </div>
                       <span
                         className={`shrink-0 rounded-full px-2 py-0.5 font-semibold ${
-                          po.all_math_passed ? "bg-[#EDF3EE] text-[#3F6951]" : "bg-[#FBF1F0] text-[#9E4742]"
+                          po.document_type === "tech_pack" || po.document_type === "artwork_pack"
+                            ? "bg-[#EEF2FF] text-[#3730A3]"
+                            : po.all_math_passed
+                            ? "bg-[#EDF3EE] text-[#3F6951]"
+                            : "bg-[#FBF1F0] text-[#9E4742]"
                         }`}
                       >
-                        {po.all_math_passed ? "Checks OK" : "Review"}
+                        {po.document_type === "tech_pack"
+                          ? "Tech Pack · PO Pending"
+                          : po.document_type === "artwork_pack"
+                          ? "Artwork Ready"
+                          : po.all_math_passed
+                          ? "Checks OK"
+                          : "Review"}
                       </span>
                     </div>
                     <div className="mt-1.5 truncate font-serif text-base font-semibold text-[#141413]">{po.style_name}</div>
@@ -940,6 +956,34 @@ export default function NewPosView({ pendingOrders, users, ownerId, isOwner = tr
                       </div>
                     </div>
                   </div>
+
+                  {/* Commercial Terms Strip (Payment Terms · Port of Loading · Forwarder · Avg FOB · PO Date) */}
+                  {(activePo.payment_terms || activePo.port_of_loading || activePo.forwarder || activePo.order_date || (d.pieces > 0 && d.value > 0)) && (
+                    <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-[#ECEAE4] bg-white/80 px-4 py-3 text-xs sm:grid-cols-5">
+                      <div>
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8C8880]">Payment Terms</div>
+                        <div className="mt-0.5 font-medium text-[#161514]">{activePo.payment_terms || "—"}</div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8C8880]">Port of Loading</div>
+                        <div className="mt-0.5 font-medium text-[#161514]">{activePo.port_of_loading || "—"}</div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8C8880]">Forwarder</div>
+                        <div className="mt-0.5 font-medium text-[#161514]">{activePo.forwarder || "—"}</div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8C8880]">Avg Unit FOB</div>
+                        <div className="mt-0.5 font-semibold tabular-nums text-[#161514]">
+                          {d.pieces > 0 && d.value > 0 ? formatMoney(d.value / d.pieces, d.currency) : "—"}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8C8880]">Order / Doc Date</div>
+                        <div className="mt-0.5 font-medium tabular-nums text-[#161514]">{activePo.order_date || "—"}</div>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Visual Extracted Styles Preview Grid — Clickable to Inspect Full Specs Before Approval! */}
                   {stylesPreview.length > 0 && (

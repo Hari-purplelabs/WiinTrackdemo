@@ -17,6 +17,7 @@ Architecture:
 from __future__ import annotations
 
 import base64
+import difflib
 import json
 import re
 import uuid
@@ -252,21 +253,109 @@ def _resolve_style(db: Session, query: str) -> Optional[Style]:
     return None
 
 
-def _resolve_user(users: List[User], name_query: str, role_filter: Optional[str] = None) -> Optional[User]:
-    ql = (name_query or "").strip().lower()
+def _collapse_spelled_letters(raw: str) -> str:
+    """Collapses spelled-out letter sequences like 'K-A-R-T-H-I-K' or 'S U B R A M A N I A N' into 'karthik' / 'subramanian'."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    # Replace runs of 3+ single letters separated by spaces, hyphens, or dots (e.g. 'P. R. I. Y. A' or 'k-a-v-i-t-h-a')
+    def _join_run(m: re.Match) -> str:
+        return re.sub(r"[\s\-.]+", "", m.group(0))
+
+    return re.sub(r"\b(?:[A-Za-z][\s\-.]+){2,}[A-Za-z]\b", _join_run, s)
+
+
+def _phonetic_norm(raw: str) -> str:
+    """Phonetic / South-Indian transliteration normalizer for resilient voice & spelling matches."""
+    s = re.sub(r"[^a-z]", "", _collapse_spelled_letters(raw).lower())
+    if not s:
+        return ""
+    for src, dst in (
+        ("ph", "f"),
+        ("th", "t"),
+        ("dh", "d"),
+        ("bh", "b"),
+        ("gh", "g"),
+        ("kh", "k"),
+        ("sh", "s"),
+        ("ch", "c"),
+        ("zh", "l"),
+        ("ee", "i"),
+        ("oo", "u"),
+        ("aa", "a"),
+        ("w", "v"),
+        ("y", "i"),
+    ):
+        s = s.replace(src, dst)
+    # Collapse repeated adjacent consonants/vowels (e.g. 'priyyadarshini' -> 'priiadarsini', 'karthikk' -> 'kartik')
+    s = re.sub(r"(.)\1+", r"\1", s)
+    return s
+
+
+def _resolve_user(
+    users: List[User],
+    name_query: str,
+    role_filter: Optional[str] = None,
+    include_inactive: bool = False,
+) -> Optional[User]:
+    raw_q = _collapse_spelled_letters(name_query or "").strip()
+    ql = raw_q.lower()
     if not ql:
         return None
-    pool = [u for u in users if u.active and (not role_filter or u.role == role_filter)]
+    pool = [
+        u
+        for u in users
+        if (include_inactive or u.active) and (not role_filter or u.role == role_filter)
+    ]
+    if not pool:
+        return None
+
+    # 1. Exact name or email match
     for u in pool:
         if u.name.lower() == ql or u.email.lower() == ql:
             return u
+
+    # 2. Direct substring or space-stripped match (e.g. 'Priyadarshini' <-> 'Priya Dharshini')
+    ql_compact = re.sub(r"[^a-z0-9]", "", ql)
     for u in pool:
-        if ql in u.name.lower():
+        ul = u.name.lower()
+        ul_compact = re.sub(r"[^a-z0-9]", "", ul)
+        if ql in ul or (len(ql_compact) >= 3 and (ql_compact == ul_compact or ql_compact in ul_compact)):
             return u
+
+    # 3. Phonetic / transliteration exact or prefix match
+    q_phon = _phonetic_norm(raw_q)
+    if len(q_phon) >= 3:
+        for u in pool:
+            u_phon = _phonetic_norm(u.name)
+            u_tok_phons = [_phonetic_norm(t) for t in u.name.split() if len(t) >= 2]
+            if q_phon == u_phon or q_phon in u_tok_phons or (len(q_phon) >= 4 and (q_phon in u_phon or u_phon in q_phon)):
+                return u
+
+    # 4. First-token match
     tok = ql.split()[0]
+    if len(tok) >= 3:
+        for u in pool:
+            if tok in u.name.lower():
+                return u
+
+    # 5. Fuzzy SequenceMatcher on both raw compact & phonetic normalized names (handles complicated/misspelled names!)
+    best_user: Optional[User] = None
+    best_score = 0.0
     for u in pool:
-        if tok and tok in u.name.lower():
-            return u
+        u_compact = re.sub(r"[^a-z0-9]", "", u.name.lower())
+        u_phon = _phonetic_norm(u.name)
+        candidates = [u_compact] + [re.sub(r"[^a-z0-9]", "", t.lower()) for t in u.name.split() if len(t) >= 3]
+        phon_cands = [u_phon] + [_phonetic_norm(t) for t in u.name.split() if len(t) >= 3]
+        s1 = max((difflib.SequenceMatcher(None, ql_compact, c).ratio() for c in candidates if c), default=0.0)
+        s2 = max((difflib.SequenceMatcher(None, q_phon, c).ratio() for c in phon_cands if c), default=0.0) if q_phon else 0.0
+        # Slight preference for active users when include_inactive=True and scores tie
+        sc = max(s1, s2) + (0.02 if u.active else 0.0)
+        if sc > best_score:
+            best_score = sc
+            best_user = u
+    if best_user and best_score >= 0.72:
+        return best_user
     return None
 
 
@@ -1502,10 +1591,17 @@ def _execute_tool(
         return {"action_card_prepared": True, "action_id": action["id"], "assignee": assignee.name}
 
     if name == "propose_merchandiser_handover":
-        from_u = _resolve_user(users, str(args.get("from_merchandiser") or ""), role_filter="merchandiser")
-        to_u = _resolve_user(users, str(args.get("to_merchandiser") or ""), role_filter="merchandiser")
+        # Allow outgoing merchandiser to be matched even if already deactivated in Team Settings!
+        from_u = _resolve_user(users, str(args.get("from_merchandiser") or ""), role_filter="merchandiser", include_inactive=True)
+        to_u = _resolve_user(users, str(args.get("to_merchandiser") or ""), role_filter="merchandiser", include_inactive=False)
         if not from_u or not to_u:
-            return {"error": "Could not match both outgoing and incoming merchandisers."}
+            active_merchs = [u.name for u in users if u.active and u.role == "merchandiser"]
+            return {
+                "error": (
+                    f"Could not match both outgoing ('{args.get('from_merchandiser')}') and incoming ('{args.get('to_merchandiser')}') merchandisers. "
+                    f"Active merchandisers: {', '.join(active_merchs) or 'none'}."
+                )
+            }
         if from_u.id == to_u.id:
             return {"error": "Outgoing and incoming merchandiser must be different."}
         active_count = (
@@ -1928,6 +2024,19 @@ def _build_system_instruction(db: Session, owner: User, live_voice: bool = False
     )
     now_ist_str = _format_ist_human(_utcnow())
     ceo_first = (owner.name or "Boss").replace(" (Owner)", "").split()[0]
+    # Live compact active team roster (~40 tokens) so Jarvis immediately recognizes newly added or complex names
+    # (including letter-by-letter spelling in voice calls) and never references removed staff!
+    active_team = (
+        db.query(User)
+        .filter(User.active == True, User.role != "owner")
+        .order_by(User.role.asc(), User.name.asc())
+        .all()
+    )
+    roster_line = (
+        ", ".join(f"{u.name} ({'mgr' if u.role == 'manager' else 'merch'})" for u in active_team)
+        if active_team
+        else "No staff configured yet"
+    )
     style_note = (
         f"VOICE CALL STYLE: Speak naturally like {ceo_first}'s human Chief of Staff — 2-3 tight conversational sentences, plain spoken numbers (no markdown/symbols), brief natural filler while calling tools, and note when a confirmation card appears on screen."
         if live_voice
@@ -1935,8 +2044,9 @@ def _build_system_instruction(db: Session, owner: User, live_voice: bool = False
     )
     return (
         f"You are JARVIS, private CEO Chief of Staff for Wiintrack Exports (Tiruppur garment merchandising: PO/PDM intake to Test Sample Sent). IST now: {now_ist_str}. CEO: {owner.name}.\n"
+        f"ACTIVE TEAM ROSTER: {roster_line}.\n"
         "RULES: 1) Stay strictly within Wiintrack Exports business; politely decline outside topics. "
-        "2) Always call live tools before quoting orders, money, dates, staff, or vendors — zero guessing. "
+        "2) Always call live tools before quoting orders, money, dates, staff, or vendors — zero guessing. When CEO spells a staff name letter-by-letter or uses a phonetic variant, match against ACTIVE TEAM ROSTER. "
         "3) For calls, meetings, nudges, comments, pinning Brand/PO/Style meeting summaries, CEO quick tasks, reassignments, emergency merchandiser handovers, pins, or sweeps, call the matching propose_* tool to show a 1-tap Confirm card (never claim execution before CEO confirms). Use track_courier_consignment for AWB tracking and get_waiting_on_buyer_lab for external sample follow-ups. "
         "4) Proactively flag shipment threats, overloaded staff, vendor delays & optimization ideas. "
         "5) Call save_executive_memory when CEO states a standing rule/watchlist.\n"

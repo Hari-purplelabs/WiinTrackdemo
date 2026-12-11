@@ -73,6 +73,15 @@ def ensure_schema_columns() -> None:
             ("compliance_checklist_json", "TEXT DEFAULT '[]'"),
             ("artwork_specs_json", "TEXT DEFAULT '[]'"),
             ("revision_comments_json", "TEXT DEFAULT '[]'"),
+            ("size_spec_chart_json", "TEXT DEFAULT '[]'"),
+            ("packaging_notes", "TEXT DEFAULT ''"),
+            ("shared_fabric_ref", "VARCHAR(180) DEFAULT ''"),
+            ("requested_shipment_window", "VARCHAR(100) DEFAULT ''"),
+            ("requested_extension_days", "INTEGER"),
+            ("factory_schedule_json", "TEXT DEFAULT '{}'"),
+        ],
+        "checkpoints": [
+            ("round_log_json", "TEXT DEFAULT '[]'"),
         ],
     }
     with engine.begin() as conn:

@@ -172,6 +172,12 @@ export const api = {
       assigned_merchandiser_id?: number | null;
       fabric_description?: string;
       shipment_date?: string;
+      wgr?: string;
+      packaging_notes?: string;
+      shared_fabric_ref?: string;
+      requested_shipment_window?: string;
+      requested_extension_days?: number | null;
+      factory_schedule?: Record<string, string>;
       actor_id?: number;
       note?: string;
     }

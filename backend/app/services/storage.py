@@ -181,3 +181,20 @@ def save_checkpoint_photo(photo_bytes: bytes, original_filename: str, mime_type:
     dest = PHOTOS_DIR / key
     dest.write_bytes(photo_bytes)
     return str(dest), f"/media/photos/{key}"
+
+
+def read_media_url_bytes(public_url: Optional[str]) -> Optional[bytes]:
+    """Resolves a stored /media/r2/... or /media/photos/... URL back to raw image bytes (cached locally)."""
+    url = (public_url or "").strip()
+    if not url:
+        return None
+    if url.startswith("/media/r2/"):
+        key = url[len("/media/r2/") :].lstrip("/")
+        return read_stored_file_bytes(f"r2://{key}")
+    if url.startswith("/media/photos/"):
+        fname = url[len("/media/photos/") :].lstrip("/")
+        if ".." in fname:
+            return None
+        p = PHOTOS_DIR / fname
+        return p.read_bytes() if p.is_file() else None
+    return None

@@ -192,6 +192,14 @@ class Style(Base):
     compliance_checklist_json = Column(Text, default="[]")
     artwork_specs_json = Column(Text, default="[]")
     revision_comments_json = Column(Text, default="[]")
+    size_spec_chart_json = Column(Text, default="[]")
+
+    # CEO Master Tracker merchandising & optional post-merchandising schedule fields
+    packaging_notes = Column(Text, default="")
+    shared_fabric_ref = Column(String(180), default="")
+    requested_shipment_window = Column(String(100), default="")
+    requested_extension_days = Column(Integer, nullable=True)
+    factory_schedule_json = Column(Text, default="{}")
 
     assigned_manager_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
     assigned_merchandiser_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
@@ -283,6 +291,7 @@ class Checkpoint(Base):
     completed_by_id = Column(Integer, ForeignKey("users.id"), nullable=True)
 
     revision_round = Column(Integer, default=1)
+    round_log_json = Column(Text, default="[]")
     courier_awb = Column(String(120), default="")
     remarks = Column(Text, default="")
 

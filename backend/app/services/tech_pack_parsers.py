@@ -263,6 +263,23 @@ def detect_visual_pages_needing_vision(
     seen_digests = set()
 
     try:
+        full_doc_upper = "\n".join(normalize_pdf_text(t) for t in page_texts).upper() if page_texts else ""
+        is_lpp_plm_doc = (
+            ("LPP STYLE - FILES" in full_doc_upper)
+            or ("STYLE - FILES" in full_doc_upper and "COLOR VERSION" in full_doc_upper and "SELECTED SIZES" in full_doc_upper)
+            or ("MEASUREMENT SPECIFICATION - METRIC MS" in full_doc_upper and "SELECTED SIZES" in full_doc_upper)
+        )
+        # Locate BOM and first Measurement Specification page indexes for LPP PLM docs so print/trim pages are cleanly flagged
+        lpp_bom_idx = None
+        lpp_first_ms_idx = None
+        if is_lpp_plm_doc:
+            for pi_scan, pt_scan in enumerate(page_texts):
+                pu_scan = normalize_pdf_text(pt_scan).upper()
+                if lpp_bom_idx is None and "BOM:" in pu_scan and "FABRICS" in pu_scan:
+                    lpp_bom_idx = pi_scan
+                if lpp_first_ms_idx is None and "MEASUREMENT SPECIFICATION" in pu_scan:
+                    lpp_first_ms_idx = pi_scan
+
         for idx, page in enumerate(doc):
             raw_txt = normalize_pdf_text(page_texts[idx] if idx < len(page_texts) else page.get_text("text"))
             upper = raw_txt.upper()
@@ -281,7 +298,13 @@ def detect_visual_pages_needing_vision(
                 reason = "Image-only Production Notes (testing labs, lead/pull tests, label placement)"
             elif "CONSTRUCTION IMAGES" in upper and non_ws_len < 300:
                 reason = "Visual construction & stitch callouts"
-            elif "BOM - TRIMMINGS" in upper or ("SINSAY" in upper and idx in (1, 2, 7, 8, 9) and non_ws_len < 360):
+            elif "BOM - TRIMMINGS" in upper:
+                reason = "Image-only print, branding, hangtag & trim artwork specs"
+            elif is_lpp_plm_doc and idx >= 1 and non_ws_len < 360 and (
+                (lpp_bom_idx is not None and idx < lpp_bom_idx)
+                or (lpp_bom_idx is not None and lpp_first_ms_idx is not None and lpp_bom_idx < idx < lpp_first_ms_idx)
+                or (lpp_bom_idx is None and idx in (1, 2, 7, 8, 9))
+            ):
                 reason = "Image-only print, branding, hangtag & trim artwork specs"
             elif "SKIZZEN" in upper:
                 continue  # Photo page only, not text compliance
@@ -894,9 +917,13 @@ def detect_tech_pack_family(full_text: str, page_texts: List[str]) -> Optional[s
         return "waveplm"
 
     # 4. LPP / Sinsay Tech Pack — must check BEFORE commercial LPP PO parser!
-    if (
+    # Note: Some LPP PLM exports (e.g. 421KY Men's Pyjamas) use 'Style - files (1 image per page)'
+    # without selectable 'LPP' or 'SINSAY' text in the header, while keeping Color Version / Selected Sizes / Metric MS.
+    if "PURCHASE ORDER" not in upper and (
         ("LPP STYLE - FILES" in upper)
-        or ("SINSAY" in upper and "COLOR VERSION" in upper and "SELECTED SIZES" in upper and "PURCHASE ORDER" not in upper)
+        or ("SINSAY" in upper and "COLOR VERSION" in upper and "SELECTED SIZES" in upper)
+        or ("STYLE - FILES" in upper and "COLOR VERSION" in upper and "SELECTED SIZES" in upper)
+        or ("MEASUREMENT SPECIFICATION - METRIC MS" in upper and "SELECTED SIZES" in upper)
     ):
         return "lpp_sinsay_tp"
 
@@ -2223,6 +2250,31 @@ def parse_waveplm_tech_pack(
 # Parser 4: LPP / Sinsay Tech Pack
 # ---------------------------------------------------------------------------
 
+def _humanize_lpp_subclass(subclass: str) -> str:
+    raw = (subclass or "").strip()
+    if not raw:
+        return ""
+    mapping = {
+        "baby_bodysuits_l_s": "Baby Bodysuits L/S",
+        "baby_bodysuits_s_s": "Baby Bodysuits S/S",
+        "baby_leggins": "Baby Leggings",
+        "baby_leggings": "Baby Leggings",
+        "m_pyjamas": "Men's Pyjamas",
+        "k_bodysuits": "Kids Bodysuits",
+        "k_t-shirts": "Kids T-Shirts",
+        "k_shorts": "Kids Shorts",
+        "m_t-shirts": "Men's T-Shirts",
+        "m_shorts": "Men's Shorts",
+        "l_pyjamas": "Ladies Pyjamas",
+    }
+    low = raw.lower()
+    if low in mapping:
+        return mapping[low]
+    cleaned = re.sub(r"^[mklb]_", "", low)
+    cleaned = cleaned.replace("_l_s", " L/S").replace("_s_s", " S/S").replace("_", " ").strip()
+    return cleaned.title()
+
+
 def parse_lpp_sinsay_tech_pack(
     page_texts: List[str],
     pdf_bytes: bytes,
@@ -2231,6 +2283,7 @@ def parse_lpp_sinsay_tech_pack(
 ) -> Dict[str, Any]:
     norm_pages = [normalize_pdf_text(p) for p in page_texts]
     full_text = "\n".join(norm_pages)
+    full_l = full_text.lower()
     p0 = norm_pages[0] if norm_pages else ""
 
     # Header fields from Page 1
@@ -2242,10 +2295,11 @@ def parse_lpp_sinsay_tech_pack(
     style_code = full_title.split()[0] if full_title else ""
 
     def _kv(label: str) -> str:
-        m = re.search(rf"^{re.escape(label)}\s*\n\s*([^\n]+)", p0, re.M | re.I)
+        # Supports both stacked ('Dept\nmen's acc') and inline ('Selected Sizes S, M, L, XL, 2XL') formats
+        m = re.search(rf"^{re.escape(label)}(?:\s*\n\s*|\s+)([^\n]+)", p0, re.M | re.I)
         if m:
             val = m.group(1).strip()
-            if val.lower() not in ("shape", "class", "subclass", "intake", "line", "color version", "selected sizes"):
+            if val.lower() not in ("shape", "class", "subclass", "intake", "line", "color version", "selected sizes", "dept", "collection", "composition"):
                 return val
         return ""
 
@@ -2260,7 +2314,7 @@ def parse_lpp_sinsay_tech_pack(
     sizes_raw = _kv("Selected Sizes")
     sizes = [s.strip() for s in sizes_raw.split(",") if s.strip()]
 
-    # Requested sample size from Measurement Specification page ("Requested Samples: 68")
+    # Requested sample size from Measurement Specification page ("Requested Samples: 68" or "L")
     req_samp_m = re.search(r"Requested\s+Samples\s*:\s*([^\n]+)", full_text, re.I)
     sample_size = req_samp_m.group(1).strip() if req_samp_m else ""
 
@@ -2268,21 +2322,56 @@ def parse_lpp_sinsay_tech_pack(
     printed_m = re.search(r"Printed:\s*(\d{4}-\d{2}-\d{2})", full_text)
     doc_date = printed_m.group(1) if printed_m else None
 
-    # Licensor detection ("000009 Licence DY 27/1" -> Disney!)
+    # Dynamic Licensor detection (Disney, Universal, Warner, Marvel, Peanuts, or generic Polish 'licencja')
     licensor = ""
     license_name = ""
-    if "licence" in collection.lower() or "license" in collection.lower():
-        license_name = collection
-        if " dy " in f" {collection.lower()} " or "disney" in full_text.lower():
+    has_license_signal = (
+        any(k in collection.lower() for k in ("licence", "license", "licencja"))
+        or "licencja" in full_l
+        or "licencyjny" in full_l
+        or bool(re.search(r"\b(?:HG|SP|LB)-LC\d+", full_text))
+    )
+    if has_license_signal:
+        license_name = collection if any(k in collection.lower() for k in ("licence", "license", "licencja")) else "Licensed Style (LPP)"
+        if " dy " in f" {collection.lower()} " or "disney" in full_l or "winnie" in full_l or "dalmatian" in full_l or "mickey" in full_l:
             licensor = "Disney"
+        elif "universal" in full_l or "lebowski" in full_l or "minions" in full_l or "jurassic" in full_l:
+            licensor = "Universal Studios"
+        elif "warner" in full_l or "looney" in full_l or "batman" in full_l or "harry potter" in full_l:
+            licensor = "Warner Bros."
+        elif "marvel" in full_l or "spider" in full_l or "avengers" in full_l:
+            licensor = "Marvel"
+        elif "peanuts" in full_l or "snoopy" in full_l:
+            licensor = "Peanuts"
+        elif "sanrio" in full_l or "hello kitty" in full_l:
+            licensor = "Sanrio"
+        else:
+            licensor = "Licensed (Verify Artwork)"
 
-    # Parse Page 4 BOM (Fabrics + Trimmings) and Page 11 Measurement Spec via PyMuPDF find_tables()
+    # Parse BOM (Fabrics + Trimmings), ALL distinct Metric MS Measurement Spec tables, & Comment for Supplier pages
     components: List[Dict[str, Any]] = []
     trims_bom: List[Dict[str, str]] = []
     size_spec_chart: List[Dict[str, Any]] = []
+    seen_spec_charts: List[str] = []
+    seen_spec_row_keys: set[Tuple[str, str]] = set()
     colorways_lab_dip: List[Dict[str, str]] = []
     colorways_strike_off: List[Dict[str, str]] = []
     colors_display: List[str] = []
+    seen_color_keys: set[Tuple[str, str]] = set()
+    supplier_comments: List[str] = []
+    seen_supplier_comments: set[str] = set()
+
+    def _add_colorway(tag: str, pcode: str, fab_str: str) -> None:
+        clean_tag = re.sub(r"\s+", " ", (tag or "Main")).strip(" ,;:-") or "Main"
+        clean_pcode = re.sub(r"\s*-\s*", "-", (pcode or "").upper())
+        clean_pcode = re.sub(r"\s+", " ", clean_pcode).strip()
+        k = (clean_tag.lower(), clean_pcode.lower())
+        if k in seen_color_keys:
+            return
+        seen_color_keys.add(k)
+        colorways_lab_dip.append({"color_name": clean_tag, "pantone_code": clean_pcode, "notes": fab_str})
+        colorways_strike_off.append({"color_name": clean_tag, "pantone_code": clean_pcode, "notes": f"Print/AOP on {clean_tag}"})
+        colors_display.append(f"{clean_tag} ({clean_pcode})" if clean_pcode else clean_tag)
 
     visual_pages: List[Dict[str, Any]] = []
     if pdf_bytes and b"%PDF-" in pdf_bytes[:1024]:
@@ -2291,6 +2380,21 @@ def parse_lpp_sinsay_tech_pack(
             doc = fitz.open(stream=pdf_bytes, filetype="pdf")
             for p_idx, page in enumerate(doc):
                 pt = norm_pages[p_idx] if p_idx < len(norm_pages) else normalize_pdf_text(page.get_text("text"))
+
+                # Comment for Supplier pages (e.g. 175LH p.18 / p.20)
+                if "Comment for Supplier" in pt:
+                    for ln in pt.splitlines():
+                        cln = ln.strip()
+                        if not cln or cln.lower() == "comment for supplier":
+                            continue
+                        if len(cln) >= 28 and any(
+                            w in cln.lower() for w in ("please ", "pattern", "documentation", "measurement", "neckline", "fasten", "stitch", "fabric", "warning", "note")
+                        ):
+                            norm_c = re.sub(r"\s+", " ", cln).strip()
+                            norm_l = norm_c.lower()
+                            if not any(norm_l in existing or existing in norm_l for existing in seen_supplier_comments):
+                                seen_supplier_comments.add(norm_l)
+                                supplier_comments.append(norm_c)
 
                 # BOM Page (Fabrics + Trimmings)
                 if "BOM:" in pt and "Fabrics" in pt:
@@ -2306,13 +2410,14 @@ def parse_lpp_sinsay_tech_pack(
                             if not non_empty:
                                 continue
                             first = non_empty[0].lower()
+                            joined_row_l = " ".join(non_empty).lower()
                             if first == "fabrics":
                                 mode = "fabrics_hdr"
                                 continue
                             if first == "trimmings":
                                 mode = "trims_hdr"
                                 continue
-                            if first == "additional comments":
+                            if "additional" in first and "comments" in joined_row_l:
                                 mode = ""
                                 continue
                             if mode == "fabrics_hdr" and "fabric type" in first:
@@ -2334,9 +2439,17 @@ def parse_lpp_sinsay_tech_pack(
                                 fnotes = _get_span_cell(cells, spans, "notes")
                                 fconst = _get_span_cell(cells, spans, "construction")
                                 ffin = _get_span_cell(cells, spans, "finishing")
+                                fswatch = _get_span_cell(cells, spans, "swatch reason")
                                 fcol = _get_span_cell(cells, spans, color_version.lower()) if color_version else ""
-                                if not fcol:
-                                    fcol = next((c for c in reversed(non_empty) if "tcx" in c.lower() or "dtm" in c.lower()), "")
+                                # LPP PDFs often split 'Pantone 13-0003' and 'tcx' across Swatch Reason + Color Version columns!
+                                if fswatch and fswatch.lower() in ("tcx", "tpg", "tpx", "c") and fcol and fswatch.lower() not in fcol.lower():
+                                    fcol = f"{fcol} {fswatch}".strip()
+                                elif not fcol:
+                                    # Fallback to rightmost color/Pantone cell(s)
+                                    tail_color_parts = [c for c in non_empty[-2:] if any(k in c.lower() for k in ("tcx", "tpg", "pantone", "dtm", "black", "white", "navy", "grey", "beige", "blue", "pink", "green"))]
+                                    fcol = " ".join(tail_color_parts)
+                                # Normalize 'tcx Pantone 13-0003' -> 'Pantone 13-0003 TCX'
+                                fcol = re.sub(r"\b(tcx|tpg|tpx)\s+(pantone\s+\d{2}\s*-\s*\d{4})\b", r"\2 \1", fcol, flags=re.I)
                                 fab_str = " · ".join(x for x in [fcode, fdesc, fcomp, fconst, ffin] if x)
                                 components.append(
                                     {
@@ -2345,14 +2458,28 @@ def parse_lpp_sinsay_tech_pack(
                                         "color_spec": fcol,
                                     }
                                 )
-                                pm = re.search(r"(\d{2}\s*-\s*\d{4}\s*TCX)", fcol, re.I)
-                                if pm:
-                                    pcode = re.sub(r"\s*-\s*", "-", pm.group(1).upper())
-                                    pcode = re.sub(r"\s+", " ", pcode).strip()
-                                    tag = fcol.split(";")[0].strip() if ";" in fcol else ftype
-                                    colorways_lab_dip.append({"color_name": tag, "pantone_code": pcode, "notes": fab_str})
-                                    colorways_strike_off.append({"color_name": tag, "pantone_code": pcode, "notes": f"Print/AOP on {tag}"})
-                                    colors_display.append(f"{tag} ({pcode})")
+                                # Extract ALL Pantone codes in cell (e.g., '12x, 12-0806 tcx y/d stripes 01x, 11-0601 tcx')
+                                p_matches = list(re.finditer(r"(\d{2}\s*-\s*\d{4}\s*(?:TCX|TPG|TPX))", fcol, re.I))
+                                if p_matches:
+                                    for mi, pm in enumerate(p_matches):
+                                        prev_end = p_matches[mi - 1].end() if mi > 0 else 0
+                                        prefix = fcol[prev_end : pm.start()]
+                                        code_tag_m = re.search(r"\b(\d{2}[xX])\b", prefix)
+                                        if code_tag_m:
+                                            tag = code_tag_m.group(1).lower()
+                                            if "stripe" in prefix.lower():
+                                                tag = f"{tag} stripes"
+                                        elif fnotes:
+                                            tag = fnotes
+                                        else:
+                                            tag = ftype
+                                        _add_colorway(tag, pm.group(1), fab_str)
+                                else:
+                                    # Capture solid non-Pantone shades (e.g. 'Black' on 421KY bottom shorts)
+                                    fcol_clean = fcol.strip()
+                                    if fcol_clean and fcol_clean.lower() not in ("dtm", "x", "+", "no", "yes") and len(fcol_clean) <= 40:
+                                        solid_tag = f"{fnotes}: {fcol_clean}" if fnotes else fcol_clean
+                                        _add_colorway(solid_tag, "", fab_str)
 
                             elif mode == "trims" and non_empty:
                                 cat = _get_span_cell(cells, spans, "category")
@@ -2362,33 +2489,64 @@ def parse_lpp_sinsay_tech_pack(
                                 tnotes = _get_span_cell(cells, spans, "notes")
                                 ver = _get_span_cell(cells, spans, "version")
                                 opt_col = _get_span_cell(cells, spans, color_version.lower()) if color_version else ""
-                                if cat:
-                                    trims_bom.append(
-                                        {
-                                            "code": tid or tdesc,
-                                            "category": cat,
-                                            "description": tdesc or tid,
-                                            "position": tnotes,
-                                            "notes": " · ".join(x for x in [f"Qty {qty}" if qty else "", ver, opt_col] if x),
-                                        }
-                                    )
+                                if not cat or "additional" in cat.lower():
+                                    continue
+                                # Keep only genuine trim codes (e.g. HG-SI1663, SP-LC1477, LB-NC213, IS-SI535G, LAP-SI1) in `code`
+                                code_pat = re.compile(r"^[A-Z]{2,4}\s*-\s*[A-Z0-9]+(?:\s*\d+)?$")
+                                raw_code_cand = (tid or "").strip()
+                                raw_desc_cand = (tdesc or "").strip()
+                                if code_pat.match(raw_code_cand):
+                                    clean_code = raw_code_cand
+                                    clean_desc = raw_desc_cand if (raw_desc_cand and raw_desc_cand != clean_code) else clean_code
+                                elif code_pat.match(raw_desc_cand):
+                                    clean_code = raw_desc_cand
+                                    clean_desc = raw_desc_cand
+                                else:
+                                    clean_code = ""
+                                    desc_parts = [p for p in (tid, tdesc) if p]
+                                    clean_desc = " ".join(dict.fromkeys(desc_parts)) or cat
+                                trims_bom.append(
+                                    {
+                                        "code": clean_code,
+                                        "category": cat,
+                                        "description": clean_desc,
+                                        "position": tnotes,
+                                        "notes": " · ".join(x for x in [f"Qty {qty}" if qty else "", ver, opt_col] if x),
+                                    }
+                                )
 
-                # Measurement Specification Page (pick first clean POM table)
-                elif "Measurement Specification" in pt and not size_spec_chart:
+                # Measurement Specification Pages — capture EVERY distinct Metric MS chart (e.g. Top + Shorts, Rib + S/J)
+                # while skipping duplicate '(no tolerance)', 'Grade Rules', '3 files + chart', and image-only pages!
+                elif (
+                    "Measurement Specification" in pt
+                    and "Metric MS" in pt
+                    and "(no tolerance)" not in pt.lower()
+                    and "grade rules" not in pt.lower()
+                    and "3 files + chart" not in pt.lower()
+                    and "files (1 image per page)" not in pt.lower()
+                ):
+                    chart_m = re.search(r"Metric\s+MS\s*:\s*([^\n]+)", pt, re.I)
+                    chart_title = re.sub(r"\s+", " ", chart_m.group(1)).strip() if chart_m else f"Spec Table p.{p_idx + 1}"
                     body_clip = fitz.Rect(0, 120, page.rect.width, page.rect.height - 15)
                     ext = _extract_grid_table_fast(page, clip=body_clip)
                     if ext and len(ext) >= 3:
                         hrow = [_clean_cell(c) for c in ext[0]]
                         spans = _header_col_spans(hrow)
                         if spans and spans[0][2] == "pom":
+                            added_any = False
                             for row in ext[1:]:
                                 pom = _get_span_cell(row, spans, "pom")
                                 desc = _get_span_cell(row, spans, "description")
                                 if not pom or not desc:
                                     continue
+                                rkey = (chart_title.lower(), pom.lower())
+                                if rkey in seen_spec_row_keys:
+                                    continue
+                                seen_spec_row_keys.add(rkey)
                                 tp_v = _get_span_cell(row, spans, "+tol")
                                 tm_v = _get_span_cell(row, spans, "-tol")
                                 item: Dict[str, Any] = {
+                                    "chart_name": chart_title,
                                     "code": pom,
                                     "measurement": desc,
                                     "tolerance": f"+{tp_v}/{tm_v}" if (tp_v or tm_v) else "",
@@ -2399,6 +2557,10 @@ def parse_lpp_sinsay_tech_pack(
                                     if lbl and val:
                                         item[lbl] = val
                                 size_spec_chart.append(item)
+                                added_any = True
+                            if added_any and chart_title not in seen_spec_charts:
+                                seen_spec_charts.append(chart_title)
+
             visual_pages = detect_visual_pages_needing_vision(pdf_bytes, norm_pages, doc=doc)
         except Exception:
             pass
@@ -2407,69 +2569,112 @@ def parse_lpp_sinsay_tech_pack(
                 doc.close()
             fitz.TOOLS.store_shrink(100)
 
-    # Construction & baby safety notes from Pages 14–16
+    # Dynamic Compliance & Construction Checklist (ZERO hardcoded bodysuit/Disney leakage!)
     compliance_checklist: List[Dict[str, str]] = []
-    full_l = full_text.lower()
-    if "interlining inside" in full_l:
+    has_snaps = any("snap" in f"{t.get('category', '')} {t.get('description', '')}".lower() for t in trims_bom)
+    if "interlining inside" in full_l and has_snaps:
         compliance_checklist.append(
             {
                 "code": "SNAP-INTERLINING",
                 "title": "Shoulder Snap Fastening — Interlining Inside Required",
-                "detail": "9mm DTM enamel metal snap buttons (5 pcs/bodysuit) require interlining inside shoulder placket.",
+                "detail": "Enamel metal snap buttons require interlining reinforcement inside placket (infant pull-test safety).",
                 "severity": "critical",
+            }
+        )
+    elif has_snaps and ("baby" in f"{subclass} {line_name}".lower() or "newborn" in line_name.lower()):
+        compliance_checklist.append(
+            {
+                "code": "BABY-SNAPS",
+                "title": "Infant Metal Snap Buttons — Pull-Test & Nickel/Lead Compliance",
+                "detail": "Metal snap buttons on newborn/baby wear require pull-test & heavy-metal safety compliance.",
+                "severity": "high",
             }
         )
     if "shoulder slant" in full_l:
         compliance_checklist.append(
             {
                 "code": "CONSTR-SLANT",
-                "title": "Shoulder Slant 19° · 1 cm Binding · 1.5 cm Double Stitching",
-                "detail": "Follow Sinsay construction specs on Pages 14–15 and elastic stitching on leg openings.",
+                "title": "Shoulder Slant · Binding & Double Stitching Construction",
+                "detail": "Follow LPP/Sinsay construction callouts (neckline binding, shoulder slant & double stitching).",
                 "severity": "medium",
             }
         )
-    if licensor:
+    if any("3d" in f"{t.get('category', '')} {t.get('position', '')}".lower() for t in trims_bom):
         compliance_checklist.append(
             {
-                "code": "LICENSE-DISNEY",
+                "code": "BABY-3D-EARS",
+                "title": "3D Garment Elements — Attachment Pull-Test Check",
+                "detail": "3D shell-fabric ears/elements on baby garments must pass seam & attachment strength tests.",
+                "severity": "high",
+            }
+        )
+    if licensor:
+        lic_codes = [t["code"] for t in trims_bom if t.get("code") and "-LC" in t["code"].upper()]
+        lic_codes_note = f" ({', '.join(lic_codes)})" if lic_codes else ""
+        compliance_checklist.append(
+            {
+                "code": f"LICENSE-{re.sub(r'[^A-Z0-9]', '', licensor.upper())[:10] or 'BRAND'}",
                 "title": f"{licensor} License Branding & Artwork Approval",
-                "detail": f"Collection {collection} — Disney hangtag (HG-LC1334) and neck size print (SP-LC760) require licensor approval.",
+                "detail": f"Collection {collection or style_code} — licensed branding & trims{lic_codes_note} require licensor approval prior to bulk.",
                 "severity": "high",
             }
         )
 
     vision_data = enrich_visual_pages_with_gemini(pdf_bytes, visual_pages, "LPP Sinsay Tech Pack") if (use_gemini and visual_pages) else None
     if vision_data:
-        if vision_data.get("licensor") and not licensor:
+        if vision_data.get("licensor") and (not licensor or licensor.startswith("Licensed")):
             licensor = vision_data["licensor"]
         if vision_data.get("compliance_rules"):
             compliance_checklist.extend(vision_data["compliance_rules"])
 
     fabric_summary = " + ".join(_dedupe_list([c["fabric"] for c in components if c.get("fabric")])) or composition
-    trim_codes_str = ", ".join(t["code"] for t in trims_bom if t.get("code") and t["code"] not in ("02x", "01x"))
+    trim_codes_list = [t["code"] for t in trims_bom if t.get("code")]
+    trim_codes_str = ", ".join(dict.fromkeys(trim_codes_list))
 
+    # Build dynamic label note directly from actual BOM label/size-print rows
+    label_rows = [
+        f"{t['category']} {t['code'] or t['description']}".strip()
+        for t in trims_bom
+        if any(k in (t.get("category") or "").lower() for k in ("label", "size print", "wcl"))
+    ]
+    main_label_note = ", ".join(dict.fromkeys(label_rows))[:120] if label_rows else "Verify main/care labels from BOM"
+
+    charts_note = (
+        f"{len(size_spec_chart)} POMs across {len(seen_spec_charts)} spec tables ({', '.join(seen_spec_charts)})"
+        if len(seen_spec_charts) > 1
+        else f"{len(size_spec_chart)}-row measurement chart"
+    )
     penalty_warnings: List[Dict[str, str]] = [
         {
             "severity": "medium",
-            "title": "Standalone Sinsay Tech Pack (Commercial PO Pending)",
-            "clause": f"Extracted specs, BOM ({len(trims_bom)} trims), and {len(size_spec_chart)}-row measurement chart (Requested Sample Size: {sample_size or 'TBD'}). Quantities, prices, and shipment dates will merge when LPP PO arrives.",
+            "title": "Standalone LPP / Sinsay Tech Pack (Commercial PO Pending)",
+            "clause": f"Extracted specs, BOM ({len(trims_bom)} trims), and {charts_note} (Requested Sample Size: {sample_size or 'TBD'}). Quantities, prices, and shipment dates will merge when LPP PO arrives.",
         }
     ]
+    for sc in supplier_comments[:2]:
+        penalty_warnings.append(
+            {
+                "severity": "medium",
+                "title": "Buyer Comment for Supplier",
+                "clause": sc,
+            }
+        )
     if visual_pages and not vision_data:
         penalty_warnings.append(
             {
                 "severity": "medium",
                 "title": f"{len(visual_pages)} Visual Artwork / Trim Sheets Detected",
-                "clause": f"Pages {', '.join(str(v['page_number']) for v in visual_pages)} hold print dimensions, Pantone print shades, and hangtag/sticker artwork as images. Configure GEMINI_API_KEY for automatic Vision OCR or view the attached Tech Pack.",
+                "clause": f"Pages {', '.join(str(v['page_number']) for v in visual_pages[:8])} hold print dimensions, Pantone print shades, and hangtag/sticker artwork as images. Run Gemini Vision OCR or open the attached Tech Pack.",
             }
         )
 
     inputs_readiness = {
-        "po": {"status": "pending", "note": "Sinsay Tech Pack only — Official LPP PO pending"},
-        "pdm": {"status": "recd", "note": f"Sinsay Tech Pack {style_code} ({len(norm_pages)} pp · {intake})"},
-        "artwork": {"status": "recd", "note": "Print & AOP layouts on p.1–3 (request original .AI files if needed)"},
-        "main_label": {"status": "recd", "note": "Neck size print SP-LC760 + side label LB-NC213"},
-        "trims_details": {"status": "recd", "note": f"Trim codes: {trim_codes_str[:90]}"},
+        "po": {"status": "pending", "note": "LPP/Sinsay Tech Pack only — Official LPP PO pending"},
+        "pdm": {"status": "recd", "note": f"LPP Tech Pack {style_code} ({len(norm_pages)} pp · {intake or season})"},
+        "artwork": {"status": "recd", "note": "Print & artwork sheets inside Tech Pack (request .AI vector files if needed)"},
+        "layout": {"status": "recd" if trim_codes_list else "pending", "note": f"Trim/Hangtag sheets: {trim_codes_str[:80]}" if trim_codes_list else "Packaging layout pending"},
+        "main_label": {"status": "recd" if label_rows else "pending", "note": main_label_note},
+        "trims_details": {"status": "recd", "note": f"{len(trims_bom)} trims ({trim_codes_str[:80]})" if trim_codes_str else f"{len(trims_bom)} trim items"},
     }
 
     triggered_opt: List[Dict[str, str]] = []
@@ -2478,17 +2683,44 @@ def parse_lpp_sinsay_tech_pack(
             {
                 "key": "nominated_lab_docs",
                 "label": "Compliance & Lab Docs",
-                "reason": f"{licensor} licensed newborn garment (sizes {', '.join(sizes)}) — compliance & license testing required.",
+                "reason": f"{licensor} licensed garment ({line_name or subclass or 'LPP'}, sizes {', '.join(sizes)}) — compliance & license testing required.",
             }
         )
+    if any(k in full_l for k in ("print", "aop", "pr-lc", "screenprint", "waterprint")):
+        triggered_opt.append(
+            {
+                "key": "artwork_cad",
+                "label": "Artwork CAD",
+                "reason": f"Print/AOP artwork detected on {style_code} — CAD placement & grading sign-off before Strike-Off.",
+            }
+        )
+
+    # Human-readable English style title so Polish headers like 'SZORTY CH SI' on a bodysuit/leggings never confuse staff
+    eng_sub = _humanize_lpp_subclass(subclass)
+    if eng_sub and eng_sub.lower() not in full_title.lower():
+        display_style_name = f"{full_title} — {eng_sub}" + (f" ({line_name})" if line_name else "")
+    else:
+        display_style_name = f"{full_title} ({line_name or garment_class})" if (line_name or garment_class) else full_title
+
+    # Dynamic testing summary
+    test_parts: List[str] = []
+    if line_name or sizes:
+        test_parts.append(f"{line_name or eng_sub or 'LPP'} (sizes {', '.join(sizes)})")
+    if has_snaps:
+        test_parts.append("snap button pull-test & interlining")
+    if licensor:
+        test_parts.append(f"{licensor} license compliance testing")
+    else:
+        test_parts.append("LPP quality & safety testing")
+    dynamic_testing_req = " · ".join(test_parts)
 
     style_entry = {
         "style_code": style_code,
         "pdm_number": f"{style_code}-{color_version}" if color_version else style_code,
-        "style_name": f"{full_title} ({line_name or garment_class})" if (line_name or garment_class) else full_title,
-        "garment_category": subclass or garment_class or "Baby Bodysuit",
+        "style_name": display_style_name,
+        "garment_category": eng_sub or subclass or garment_class or "Garment",
         "season": season,
-        "department": dept or "kid's garment SINSAY",
+        "department": dept or "LPP SINSAY",
         "wgr": intake,
         "licensor": licensor,
         "license_name": license_name,
@@ -2509,7 +2741,8 @@ def parse_lpp_sinsay_tech_pack(
         "trims_bom": trims_bom,
         "compliance_checklist": compliance_checklist,
         "artwork_specs": [{"combo": c["color_name"], "body_pantone": c["pantone_code"], "print_type": c["notes"]} for c in colorways_strike_off],
-        "revision_comments": [],
+        "revision_comments": supplier_comments,
+        "size_spec_chart": size_spec_chart,
         "triggered_optional_checkpoints": triggered_opt,
         "auto_na_checkpoints": [],
         "colorways_lab_dip": colorways_lab_dip,
@@ -2551,18 +2784,20 @@ def parse_lpp_sinsay_tech_pack(
             "fit_sample": None,
             "strike_off": None,
             "lab_dip": None,
+            "artwork_cad": None,
             "trims_labels": None,
             "yarn_buy": None,
             "knitting_complete": None,
             "dyeing_complete": None,
             "fabric_inhouse": None,
             "pp_sample": None,
+            "sizeset": None,
             "ship_sample": None,
             "testing_sample": None,
         },
         "triggered_optional_checkpoints": triggered_opt,
-        "testing_requirements": (vision_data.get("testing_requirements", "") if vision_data else f"Newborn (sizes 56–80) snap button interlining & {licensor or 'LPP'} compliance testing."),
-        "packing_and_label_notes": f"Trims/Labels: {trim_codes_str}",
+        "testing_requirements": (vision_data.get("testing_requirements", "") if vision_data else dynamic_testing_req),
+        "packing_and_label_notes": f"Trims/Labels: {trim_codes_str}" if trim_codes_str else f"{len(trims_bom)} trim items",
         "size_spec_chart": size_spec_chart,
         "penalty_warnings": penalty_warnings,
         "visual_pages_detected": visual_pages,

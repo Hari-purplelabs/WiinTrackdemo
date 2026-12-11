@@ -205,6 +205,7 @@ def serialize_style_checkpoint(
         "completed_at": cp.completed_at.isoformat() if cp.completed_at else None,
         "completed_by_name": users_map[cp.completed_by_id].name if cp.completed_by_id in users_map else None,
         "revision_round": cp.revision_round,
+        "round_log": json.loads(getattr(cp, "round_log_json", "[]") or "[]"),
         "courier_awb": cp.courier_awb,
         "remarks": cp.remarks,
         "delay_reason_category": cp.delay_reason_category,
@@ -485,6 +486,11 @@ def serialize_style(
         "compliance_checklist": json.loads(getattr(style, "compliance_checklist_json", "[]") or "[]"),
         "artwork_specs": json.loads(getattr(style, "artwork_specs_json", "[]") or "[]"),
         "revision_comments": json.loads(getattr(style, "revision_comments_json", "[]") or "[]"),
+        "packaging_notes": getattr(style, "packaging_notes", "") or "",
+        "shared_fabric_ref": getattr(style, "shared_fabric_ref", "") or "",
+        "requested_shipment_window": getattr(style, "requested_shipment_window", "") or "",
+        "requested_extension_days": getattr(style, "requested_extension_days", None),
+        "factory_schedule": json.loads(getattr(style, "factory_schedule_json", "{}") or "{}"),
         "inputs_readiness": inputs_readiness,
         "pending_inputs_count": pending_inputs_count,
         "merchandising_handoff_ready": merchandising_handoff_ready,
@@ -604,7 +610,10 @@ def serialize_style(
                 "hs_code": po.hs_code,
                 "testing_requirements": po.testing_requirements,
                 "packing_and_label_notes": po.packing_and_label_notes,
-                "size_spec_chart": json.loads(po.size_spec_chart_json or "[]"),
+                "size_spec_chart": (
+                    json.loads(getattr(style, "size_spec_chart_json", "[]") or "[]")
+                    or json.loads(po.size_spec_chart_json or "[]")
+                ),
                 "penalty_warnings": json.loads(po.penalty_warnings_json or "[]"),
                 "pdf_repair": json.loads(po.pdf_repair_json or "{}"),
                 "sub_pos": [
@@ -851,6 +860,27 @@ def update_style(
         style.spec_status = payload.spec_status
     if payload.inputs_readiness is not None:
         style.inputs_readiness_json = json.dumps(default_inputs_readiness(payload.inputs_readiness))
+    if payload.packaging_notes is not None:
+        style.packaging_notes = payload.packaging_notes.strip()
+    if payload.shared_fabric_ref is not None:
+        style.shared_fabric_ref = payload.shared_fabric_ref.strip()
+    if payload.requested_shipment_window is not None:
+        style.requested_shipment_window = payload.requested_shipment_window.strip()
+    if payload.requested_extension_days is not None:
+        style.requested_extension_days = payload.requested_extension_days
+    if payload.factory_schedule is not None:
+        clean_fs = {str(k): str(v).strip() for k, v in payload.factory_schedule.items() if str(v).strip()}
+        style.factory_schedule_json = json.dumps(clean_fs)
+        # Auto-compute requested_extension_days (= Final Inspection - PO Delivery Date) if not explicitly overridden
+        fi_raw = clean_fs.get("final_inspection", "")
+        ship_raw = style.shipment_date or (style.po.earliest_shipment_date if style.po else "")
+        if payload.requested_extension_days is None and fi_raw and ship_raw:
+            try:
+                fi_dt = datetime.strptime(fi_raw[:10], "%Y-%m-%d")
+                sh_dt = datetime.strptime(ship_raw[:10], "%Y-%m-%d")
+                style.requested_extension_days = (fi_dt - sh_dt).days
+            except ValueError:
+                pass
     db.commit()
     db.refresh(style)
     background_tasks.add_task(export_excel_in_background)
@@ -878,6 +908,7 @@ def update_style_inputs_readiness(
         "po": "Official PO",
         "pdm": "PDM (Tech Pack)",
         "artwork": "Artwork",
+        "layout": "Lay-out (Hangtag / Pack)",
         "main_label": "Main Label",
         "trims_details": "Trims Details",
     }
@@ -985,8 +1016,10 @@ def upload_style_tech_pack(
         style.artwork_specs_json = json.dumps(parsed["artwork_specs"])
     if parsed.get("revision_comments"):
         style.revision_comments_json = json.dumps(parsed["revision_comments"])
-    if parsed.get("size_spec_chart") and not json.loads(style.po.size_spec_chart_json or "[]"):
-        style.po.size_spec_chart_json = json.dumps(parsed["size_spec_chart"])
+    if parsed.get("size_spec_chart"):
+        style.size_spec_chart_json = json.dumps(parsed["size_spec_chart"])
+        if not json.loads(style.po.size_spec_chart_json or "[]"):
+            style.po.size_spec_chart_json = json.dumps(parsed["size_spec_chart"])
     if parsed.get("testing_requirements") and not style.po.testing_requirements:
         style.po.testing_requirements = parsed["testing_requirements"]
     if parsed.get("packing_and_label_notes") and not style.po.packing_and_label_notes:

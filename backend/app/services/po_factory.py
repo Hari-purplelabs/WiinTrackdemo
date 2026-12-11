@@ -44,6 +44,7 @@ DEFAULT_INPUTS_READINESS: Dict[str, Dict[str, str]] = {
     "po": {"status": "recd", "note": ""},
     "pdm": {"status": "recd", "note": ""},
     "artwork": {"status": "recd", "note": ""},
+    "layout": {"status": "recd", "note": ""},
     "main_label": {"status": "recd", "note": ""},
     "trims_details": {"status": "recd", "note": ""},
 }
@@ -75,8 +76,9 @@ STAGE_CATALOG: List[Dict[str, Any]] = [
     {"key": "sales_confirmation", "label": "Sales Confirmation", "track": "intake", "depends_on": ["po_received"], "optional": True, "loop": False, "photo": True, "sample": False, "vendor_cat": ""},
     # Phase 2 · Track A: Initial Sampling & Approvals (Day 1 parallel)
     {"key": "fit_sample", "label": "Fit Sample", "track": "initial_sampling", "depends_on": ["po_received"], "optional": False, "loop": True, "photo": True, "sample": True, "vendor_cat": "Courier"},
-    {"key": "strike_off", "label": "Strike Off", "track": "initial_sampling", "depends_on": ["po_received"], "optional": False, "loop": True, "photo": True, "sample": True, "vendor_cat": "Printing"},
     {"key": "lab_dip", "label": "Lab Dips", "track": "initial_sampling", "depends_on": ["po_received"], "optional": False, "loop": True, "photo": True, "sample": True, "vendor_cat": "Dyeing"},
+    {"key": "artwork_cad", "label": "Artwork CAD", "track": "initial_sampling", "depends_on": ["po_received"], "optional": True, "loop": True, "photo": True, "sample": True, "vendor_cat": "Printing"},
+    {"key": "strike_off", "label": "Strike Off", "track": "initial_sampling", "depends_on": ["po_received"], "optional": False, "loop": True, "photo": True, "sample": True, "vendor_cat": "Printing"},
     {"key": "trims_labels", "label": "Main Label & Trims", "track": "initial_sampling", "depends_on": ["po_received"], "optional": False, "loop": True, "photo": True, "sample": False, "vendor_cat": "Trims & Labels"},
     {"key": "embroidery_approval", "label": "Embroidery / Rhinestone Strike-Off", "track": "initial_sampling", "depends_on": ["po_received"], "optional": True, "loop": True, "photo": True, "sample": True, "vendor_cat": "Embroidery"},
     {"key": "washing_approval", "label": "Garment Wash Approval", "track": "initial_sampling", "depends_on": ["po_received"], "optional": True, "loop": True, "photo": True, "sample": True, "vendor_cat": "Washing"},
@@ -90,7 +92,7 @@ STAGE_CATALOG: List[Dict[str, Any]] = [
         "key": "pp_sample",
         "label": "PP Sample (PPS)",
         "track": "pp_approval",
-        "depends_on": ["fit_sample", "strike_off", "lab_dip", "trims_labels", "embroidery_approval", "washing_approval", "fabric_inhouse"],
+        "depends_on": ["fit_sample", "artwork_cad", "strike_off", "lab_dip", "trims_labels", "embroidery_approval", "washing_approval", "fabric_inhouse"],
         "optional": False,
         "loop": True,
         "photo": True,
@@ -98,6 +100,7 @@ STAGE_CATALOG: List[Dict[str, Any]] = [
         "vendor_cat": "Courier",
     },
     # Phase 4: Final Merchandising Samples (ends at Test Sample Sent -> Mass Production Handoff)
+    {"key": "sizeset", "label": "Size Set Sample", "track": "final_samples", "depends_on": ["pp_sample"], "optional": True, "loop": True, "photo": True, "sample": True, "vendor_cat": "Courier"},
     {"key": "photo_sample", "label": "Photo Sample (E-Com)", "track": "final_samples", "depends_on": ["pp_sample"], "optional": True, "loop": True, "photo": True, "sample": True, "vendor_cat": "Courier"},
     {"key": "ship_sample", "label": "Shipment Sample", "track": "final_samples", "depends_on": ["pp_sample"], "optional": False, "loop": True, "photo": True, "sample": True, "vendor_cat": "Courier"},
     {"key": "testing_sample", "label": "Test Sample", "track": "final_samples", "depends_on": ["pp_sample"], "optional": False, "loop": True, "photo": True, "sample": True, "vendor_cat": "Testing Labs"},
@@ -112,6 +115,7 @@ STAGE_PLAN_FRACTIONS: Dict[str, float] = {
     "yarn_buy": 0.16,
     "fit_sample": 0.20,
     "lab_dip": 0.22,
+    "artwork_cad": 0.24,
     "strike_off": 0.26,
     "embroidery_approval": 0.28,
     "trims_labels": 0.30,
@@ -120,6 +124,7 @@ STAGE_PLAN_FRACTIONS: Dict[str, float] = {
     "dyeing_complete": 0.54,
     "fabric_inhouse": 0.66,
     "pp_sample": 0.78,
+    "sizeset": 0.85,
     "photo_sample": 0.90,
     "ship_sample": 0.94,
     "testing_sample": 0.98,
@@ -310,6 +315,7 @@ def create_checkpoints_for_style(
     spec_status: str = "complete",
     colorways_lab_dip: Optional[List[Dict[str, str]]] = None,
     colorways_strike_off: Optional[List[Dict[str, str]]] = None,
+    checkpoint_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Checkpoint]:
     cfg = db.query(AppSettings).first()
     custom_stages = json.loads(cfg.custom_checkpoints_json or "[]") if cfg else []
@@ -332,15 +338,36 @@ def create_checkpoints_for_style(
 
     style_colors: List[str] = json.loads(style.colors_json or "[]")
     na_set = set(auto_na_keys or [])
+    overrides = checkpoint_overrides or {}
+
+    def _iso_to_utc(raw_d: Optional[str]) -> Optional[datetime]:
+        if not raw_d:
+            return None
+        try:
+            return datetime.strptime(str(raw_d).strip()[:10], "%Y-%m-%d").replace(hour=12, tzinfo=timezone.utc)
+        except ValueError:
+            return None
+
     created: List[Checkpoint] = []
     for order_idx, stage in enumerate(full_catalog):
         key = stage["key"]
+        ov = overrides.get(key) or {}
         is_opt = stage["optional"]
-        is_enabled = (not is_opt) or (key in triggered_map) or bool(stage.get("custom_enabled", False))
-        due_date = sample_deadlines.get(key)
-        remarks = ""
+        is_enabled = (not is_opt) or (key in triggered_map) or bool(ov) or bool(stage.get("custom_enabled", False))
+        due_date = ov.get("target_date") or sample_deadlines.get(key)
+        remarks = str(ov.get("remarks") or "")
+        sent_dt = _iso_to_utc(ov.get("sent_date"))
+        done_dt = _iso_to_utc(ov.get("completed_date"))
+        rev_round = int(ov.get("revision_round") or 1)
+        round_log = ov.get("round_log") or []
+
         if key == "po_received":
             cp_status = "approved"
+            done_dt = done_dt or datetime.now(timezone.utc)
+        elif ov.get("status"):
+            cp_status = str(ov["status"])
+            if cp_status == "approved" and not done_dt:
+                done_dt = datetime.now(timezone.utc)
         elif key in na_set:
             cp_status = "not_applicable"
             remarks = "Auto N/A: Real White body fabric (no body dyeing required)" if key == "lab_dip" else "Auto-marked N/A from tech pack"
@@ -356,6 +383,14 @@ def create_checkpoints_for_style(
         elif key == "photo_sample" and (getattr(style, "photo_size", "") or getattr(style, "sample_size", "")) and not remarks:
             remarks = f"Buyer photo size: {style.photo_size or style.sample_size}"
 
+        clock_mode = "external" if cp_status in ("waiting_external", "awaiting_details") else "internal"
+        ext_party = (
+            ("Testing Lab" if key == "testing_sample" else (style.licensor or po.buyer_name))
+            if clock_mode == "external"
+            else ""
+        )
+        ext_since = (sent_dt or datetime.now(timezone.utc)) if clock_mode == "external" else None
+
         cp = Checkpoint(
             po_id=po.id,
             style_id=style.id,
@@ -366,15 +401,21 @@ def create_checkpoints_for_style(
             depends_on_json=json.dumps(stage.get("depends_on", [])),
             is_optional=is_opt,
             is_enabled=is_enabled,
-            trigger_reason=triggered_map.get(key, "Core step" if not is_opt else ""),
+            trigger_reason=triggered_map.get(key, "Core step" if not is_opt else ("Imported from CEO Excel tracker" if ov else "")),
             supports_rejection_loop=stage["loop"],
             requires_photo=stage["photo"],
             is_sample_stage=bool(stage.get("sample", False)),
             suggested_vendor_category=stage.get("vendor_cat", ""),
             status=cp_status,
+            clock_mode=clock_mode,
+            external_party=ext_party,
+            external_wait_since=ext_since,
             target_date=due_date,
+            sent_at=sent_dt,
+            revision_round=rev_round,
+            round_log_json=json.dumps(round_log),
             remarks=remarks,
-            completed_at=datetime.now(timezone.utc) if key == "po_received" else None,
+            completed_at=done_dt,
         )
         db.add(cp)
         db.flush()
@@ -460,7 +501,8 @@ def create_or_revise_po_from_extraction(
             )
             .first()
         )
-        # Fallback for artwork packs: match by exact order number prefix even if buyer name spelling differs (e.g. 'Woolworth' vs 'WOOLWORTH GmbH')
+        # Fallback for artwork packs: match by exact order number prefix on PO OR on Style.style_code (e.g. inside CEO Excel tracker!)
+        matched_style_only: Optional[Style] = None
         if not existing and extracted.get("document_type") == "artwork_pack" and len(base_po) >= 6:
             existing = (
                 db.query(PurchaseOrder)
@@ -470,10 +512,21 @@ def create_or_revise_po_from_extraction(
                 )
                 .first()
             )
+            if not existing:
+                matched_style_only = (
+                    db.query(Style)
+                    .filter(
+                        Style.style_code.like(f"{base_po}%"),
+                        Style.deleted_at.is_(None),
+                    )
+                    .first()
+                )
+                if matched_style_only and matched_style_only.po and matched_style_only.po.deleted_at is None:
+                    existing = matched_style_only.po
 
     # SMART ARTWORK PACK AUTO-LINKING:
     # When a standalone Artwork PDF (e.g., Woolworth order-no. 43127800 / 44392700) is uploaded,
-    # enrich the existing matching PO's styles instead of creating a duplicate PO or destructive revision!
+    # enrich the existing matching PO's styles (or specific matching tracker style!) instead of creating a duplicate PO!
     if existing and extracted.get("document_type") == "artwork_pack":
         art_style = (extracted.get("styles") or [{}])[0]
         art_specs = art_style.get("artwork_specs") or []
@@ -495,7 +548,12 @@ def create_or_revise_po_from_extraction(
                     prev_pw.append(w)
             existing.penalty_warnings_json = json.dumps(prev_pw)
 
-        for st in [s for s in existing.styles if s.deleted_at is None]:
+        target_styles = (
+            [matched_style_only]
+            if ("matched_style_only" in locals() and matched_style_only is not None)
+            else [s for s in existing.styles if s.deleted_at is None]
+        )
+        for st in target_styles:
             st.tech_pack_filename = fname
             if art_specs:
                 st.artwork_specs_json = json.dumps(art_specs)
@@ -668,6 +726,14 @@ def create_or_revise_po_from_extraction(
         db.refresh(existing)
         return existing, rev
 
+    # Strip binary embedded images before persisting raw_extracted_json
+    extracted_for_json = dict(extracted)
+    if extracted_for_json.get("styles"):
+        extracted_for_json["styles"] = [
+            {k: v for k, v in s.items() if k != "embedded_image_bytes"}
+            for s in extracted_for_json["styles"]
+        ]
+
     po = PurchaseOrder(
         buyer_name=extracted.get("buyer_name", "Unknown Buyer"),
         brand_name=extracted.get("brand_name", ""),
@@ -710,7 +776,7 @@ def create_or_revise_po_from_extraction(
         stored_pdf_path=stored_pdf_path,
         email_subject=email_subject,
         email_body_excerpt=email_body[:600],
-        raw_extracted_json=json.dumps(extracted),
+        raw_extracted_json=json.dumps(extracted_for_json),
         assigned_manager_id=assigned_manager_id,
         assigned_merchandiser_id=assigned_merchandiser_id,
     )
@@ -773,17 +839,21 @@ def create_or_revise_po_from_extraction(
     try:
         for sdef in style_defs:
             page_idx = int(sdef.get("start_page") or 0)
-            thumb = (
-                extract_thumbnail_from_pdf(
-                    clean_pdf_bytes,
-                    sdef["style_name"],
-                    po.buyer_name,
-                    page_index=page_idx,
-                    doc=shared_pdf_doc,
+            emb_img = sdef.get("embedded_image_bytes")
+            if emb_img:
+                _, thumb = save_checkpoint_photo(emb_img, f"xls_garment_{uuid.uuid4().hex[:8]}.png", "image/png")
+            else:
+                thumb = (
+                    extract_thumbnail_from_pdf(
+                        clean_pdf_bytes,
+                        sdef["style_name"],
+                        po.buyer_name,
+                        page_index=page_idx,
+                        doc=shared_pdf_doc,
+                    )
+                    if (shared_pdf_doc is not None or clean_pdf_bytes)
+                    else generate_style_thumbnail_png(sdef["style_name"], po.buyer_name, sdef.get("garment_category", ""))
                 )
-                if (shared_pdf_doc is not None or clean_pdf_bytes)
-                else generate_style_thumbnail_png(sdef["style_name"], po.buyer_name, sdef.get("garment_category", ""))
-            )
             unit_fob = float(sdef.get("fob_price") or 0.0)
             if not unit_fob and int(sdef.get("total_pieces") or 0) > 0:
                 unit_fob = round(float(sdef.get("total_value") or 0.0) / max(int(sdef.get("total_pieces") or 1), 1), 2)
@@ -810,6 +880,12 @@ def create_or_revise_po_from_extraction(
                 compliance_checklist_json=json.dumps(sdef.get("compliance_checklist") or []),
                 artwork_specs_json=json.dumps(sdef.get("artwork_specs") or []),
                 revision_comments_json=json.dumps(sdef.get("revision_comments") or []),
+                size_spec_chart_json=json.dumps(sdef.get("size_spec_chart") or []),
+                packaging_notes=sdef.get("packaging_notes") or "",
+                shared_fabric_ref=sdef.get("shared_fabric_ref") or "",
+                requested_shipment_window=sdef.get("requested_shipment_window") or "",
+                requested_extension_days=sdef.get("requested_extension_days"),
+                factory_schedule_json=json.dumps(sdef.get("factory_schedule") or {}),
                 inputs_readiness_json=json.dumps(default_inputs_readiness(sdef.get("inputs_readiness"))),
                 fabric_description=sdef.get("fabric_description") or po.fabric_description,
                 colors_json=json.dumps(sdef.get("colors") or extracted.get("colors") or []),
@@ -842,6 +918,7 @@ def create_or_revise_po_from_extraction(
                 spec_status=st_spec_status,
                 colorways_lab_dip=sdef.get("colorways_lab_dip"),
                 colorways_strike_off=sdef.get("colorways_strike_off"),
+                checkpoint_overrides=sdef.get("checkpoint_overrides"),
             )
     finally:
         if shared_pdf_doc is not None:
