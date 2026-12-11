@@ -3,9 +3,9 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 
 import fitz
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 # Cap PyMuPDF's global C pixmap/image cache to 16 MB (down from 256 MB default!)
@@ -16,7 +16,8 @@ except Exception:
     pass
 
 from app.config import PHOTOS_DIR, TECH_PACKS_DIR, UPLOADS_DIR, settings
-from app.database import Base, SessionLocal, engine, ensure_schema_columns
+from app.database import Base, SessionLocal, database_engine_kind, engine, ensure_schema_columns
+from app.services.storage import read_r2_object, storage_backend_status
 from app.routers import (
     auth as auth_router,
     checkpoints,
@@ -90,6 +91,20 @@ app.mount("/media/photos", StaticFiles(directory=str(PHOTOS_DIR)), name="photos"
 app.mount("/media/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
 app.mount("/media/tech_packs", StaticFiles(directory=str(TECH_PACKS_DIR)), name="tech_packs")
 
+
+@app.get("/media/r2/{key:path}")
+def serve_r2_media(key: str):
+    """Serves proof photos, garment thumbnails & tech packs stored in private Cloudflare R2 / S3 buckets."""
+    try:
+        data, ctype = read_r2_object(key)
+    except Exception:
+        raise HTTPException(status_code=404, detail="Media object not found")
+    return Response(
+        content=data,
+        media_type=ctype,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
 app.include_router(auth_router.router)
 app.include_router(styles.router)
 app.include_router(vendors.router)
@@ -107,9 +122,11 @@ app.include_router(jarvis_router.router)
 def health():
     return {
         "status": "ok",
-        "version": "3.1.0",
+        "version": "3.2.0",
         "app": settings.app_name,
         "company": settings.company_name,
+        "database": database_engine_kind(),
+        "storage": storage_backend_status(),
         "scheduler": scheduler.status(),
     }
 

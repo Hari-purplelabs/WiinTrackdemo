@@ -1,27 +1,63 @@
+from __future__ import annotations
+
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from app.config import settings
 
-connect_args = {"check_same_thread": False} if settings.database_url.startswith("sqlite") else {}
-engine = create_engine(settings.database_url, connect_args=connect_args, future=True)
+
+def _normalize_database_url(raw_url: str) -> str:
+    url = (raw_url or "").strip()
+    # Neon, Supabase, Heroku & Render sometimes emit legacy `postgres://` scheme; SQLAlchemy 2.x requires `postgresql://`
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://") :]
+    return url
+
+
+EFFECTIVE_DATABASE_URL = _normalize_database_url(settings.database_url)
+IS_SQLITE = EFFECTIVE_DATABASE_URL.startswith("sqlite")
+
+
+def database_engine_kind() -> str:
+    if IS_SQLITE:
+        return "sqlite"
+    if EFFECTIVE_DATABASE_URL.startswith("postgresql"):
+        return "postgresql"
+    return "other"
+
+
+if IS_SQLITE:
+    engine = create_engine(
+        EFFECTIVE_DATABASE_URL,
+        connect_args={"check_same_thread": False},
+        future=True,
+    )
+else:
+    # Serverless Postgres (Neon / Supabase) closes idle TLS sockets; pre_ping + recycle prevents stale EOF errors
+    engine = create_engine(
+        EFFECTIVE_DATABASE_URL,
+        pool_pre_ping=True,
+        pool_recycle=240,
+        pool_size=5,
+        max_overflow=10,
+        future=True,
+    )
+
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, future=True)
 Base = declarative_base()
 
 
 def ensure_schema_columns() -> None:
-    """Safe additive SQLite column migration for existing databases."""
-    if not settings.database_url.startswith("sqlite"):
-        return
+    """Safe additive column migrations for both SQLite and PostgreSQL databases."""
     migrations = {
         "purchase_orders": [
             ("document_type", "VARCHAR(40) DEFAULT 'commercial_po'"),
-            ("is_rfq", "BOOLEAN DEFAULT 0 NOT NULL"),
+            ("is_rfq", "BOOLEAN DEFAULT FALSE NOT NULL" if not IS_SQLITE else "BOOLEAN DEFAULT 0 NOT NULL"),
             ("order_phase", "VARCHAR(80) DEFAULT ''"),
         ],
         "styles": [
             ("document_type", "VARCHAR(40) DEFAULT 'commercial_po'"),
-            ("is_rfq", "BOOLEAN DEFAULT 0 NOT NULL"),
+            ("is_rfq", "BOOLEAN DEFAULT FALSE NOT NULL" if not IS_SQLITE else "BOOLEAN DEFAULT 0 NOT NULL"),
             ("spec_status", "VARCHAR(40) DEFAULT 'complete'"),
             ("sample_size", "VARCHAR(80) DEFAULT ''"),
             ("photo_size", "VARCHAR(60) DEFAULT ''"),
@@ -33,14 +69,19 @@ def ensure_schema_columns() -> None:
         ],
     }
     with engine.begin() as conn:
-        for table, cols in migrations.items():
-            existing_rows = conn.execute(text(f"PRAGMA table_info({table})")).fetchall()
-            if not existing_rows:
-                continue
-            existing = {r[1] for r in existing_rows}
-            for col_name, col_ddl in cols:
-                if col_name not in existing:
-                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_ddl}"))
+        if IS_SQLITE:
+            for table, cols in migrations.items():
+                existing_rows = conn.execute(text(f"PRAGMA table_info({table})")).fetchall()
+                if not existing_rows:
+                    continue
+                existing = {r[1] for r in existing_rows}
+                for col_name, col_ddl in cols:
+                    if col_name not in existing:
+                        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_ddl}"))
+        else:
+            for table, cols in migrations.items():
+                for col_name, col_ddl in cols:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col_name} {col_ddl}"))
 
 
 def get_db():

@@ -48,7 +48,7 @@ from app.services.pdf_repair import (
 from app.services.po_extractor import UnsupportedDocumentError, extract_po_document
 from app.services.po_factory import create_or_revise_po_from_extraction
 from app.services.sheet_sync import export_excel_in_background
-from app.services.storage import save_uploaded_pdf
+from app.services.storage import has_stored_file, read_stored_file_bytes, save_uploaded_pdf
 from app.services.tech_pack_parsers import (
     detect_visual_pages_needing_vision,
     enrich_visual_pages_with_gemini,
@@ -94,7 +94,7 @@ def serialize_po(
     except Exception:
         raw_ext = {}
 
-    has_pdf = bool(po.stored_pdf_path and Path(po.stored_pdf_path).is_file())
+    has_pdf = has_stored_file(po.stored_pdf_path)
     vision_model_used = (
         raw_ext.get("vision_model_used")
         or (raw_ext.get("vision_data") or {}).get("model_used")
@@ -383,7 +383,7 @@ def order_book(
                 "value_inr": val_inr,
                 "port_of_loading": po.port_of_loading,
                 "payment_terms": po.payment_terms,
-                "has_stored_pdf": bool(po.stored_pdf_path and Path(po.stored_pdf_path).is_file()),
+                "has_stored_pdf": has_stored_file(po.stored_pdf_path),
                 "source_filename": po.source_filename or "",
                 "manager_name": users_map[po.assigned_manager_id].name if po.assigned_manager_id in users_map else "Unassigned",
                 "merchandiser_name": po_merch_label,
@@ -709,12 +709,12 @@ def view_po_pdf(
     po = db.query(PurchaseOrder).filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None)).first()
     if not po:
         raise HTTPException(status_code=404, detail="Purchase Order not found")
-    pdf_path = Path(po.stored_pdf_path or "")
-    if not po.stored_pdf_path or not pdf_path.is_file():
+    pdf_bytes = read_stored_file_bytes(po.stored_pdf_path)
+    if not pdf_bytes:
         raise HTTPException(status_code=404, detail="Original PDF not stored for this order")
     safe_name = (po.source_filename or f"order_{po_id}.pdf").replace('"', "")
-    return FileResponse(
-        path=str(pdf_path),
+    return Response(
+        content=pdf_bytes,
         media_type="application/pdf",
         headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
     )
@@ -735,13 +735,13 @@ def render_po_pdf_page(
     po = db.query(PurchaseOrder).filter(PurchaseOrder.id == po_id, PurchaseOrder.deleted_at.is_(None)).first()
     if not po:
         raise HTTPException(status_code=404, detail="Purchase Order not found")
-    pdf_path = Path(po.stored_pdf_path or "")
-    if not po.stored_pdf_path or not pdf_path.is_file():
+    pdf_bytes = read_stored_file_bytes(po.stored_pdf_path)
+    if not pdf_bytes:
         raise HTTPException(status_code=404, detail="Original PDF not stored for this order")
 
     doc = None
     try:
-        doc = fitz.open(str(pdf_path))
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
         total_pages = len(doc)
         if page_num < 1 or page_num > total_pages:
             raise HTTPException(status_code=404, detail=f"Page {page_num} out of range (1..{total_pages})")
@@ -790,14 +790,12 @@ def run_vision_ocr_on_po(
     if not po:
         raise HTTPException(status_code=404, detail="Purchase Order not found")
 
-    pdf_path = Path(po.stored_pdf_path or "")
-    if not po.stored_pdf_path or not pdf_path.is_file():
+    pdf_bytes = read_stored_file_bytes(po.stored_pdf_path)
+    if not pdf_bytes:
         raise HTTPException(
             status_code=400,
             detail="Original PDF file is not stored for this order (seeded demo or missing upload). Re-upload the PDF to scan visual pages.",
         )
-
-    pdf_bytes = pdf_path.read_bytes()
     doc = None
     try:
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")

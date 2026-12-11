@@ -100,7 +100,7 @@ class PurchaseOrder(Base):
     forwarder = Column(String(120), default="")
 
     style_code = Column(String(120), default="", index=True)
-    style_name = Column(String(240), nullable=False)
+    style_name = Column(Text, nullable=False)
     season = Column(String(80), default="")
     hs_code = Column(String(60), default="")
     fabric_description = Column(Text, default="")
@@ -124,12 +124,12 @@ class PurchaseOrder(Base):
     extraction_engine = Column(String(80), default="")
     confidence = Column(Float, default=0.95)
 
-    source_filename = Column(String(240), default="")
+    source_filename = Column(Text, default="")
     stored_pdf_path = Column(Text, default="")
-    email_subject = Column(String(280), default="")
+    email_subject = Column(Text, default="")
     email_body_excerpt = Column(Text, default="")
     tech_pack_linked = Column(Boolean, default=False)
-    tech_pack_filename = Column(String(240), default="")
+    tech_pack_filename = Column(Text, default="")
     raw_extracted_json = Column(Text, default="{}")
 
     assigned_manager_id = Column(Integer, ForeignKey("users.id"), nullable=True)
@@ -156,7 +156,7 @@ class Style(Base):
     id = Column(Integer, primary_key=True, index=True)
     po_id = Column(Integer, ForeignKey("purchase_orders.id"), nullable=False, index=True)
     style_code = Column(String(120), default="", index=True)
-    style_name = Column(String(240), nullable=False)
+    style_name = Column(Text, nullable=False)
     garment_category = Column(String(120), default="")
     season = Column(String(40), default="")
     pdm_number = Column(String(120), default="")
@@ -177,7 +177,7 @@ class Style(Base):
     thumbnail_url = Column(Text, default="")
 
     # Tech Pack attachment metadata
-    tech_pack_filename = Column(String(240), default="")
+    tech_pack_filename = Column(Text, default="")
     tech_pack_url = Column(Text, default="")
     tech_pack_notes = Column(Text, default="")
 
@@ -239,7 +239,7 @@ class PORevision(Base):
     from_revision = Column(String(20), default="00")
     to_revision = Column(String(20), default="01")
     diffs_json = Column(Text, default="[]")
-    source_filename = Column(String(240), default="")
+    source_filename = Column(Text, default="")
     acknowledged_by_merchandiser = Column(Boolean, default=False)
     acknowledged_by_manager = Column(Boolean, default=False)
     acknowledged_at = Column(DateTime(timezone=True), nullable=True)
@@ -350,7 +350,7 @@ class CheckpointPhoto(Base):
     po_id = Column(Integer, ForeignKey("purchase_orders.id"), nullable=False, index=True)
     file_path = Column(Text, nullable=False)
     public_url = Column(Text, nullable=False)
-    original_filename = Column(String(240), default="")
+    original_filename = Column(Text, default="")
     mime_type = Column(String(80), default="image/jpeg")
     file_size_bytes = Column(Integer, default=0)
     capture_source = Column(String(32), default="live_camera")
@@ -414,7 +414,7 @@ class NotificationLog(Base):
     channel = Column(String(24), nullable=False, index=True)
     escalation_level = Column(Integer, default=1)
     event_type = Column(String(48), nullable=False)
-    title = Column(String(240), nullable=False)
+    title = Column(Text, nullable=False)
     message_body = Column(Text, nullable=False)
 
     delivery_status = Column(String(40), default="sent", index=True)

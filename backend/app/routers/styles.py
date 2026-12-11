@@ -47,7 +47,7 @@ from app.services.po_factory import (
     generate_style_thumbnail_png,
 )
 from app.services.sheet_sync import export_excel_in_background
-from app.services.storage import save_checkpoint_photo, save_tech_pack
+from app.services.storage import has_stored_file, read_stored_file_bytes, save_checkpoint_photo, save_tech_pack
 from app.services.tech_pack_parsers import release_pdf_memory
 
 router = APIRouter(prefix="/api/styles", tags=["styles"])
@@ -556,14 +556,14 @@ def serialize_style(
     }
 
     if include_full_po:
-        pdf_path = Path(po.stored_pdf_path or "")
-        has_pdf = bool(po.stored_pdf_path and pdf_path.is_file())
+        pdf_bytes = read_stored_file_bytes(po.stored_pdf_path) if has_stored_file(po.stored_pdf_path) else None
+        has_pdf = bool(pdf_bytes)
         pdf_page_count = 0
         style_pdf_pages: List[int] = []
-        if has_pdf:
+        if has_pdf and pdf_bytes:
             doc = None
             try:
-                doc = fitz.open(str(pdf_path))
+                doc = fitz.open(stream=pdf_bytes, filetype="pdf")
                 pdf_page_count = len(doc)
                 # Find pages specifically belonging to this style_code (crucial for 19-style WavePLM bundles!)
                 code_needle = (style.style_code or "").strip().upper()
