@@ -11,6 +11,13 @@ def _normalize_database_url(raw_url: str) -> str:
     # Neon, Supabase, Heroku & Render sometimes emit legacy `postgres://` scheme; SQLAlchemy 2.x requires `postgresql://`
     if url.startswith("postgres://"):
         url = "postgresql://" + url[len("postgres://") :]
+    # If SQLAlchemy dialect specifies `postgresql+psycopg://` (Neon's SQLAlchemy snippet), fall back cleanly to
+    # psycopg2 if psycopg v3 isn't installed in the environment.
+    if url.startswith("postgresql+psycopg://"):
+        try:
+            import psycopg  # noqa: F401
+        except ImportError:
+            url = "postgresql+psycopg2://" + url[len("postgresql+psycopg://") :]
     return url
 
 
