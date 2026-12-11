@@ -35,7 +35,9 @@ def _load_dotenv_file(env_path: Path) -> None:
         pass
 
 
+_load_dotenv_file(BASE_DIR / ".env.local")
 _load_dotenv_file(BASE_DIR / ".env")
+_load_dotenv_file(PROJECT_ROOT / ".env.local")
 _load_dotenv_file(PROJECT_ROOT / ".env")
 
 

@@ -5,6 +5,10 @@ __pycache__/
 .venv/
 venv/
 .env
+.env.local
+.env.*.local
+.neon
+node_modules/
 backend/wintrack.db*
 backend/storage/
 
@@ -18,3 +22,6 @@ frontend/android/app/build/
 # OS & editor files
 .DS_Store
 Thumbs.db
+.neon
+node_modules/
+.env.local
