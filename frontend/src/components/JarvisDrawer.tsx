@@ -11,9 +11,11 @@ import {
   Calendar,
   CalendarPlus,
   CheckCircle2,
+  ClipboardCheck,
   Clock,
   Download,
   ExternalLink,
+  GraduationCap,
   History,
   Layers,
   MapPin,
@@ -30,7 +32,9 @@ import {
   Send,
   Sparkles,
   Square,
+  StickyNote,
   Trash2,
+  Truck,
   UserCheck,
   Users,
   Volume2,
@@ -123,6 +127,11 @@ const TOOL_FRIENDLY_NAMES: Record<string, string> = {
   propose_reassign_style: "Preparing Reassignment card…",
   propose_pin_style: "Preparing Pin Style action…",
   propose_escalation_sweep: "Preparing Escalation Check…",
+  track_courier_consignment: "Tracking courier AWB / consignment…",
+  get_waiting_on_buyer_lab: "Checking aging buyer & lab approvals…",
+  propose_pin_entity_note: "Preparing Pinned Meeting Summary…",
+  propose_ceo_quick_task: "Preparing CEO Quick Task…",
+  propose_merchandiser_handover: "Preparing Merchandiser Handover & Classroom…",
   save_executive_memory: "Saving to Executive Memory…",
 };
 
@@ -1822,7 +1831,19 @@ export default function JarvisDrawer({
                       </span>
 
                       {m.status === "scheduled" && (
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              sendMessage(
+                                `Draft and pin a concise meeting summary & key keep-in-mind takeaways from our meeting "${m.title}" (${m.agenda || "review"}) on the relevant Brand, PO, or Style.`
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-[#F0D5C5] bg-[#FFF8F4] px-2.5 py-1 text-[11px] font-semibold text-[#C25427] hover:bg-[#FFF0E6]"
+                          >
+                            <Pin className="h-3 w-3" />
+                            Pin Summary
+                          </button>
                           <a
                             href={api.meetingIcsUrl(m.id)}
                             download={`wiintrack-meeting-${m.id}.ics`}
@@ -1965,8 +1986,12 @@ function ActionConfirmationCard({
       <CalendarPlus className="h-4 w-4 text-[#1E5AA8]" />
     ) : action.type === "reassign_style" ? (
       <UserCheck className="h-4 w-4 text-[#3F6951]" />
-    ) : action.type === "pin_style" ? (
+    ) : action.type === "pin_style" || action.type === "pin_entity_note" ? (
       <Pin className="h-4 w-4 text-[#8E5D0C]" />
+    ) : action.type === "create_ceo_task" ? (
+      <ClipboardCheck className="h-4 w-4 text-[#DC5F30]" />
+    ) : action.type === "execute_handover" ? (
+      <GraduationCap className="h-4 w-4 text-[#1E5AA8]" />
     ) : (
       <Bell className="h-4 w-4 text-[#DC5F30]" />
     );
@@ -1982,7 +2007,13 @@ function ActionConfirmationCard({
             ? "Post CEO Comment"
             : action.type === "reassign_style"
               ? "Confirm Reassignment"
-              : "Confirm & Execute";
+              : action.type === "pin_entity_note"
+                ? "Pin Meeting Note"
+                : action.type === "create_ceo_task"
+                  ? "Assign CEO Task"
+                  : action.type === "execute_handover"
+                    ? "Execute Handover & Classroom"
+                    : "Confirm & Execute";
 
   const isDone = action.status === "executed";
   const isDismissed = action.status === "dismissed";

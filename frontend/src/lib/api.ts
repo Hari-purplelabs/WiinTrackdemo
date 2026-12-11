@@ -3,14 +3,19 @@ import type {
   AppSettingsData,
   AuthUser,
   BuyerDossierData,
+  CeoQuickTaskItem,
   CheckpointCommentItem,
   CheckpointItem,
   ColorwayItem,
+  CourierDispatchMatch,
+  EntityNoteItem,
+  EntityNotesBundle,
   JarvisMeetingItem,
   JarvisMemoryItem,
   JarvisMessageItem,
   JarvisRadarData,
   JarvisSessionSummary,
+  MerchandiserHandoverItem,
   NotificationLogItem,
   OrderBookRow,
   PersonPerformanceData,
@@ -20,6 +25,7 @@ import type {
   UserItem,
   VendorDetailData,
   VendorItem,
+  WaitingExternalItem,
 } from "./types";
 
 export const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
@@ -495,4 +501,94 @@ export const api = {
   cancelJarvisMeeting: (meetingId: number) =>
     req<{ cancelled: boolean; id: number }>(`/api/jarvis/meetings/${meetingId}/cancel`, { method: "POST" }),
   meetingIcsUrl: (meetingId: number) => `${API_BASE}/api/jarvis/meetings/${meetingId}/ics`,
+
+  // Workspace Ops: 4-Level Notes, CEO Quick Tasks, Waiting External, Courier Tracker, Handover Classroom & Production Controls
+  getEntityNotes: (scopeType: "brand" | "po" | "style", scopeKey: string, includeInherited = true) =>
+    req<EntityNotesBundle>(
+      `/api/ops/notes?scope_type=${encodeURIComponent(scopeType)}&scope_key=${encodeURIComponent(scopeKey)}&include_inherited=${includeInherited}`
+    ),
+  createEntityNote: (payload: {
+    scope_type: "brand" | "po" | "style";
+    scope_key: string;
+    body: string;
+    note_kind?: "comment" | "meeting_summary" | "directive";
+    title?: string;
+    pinned?: boolean;
+    meeting_id?: number | null;
+  }) => req<EntityNoteItem>("/api/ops/notes", { method: "POST", body: JSON.stringify(payload) }),
+  togglePinEntityNote: (noteId: number, pinned: boolean) =>
+    req<EntityNoteItem>(`/api/ops/notes/${noteId}/pin`, { method: "PATCH", body: JSON.stringify({ pinned }) }),
+  deleteEntityNote: (noteId: number) =>
+    req<{ deleted: boolean; id: number }>(`/api/ops/notes/${noteId}`, { method: "DELETE" }),
+
+  listQuickTasks: (assignedToId?: number, includeDone = true) => {
+    const sp = new URLSearchParams({ include_done: String(includeDone) });
+    if (assignedToId) sp.set("assigned_to_id", String(assignedToId));
+    return req<{ tasks: CeoQuickTaskItem[] }>(`/api/ops/tasks?${sp.toString()}`);
+  },
+  createQuickTask: (payload: {
+    assigned_to_id: number;
+    title: string;
+    instructions?: string;
+    due_in_hours?: number;
+    priority?: "normal" | "urgent";
+    style_id?: number | null;
+    po_id?: number | null;
+  }) => req<CeoQuickTaskItem>("/api/ops/tasks", { method: "POST", body: JSON.stringify(payload) }),
+  updateQuickTask: (taskId: number, payload: { status: "open" | "in_progress" | "done"; completion_note?: string }) =>
+    req<CeoQuickTaskItem>(`/api/ops/tasks/${taskId}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  uploadQuickTaskPhoto: (taskId: number, file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return req<{ completion_photo_url: string }>(`/api/ops/tasks/${taskId}/photo`, { method: "POST", body: fd });
+  },
+
+  listWaitingExternal: () =>
+    req<{ total: number; critical_count: number; items: WaitingExternalItem[] }>("/api/ops/waiting-external"),
+  trackCourier: (q = "") =>
+    req<{
+      query: string;
+      direct_lookup: { awb: string; clean_code: string; carrier: string; tracking_url: string } | null;
+      matched_dispatches: CourierDispatchMatch[];
+    }>(`/api/ops/track-courier?q=${encodeURIComponent(q)}`),
+  logCourierTrackingUpdate: (cpId: number, payload: { courier_awb?: string; tracking_note: string }) =>
+    req<{ ok: boolean; checkpoint_id: number; remarks: string }>(`/api/ops/checkpoints/${cpId}/tracking-update`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  listHandovers: () => req<{ handovers: MerchandiserHandoverItem[] }>("/api/ops/handovers"),
+  createHandover: (payload: {
+    from_user_id: number;
+    to_user_id: number;
+    style_ids?: number[];
+    reason?: string;
+    custom_steps?: string[];
+  }) => req<MerchandiserHandoverItem>("/api/ops/handovers", { method: "POST", body: JSON.stringify(payload) }),
+  acknowledgeHandoverStyle: (handoverId: number, styleId: number) =>
+    req<MerchandiserHandoverItem>(`/api/ops/handovers/${handoverId}/acknowledge/${styleId}`, { method: "POST" }),
+
+  addVendorCategoryInline: (category: string) =>
+    req<{ vendor_categories: string[] }>("/api/ops/vendor-categories", {
+      method: "POST",
+      body: JSON.stringify({ category }),
+    }),
+  changeOwnPassword: (currentPassword: string, newPassword: string) =>
+    req<{ ok: boolean; message: string }>("/api/ops/change-password", {
+      method: "POST",
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    }),
+  resetStaffPassword: (userId: number, newPassword: string) =>
+    req<{ ok: boolean; message: string }>(`/api/ops/reset-password/${userId}`, {
+      method: "POST",
+      body: JSON.stringify({ new_password: newPassword }),
+    }),
+  clearDemoData: (confirmPhrase: string, keepVendors = false) =>
+    req<{ ok: boolean; message: string; cleared: { orders: number; styles: number; vendors: number } }>(
+      "/api/ops/clear-demo-data",
+      {
+        method: "POST",
+        body: JSON.stringify({ confirm_phrase: confirmPhrase, keep_vendors: keepVendors }),
+      }
+    ),
 };

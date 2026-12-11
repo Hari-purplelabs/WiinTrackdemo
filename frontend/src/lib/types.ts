@@ -1066,3 +1066,145 @@ export interface JarvisMeetingItem {
   google_calendar_url: string;
   created_at: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// WORKSPACE OPS: 4-LEVEL NOTES, CEO TASKS, WAITING EXTERNAL, COURIER & HANDOVER
+// ---------------------------------------------------------------------------
+
+export interface EntityNoteItem {
+  id: number;
+  scope_type: "brand" | "po" | "style" | string;
+  scope_key: string;
+  note_kind: "comment" | "meeting_summary" | "directive" | string;
+  title: string;
+  body: string;
+  pinned: boolean;
+  meeting_id: number | null;
+  author_id: number;
+  author_name: string;
+  author_role: string;
+  inherited_from: string;
+  created_at: string | null;
+}
+
+export interface EntityNotesBundle {
+  scope_type: string;
+  scope_key: string;
+  pinned_directives: EntityNoteItem[];
+  comments: EntityNoteItem[];
+}
+
+export interface CeoQuickTaskItem {
+  id: number;
+  title: string;
+  instructions: string;
+  assigned_to_id: number;
+  assigned_to_name: string;
+  assigned_to_phone: string;
+  assigned_by_id: number;
+  assigned_by_name: string;
+  style_id: number | null;
+  style_name: string;
+  po_id: number | null;
+  due_at: string | null;
+  is_overdue: boolean;
+  priority: "normal" | "urgent" | string;
+  status: "open" | "in_progress" | "done" | string;
+  completion_note: string;
+  completion_photo_url: string;
+  completed_at: string | null;
+  created_at: string | null;
+}
+
+export interface WaitingExternalItem {
+  checkpoint_id: number;
+  style_id: number;
+  po_id: number;
+  buyer_name: string;
+  po_number: string;
+  style_code: string;
+  style_name: string;
+  thumbnail_url: string;
+  stage_key: string;
+  stage_label: string;
+  status: string;
+  external_party: string;
+  merchandiser_id: number | null;
+  merchandiser_name: string;
+  shipment_date: string | null;
+  sent_at: string | null;
+  sent_label: string;
+  days_waiting: number;
+  hours_waiting: number;
+  urgency: "critical" | "high" | "normal" | string;
+  courier_awb: string;
+  carrier: string;
+  tracking_url: string;
+  whatsapp_draft: string;
+  email_subject: string;
+  email_body: string;
+  mailto_url: string;
+  whatsapp_share_url: string;
+}
+
+export interface CourierDispatchMatch {
+  checkpoint_id: number;
+  style_id: number;
+  po_id: number;
+  buyer_name: string;
+  po_number: string;
+  style_name: string;
+  stage_label: string;
+  status: string;
+  merchandiser_name: string;
+  courier_awb: string;
+  carrier: string;
+  tracking_url: string;
+  sent_at: string | null;
+  days_in_transit_or_wait: number;
+  external_party: string;
+  remarks: string;
+}
+
+export interface HandoverStyleBriefing {
+  style_id: number;
+  po_id: number;
+  buyer_name: string;
+  po_number: string;
+  style_code: string;
+  style_name: string;
+  thumbnail_url: string;
+  total_pieces: number;
+  shipment_date: string | null;
+  days_to_ship: number | null;
+  fabric_description: string;
+  pinned_directives: Array<{ scope: string; title: string; body: string; author: string }>;
+  penalty_flags: string[];
+  completed_count: number;
+  total_steps: number;
+  completed_steps: Array<{ stage_label: string; proof_url: string; remarks: string }>;
+  active_steps: Array<{ checkpoint_id: number; stage_label: string; target_date: string | null; lag_hours: number; lag_human: string; delay_reason: string }>;
+  waiting_external: Array<{ stage_label: string; external_party: string; courier_awb: string; tracking_url: string }>;
+  rejections: string[];
+  vendors: Array<{ id: number; name: string; category: string; contact_person: string; phone: string; stage_label: string }>;
+  recent_comments: string[];
+  first_24h_checklist: string[];
+}
+
+export interface MerchandiserHandoverItem {
+  id: number;
+  from_user_id: number;
+  from_user_name: string;
+  to_user_id: number;
+  to_user_name: string;
+  initiated_by_name: string;
+  reason: string;
+  status: "in_progress" | "completed" | string;
+  total_styles: number;
+  acknowledged_count: number;
+  acknowledged_style_ids: number[];
+  style_ids: number[];
+  briefings: HandoverStyleBriefing[];
+  completed_at: string | null;
+  created_at: string | null;
+}

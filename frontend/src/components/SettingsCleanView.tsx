@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Activity, Bell, CheckCircle2, ExternalLink, KeyRound, Palette, Plus, Save, Sparkles, X } from "lucide-react";
+import { Activity, AlertTriangle, Bell, CheckCircle2, ExternalLink, KeyRound, Lock, Palette, Plus, Save, ShieldAlert, Sparkles, Trash2, X } from "lucide-react";
 import type { AppSettingsData } from "@/lib/types";
 import { api } from "@/lib/api";
 import { registerWebPushServiceWorker } from "@/lib/native";
@@ -9,11 +9,12 @@ import { registerWebPushServiceWorker } from "@/lib/native";
 interface Props {
   settings: AppSettingsData;
   onUpdated: (next: AppSettingsData) => void;
+  onRefreshParent?: () => void;
 }
 
-export default function SettingsCleanView({ settings, onUpdated }: Props) {
+export default function SettingsCleanView({ settings, onUpdated, onRefreshParent }: Props) {
   const [form, setForm] = useState<AppSettingsData>(settings);
-  const [section, setSection] = useState<"alerts" | "display" | "photos" | "vendors" | "integrations">("alerts");
+  const [section, setSection] = useState<"alerts" | "display" | "photos" | "vendors" | "integrations" | "security">("alerts");
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState("");
   const [imapMsg, setImapMsg] = useState("");
@@ -24,6 +25,16 @@ export default function SettingsCleanView({ settings, onUpdated }: Props) {
   const [geminiStatus, setGeminiStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [newVendorCat, setNewVendorCat] = useState("");
   const [newStageLabel, setNewStageLabel] = useState("");
+
+  // Production Go-Live & Security controls
+  const [curPw, setCurPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [pwSaving, setPwSaving] = useState(false);
+  const [pwNotice, setPwNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [clearPhrase, setClearPhrase] = useState("");
+  const [keepVendors, setKeepVendors] = useState(true);
+  const [clearingDemo, setClearingDemo] = useState(false);
+  const [clearNotice, setClearNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     setForm(settings);
@@ -182,6 +193,7 @@ export default function SettingsCleanView({ settings, onUpdated }: Props) {
             ["photos", "Photos"],
             ["vendors", "Vendor Types & Steps"],
             ["integrations", "FX, Email & APIs"],
+            ["security", "Go-Live & Security"],
           ] as const
         ).map(([key, label]) => (
           <button
@@ -619,6 +631,151 @@ export default function SettingsCleanView({ settings, onUpdated }: Props) {
             </div>
           </div>
         </section>
+      )}
+
+      {section === "security" && (
+        <div className="space-y-5">
+          {/* Change Own Password */}
+          <section className="wt-card space-y-4 p-6 text-xs">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-[#FFF3EC] text-[#DC5F30]">
+                <Lock className="h-5 w-5" />
+              </div>
+              <div>
+                <h2 className="font-serif text-xl font-semibold text-[#141413]">Change CEO Account Password</h2>
+                <p className="mt-0.5 text-[#6B6860]">
+                  Replace the initial password before going live with your Tiruppur factory team. You can also reset any manager or merchandiser&apos;s password from <strong>Assignments</strong>.
+                </p>
+              </div>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!curPw || !newPw) return;
+                setPwSaving(true);
+                setPwNotice(null);
+                try {
+                  const res = await api.changeOwnPassword(curPw, newPw);
+                  setPwNotice({ ok: true, text: res.message });
+                  setCurPw("");
+                  setNewPw("");
+                } catch (err) {
+                  setPwNotice({ ok: false, text: String(err).replace(/^ApiError:\s*|^Error:\s*/i, "") });
+                } finally {
+                  setPwSaving(false);
+                }
+              }}
+              className="grid grid-cols-1 gap-3 sm:grid-cols-3"
+            >
+              <input
+                type="password"
+                required
+                value={curPw}
+                onChange={(e) => setCurPw(e.target.value)}
+                placeholder="Current password"
+                className="rounded-xl border border-[#E6E2D8] bg-white px-3.5 py-2.5 outline-none focus:border-[#DC5F30]"
+              />
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={newPw}
+                onChange={(e) => setNewPw(e.target.value)}
+                placeholder="New password (min 6 chars)"
+                className="rounded-xl border border-[#E6E2D8] bg-white px-3.5 py-2.5 outline-none focus:border-[#DC5F30]"
+              />
+              <button
+                type="submit"
+                disabled={pwSaving || !curPw || newPw.length < 6}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#161514] px-4 py-2.5 font-semibold text-white hover:bg-[#DC5F30] disabled:opacity-40"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                {pwSaving ? "Updating..." : "Update Password"}
+              </button>
+            </form>
+            {pwNotice && (
+              <div
+                className={`rounded-xl px-3.5 py-2.5 font-semibold ${
+                  pwNotice.ok ? "bg-[#EDF3EE] text-[#2F5941]" : "bg-[#FBF1F0] text-[#9E4742]"
+                }`}
+              >
+                {pwNotice.text}
+              </div>
+            )}
+          </section>
+
+          {/* Production Handover: Clear Demo Data */}
+          <section className="wt-card space-y-4 border border-[#F0D4CF] bg-[#FFFDFC] p-6 text-xs">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-[#FBF1F0] text-[#9E4742]">
+                <ShieldAlert className="h-5 w-5" />
+              </div>
+              <div>
+                <h2 className="font-serif text-xl font-semibold text-[#141413]">
+                  Production Handover · Clear Demo Orders &amp; Start Clean
+                </h2>
+                <p className="mt-1 leading-relaxed text-[#5B5852]">
+                  When you are ready to hand Wiintrack Exports to your real Tiruppur team, use this 1-click production reset to clear all sample/demo POs, styles, checkpoints, proof photos, alerts, and handovers.
+                  <strong> Your Team accounts, Settings, Gemini API key, and Jarvis Executive Memory are preserved safely.</strong>
+                </p>
+              </div>
+            </div>
+
+            <label className="inline-flex items-center gap-2 rounded-xl border border-[#EFECE4] bg-[#FAF9F5] px-3.5 py-2.5 font-semibold text-[#161514]">
+              <input
+                type="checkbox"
+                checked={keepVendors}
+                onChange={(e) => setKeepVendors(e.target.checked)}
+              />
+              Keep existing Tiruppur outside vendors directory (recommended)
+            </label>
+
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              <input
+                value={clearPhrase}
+                onChange={(e) => setClearPhrase(e.target.value)}
+                placeholder='Type CLEAR DEMO to unlock reset'
+                className="w-64 rounded-xl border border-[#E8C8C5] bg-white px-3.5 py-2.5 font-mono text-xs uppercase outline-none focus:border-[#9E4742]"
+              />
+              <button
+                type="button"
+                disabled={clearingDemo || clearPhrase.trim().toUpperCase() !== "CLEAR DEMO"}
+                onClick={async () => {
+                  setClearingDemo(true);
+                  setClearNotice(null);
+                  try {
+                    const res = await api.clearDemoData(clearPhrase.trim().toUpperCase(), keepVendors);
+                    setClearNotice({ ok: true, text: res.message });
+                    setClearPhrase("");
+                    onRefreshParent?.();
+                  } catch (err) {
+                    setClearNotice({ ok: false, text: String(err).replace(/^ApiError:\s*|^Error:\s*/i, "") });
+                  } finally {
+                    setClearingDemo(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#A63A35] px-4 py-2.5 font-semibold text-white transition hover:bg-[#8A2E2A] disabled:opacity-40"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {clearingDemo ? "Clearing Demo Data..." : "Clear Demo Data & Go Live"}
+              </button>
+            </div>
+            {clearNotice && (
+              <div
+                className={`rounded-xl px-3.5 py-2.5 font-semibold ${
+                  clearNotice.ok ? "bg-[#EDF3EE] text-[#2F5941]" : "bg-[#FBF1F0] text-[#9E4742]"
+                }`}
+              >
+                {clearNotice.text}
+              </div>
+            )}
+            <div className="flex items-center gap-1.5 text-[11px] text-[#8C8880]">
+              <AlertTriangle className="h-3.5 w-3.5 text-[#C25427]" />
+              This permanently clears orders and styles from the Neon PostgreSQL database. Only run when transitioning to live production.
+            </div>
+          </section>
+        </div>
       )}
     </div>
   );

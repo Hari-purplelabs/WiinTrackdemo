@@ -20,6 +20,32 @@ export default function VendorsView({ categories, canAdd = true, onOpenStyle, on
   const [q, setQ] = useState("");
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [showAdd, setShowAdd] = useState(false);
+  const [addingCat, setAddingCat] = useState(false);
+  const [newCatInput, setNewCatInput] = useState("");
+  const [catSaving, setCatSaving] = useState(false);
+  const [localCats, setLocalCats] = useState<string[]>(categories);
+
+  useEffect(() => {
+    setLocalCats(categories);
+  }, [categories]);
+
+  const handleAddInlineCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = newCatInput.trim();
+    if (!cleaned || catSaving) return;
+    setCatSaving(true);
+    try {
+      const res = await api.addVendorCategoryInline(cleaned);
+      setLocalCats(res.vendor_categories);
+      setSelectedCat(cleaned);
+      setForm((prev) => ({ ...prev, category: cleaned }));
+      setNewCatInput("");
+      setAddingCat(false);
+      onRefreshParent();
+    } finally {
+      setCatSaving(false);
+    }
+  };
 
   const [form, setForm] = useState({
     name: "",
@@ -91,7 +117,7 @@ export default function VendorsView({ categories, canAdd = true, onOpenStyle, on
           <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-4">
             <input required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Vendor name" className="rounded-xl border border-[#E6E2D8] px-3 py-2" />
             <select value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} className="rounded-xl border border-[#E6E2D8] px-3 py-2 font-semibold">
-              {categories.map((c) => (<option key={c} value={c}>{c}</option>))}
+              {localCats.map((c) => (<option key={c} value={c}>{c}</option>))}
             </select>
             <input value={form.contact_person} onChange={(e) => setForm({ ...form, contact_person: e.target.value })} placeholder="Contact person" className="rounded-xl border border-[#E6E2D8] px-3 py-2" />
             <input value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} placeholder="Phone number" className="rounded-xl border border-[#E6E2D8] px-3 py-2" />
@@ -143,10 +169,11 @@ export default function VendorsView({ categories, canAdd = true, onOpenStyle, on
           />
         </div>
 
-        <div className="flex flex-wrap gap-1.5 text-xs">
-          {["All", ...categories].map((cat) => (
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          {["All", ...localCats].map((cat) => (
             <button
               key={cat}
+              type="button"
               onClick={() => setSelectedCat(cat)}
               className={`rounded-lg px-3 py-1.5 font-medium transition ${
                 selectedCat === cat
@@ -157,6 +184,43 @@ export default function VendorsView({ categories, canAdd = true, onOpenStyle, on
               {cat}
             </button>
           ))}
+          {canAdd && !addingCat && (
+            <button
+              type="button"
+              onClick={() => setAddingCat(true)}
+              className="inline-flex items-center gap-1 rounded-lg border border-dashed border-[#D6CEBE] bg-[#FAF9F5] px-3 py-1.5 font-semibold text-[#C96442] transition hover:border-[#C96442] hover:bg-[#FFF5EE]"
+            >
+              <Plus className="h-3.5 w-3.5" /> Add Category
+            </button>
+          )}
+          {canAdd && addingCat && (
+            <form onSubmit={handleAddInlineCategory} className="inline-flex items-center gap-1.5">
+              <input
+                autoFocus
+                value={newCatInput}
+                onChange={(e) => setNewCatInput(e.target.value)}
+                placeholder="e.g. Mercerizing, Yarn Mill..."
+                className="w-44 rounded-lg border border-[#C96442] bg-white px-2.5 py-1 text-xs outline-none"
+              />
+              <button
+                type="submit"
+                disabled={catSaving || !newCatInput.trim()}
+                className="rounded-lg bg-[#161514] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#C96442] disabled:opacity-40"
+              >
+                {catSaving ? "..." : "Add"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAddingCat(false);
+                  setNewCatInput("");
+                }}
+                className="rounded-lg px-2 py-1 text-xs text-[#6B6860] hover:text-[#141413]"
+              >
+                Cancel
+              </button>
+            </form>
+          )}
         </div>
       </div>
 

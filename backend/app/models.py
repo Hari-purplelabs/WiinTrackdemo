@@ -536,3 +536,75 @@ class ScheduledMeeting(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
     creator = relationship("User", foreign_keys=[created_by_id])
+
+
+class EntityNote(Base):
+    """
+    4-level collaborative comments & pinned Meeting Summaries / 'Keep in Mind' directives
+    attached at Brand/Buyer, PO, or Style level (Stage-level uses CheckpointComment).
+    """
+    __tablename__ = "entity_notes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    scope_type = Column(String(24), nullable=False, index=True)  # brand | po | style
+    scope_key = Column(String(200), nullable=False, index=True)  # buyer_name | str(po_id) | str(style_id)
+    note_kind = Column(String(32), default="comment", index=True)  # comment | meeting_summary | directive
+    title = Column(Text, default="")
+    body = Column(Text, nullable=False)
+    pinned = Column(Boolean, default=False, nullable=False, index=True)
+    meeting_id = Column(Integer, ForeignKey("scheduled_meetings.id"), nullable=True)
+    author_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+    author = relationship("User", foreign_keys=[author_id])
+    meeting = relationship("ScheduledMeeting", foreign_keys=[meeting_id])
+
+
+class CeoQuickTask(Base):
+    """Ad-hoc CEO/Manager quick task delegated via Jarvis or UI straight onto a merchandiser's My Tasks."""
+    __tablename__ = "ceo_quick_tasks"
+
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(Text, nullable=False)
+    instructions = Column(Text, default="")
+    assigned_to_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    assigned_by_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    style_id = Column(Integer, ForeignKey("styles.id"), nullable=True)
+    po_id = Column(Integer, ForeignKey("purchase_orders.id"), nullable=True)
+    due_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    priority = Column(String(24), default="normal")  # normal | urgent
+    status = Column(String(24), default="open", index=True)  # open | in_progress | done
+    completion_note = Column(Text, default="")
+    completion_photo_url = Column(Text, default="")
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+    assigned_to = relationship("User", foreign_keys=[assigned_to_id])
+    assigned_by = relationship("User", foreign_keys=[assigned_by_id])
+    style = relationship("Style", foreign_keys=[style_id])
+    po = relationship("PurchaseOrder", foreign_keys=[po_id])
+
+
+class MerchandiserHandover(Base):
+    """
+    Emergency or planned merchandiser handover with structured Visual Classroom briefing pack
+    and per-style 'Reviewed & Taken Charge' sign-off tracking for incoming replacement staff.
+    """
+    __tablename__ = "merchandiser_handovers"
+
+    id = Column(Integer, primary_key=True, index=True)
+    from_user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    to_user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    initiated_by_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    reason = Column(Text, default="Immediate merchandiser replacement")
+    status = Column(String(24), default="in_progress", index=True)  # in_progress | completed
+    style_ids_json = Column(Text, default="[]")
+    briefing_json = Column(Text, default="[]")
+    acknowledged_style_ids_json = Column(Text, default="[]")
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+    from_user = relationship("User", foreign_keys=[from_user_id])
+    to_user = relationship("User", foreign_keys=[to_user_id])
+    initiated_by = relationship("User", foreign_keys=[initiated_by_id])

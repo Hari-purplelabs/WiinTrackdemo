@@ -31,6 +31,7 @@ import {
   Send,
   Sparkles,
   Trash2,
+  Truck,
   X,
 } from "lucide-react";
 import type { AppSettingsData, CheckpointItem, ColorwayItem, StyleItem, VendorItem } from "@/lib/types";
@@ -39,6 +40,7 @@ import { formatMoney, formatUnitPrice } from "@/lib/currency";
 import { startVoiceDictation } from "@/lib/native";
 import { formatProofTypeLabel, getProofTypesForStage } from "@/lib/proofTypes";
 import TimelineBar from "@/components/TimelineBar";
+import EntityNotesPanel from "@/components/EntityNotesPanel";
 
 interface Props {
   styleId: number;
@@ -96,6 +98,19 @@ function formatCommentTime(iso: string | null): string {
 
 function cleanPhoneDigits(raw?: string): string {
   return (raw || "").replace(/[^0-9]/g, "");
+}
+
+function buildCourierTrackUrl(rawAwb?: string | null): { carrier: string; url: string } {
+  const s = (rawAwb || "").trim();
+  const up = s.toUpperCase();
+  const code = encodeURIComponent(s.replace(/^(DHL|FEDEX|BLUEDART|BLUE DART|DTDC|ARAMEX|UPS)[\s:#-]*/i, "") || s);
+  if (up.includes("DHL")) return { carrier: "DHL Express", url: `https://www.dhl.com/in-en/home/tracking.html?tracking-id=${code}` };
+  if (up.includes("FEDEX") || up.includes("FDX")) return { carrier: "FedEx", url: `https://www.fedex.com/fedextrack/?trknbr=${code}` };
+  if (up.includes("BLUE") || up.includes("BD")) return { carrier: "Blue Dart", url: `https://www.bluedart.com/tracking?trackFor=0&trackNo=${code}` };
+  if (up.includes("DTDC")) return { carrier: "DTDC", url: `https://www.dtdc.in/tracking.asp?strCnno=${code}` };
+  if (up.includes("ARAMEX")) return { carrier: "Aramex", url: `https://www.aramex.com/track/results?ShipmentNumber=${code}` };
+  if (up.includes("1Z") || up.includes("UPS")) return { carrier: "UPS", url: `https://www.ups.com/track?tracknum=${code}` };
+  return { carrier: "Track Parcel", url: `https://t.17track.net/en#nums=${code}` };
 }
 
 export default function StyleDetailView({
@@ -1054,6 +1069,16 @@ export default function StyleDetailView({
         </div>
       </section>
 
+      {/* Pinned Brand / PO / Style Meeting Summaries, Keep-in-Mind Directives & Style Comments */}
+      <EntityNotesPanel
+        scopeType="style"
+        scopeKey={String(style.id)}
+        scopeLabel={style.style_name}
+        canPin={canManage}
+        currentUserId={actorId}
+        isOwner={isOwner}
+      />
+
       {/* STEP 0.5 MANDATORY PLANNED DATES GATE / BATCH MILESTONE DATE PLANNER */}
       {(style.planning_complete === false || plannerOpen) && (
         <section
@@ -1657,6 +1682,21 @@ export default function StyleDetailView({
                           Round {cp.revision_round}
                         </span>
                       )}
+                      {cp.courier_awb && (() => {
+                        const tk = buildCourierTrackUrl(cp.courier_awb);
+                        return (
+                          <a
+                            href={tk.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 rounded-full border border-[#DCE6F5] bg-[#F2F7FD] px-2.5 py-0.5 text-[11px] font-semibold text-[#1E5AA8] hover:bg-[#E4EFFC]"
+                          >
+                            <Truck className="h-3 w-3" />
+                            {tk.carrier}: {cp.courier_awb}
+                            <ExternalLink className="h-2.5 w-2.5" />
+                          </a>
+                        );
+                      })()}
                     </div>
                     {cp.remarks && <p className="mt-1.5 text-sm text-[#57534E]">{cp.remarks}</p>}
                     {cp.delay_reason_category && (
@@ -2125,10 +2165,26 @@ export default function StyleDetailView({
                     {isExpanded && (
                       <div className="mt-3 space-y-2 border-t border-[#F1EFEA] pt-3 text-xs text-[#5B5852]">
                         <div className="flex flex-wrap items-center justify-between gap-3">
-                          <div>
-                            Completed by <strong>{cp.completed_by_name || "Staff"}</strong>
-                            {cp.completed_at && ` on ${formatDateNice(cp.completed_at)}`}
-                            {cp.courier_awb && ` · Ref/AWB: ${cp.courier_awb}`}
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span>
+                              Completed by <strong>{cp.completed_by_name || "Staff"}</strong>
+                              {cp.completed_at && ` on ${formatDateNice(cp.completed_at)}`}
+                            </span>
+                            {cp.courier_awb && (() => {
+                              const tk = buildCourierTrackUrl(cp.courier_awb);
+                              return (
+                                <a
+                                  href={tk.url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="inline-flex items-center gap-1 rounded-full border border-[#DCE6F5] bg-[#F2F7FD] px-2 py-0.5 text-[11px] font-semibold text-[#1E5AA8] hover:bg-[#E4EFFC]"
+                                >
+                                  <Truck className="h-3 w-3" />
+                                  Track AWB {cp.courier_awb}
+                                  <ExternalLink className="h-2.5 w-2.5" />
+                                </a>
+                              );
+                            })()}
                           </div>
                           {cp.supports_rejection_loop && (
                             <button

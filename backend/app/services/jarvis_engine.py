@@ -713,6 +713,73 @@ JARVIS_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "type": "function",
+        "name": "track_courier_consignment",
+        "description": "Track courier AWB/consignment ID (DHL/FedEx/Blue Dart/DTDC/Aramex/UPS) or find active dispatched sample parcels.",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "description": "AWB ID, buyer, or style (empty = list all open AWBs)"}},
+        },
+    },
+    {
+        "type": "function",
+        "name": "get_waiting_on_buyer_lab",
+        "description": "List sent samples waiting on external Buyer or Testing Lab approval, sorted by longest days waiting.",
+        "parameters": {
+            "type": "object",
+            "properties": {"buyer": {"type": "string"}},
+        },
+    },
+    {
+        "type": "function",
+        "name": "propose_pin_entity_note",
+        "description": "Prepare 1-tap card to pin a Meeting Summary or 'Keep in Mind' directive on top of a Brand, PO, or Style.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "scope_type": {"type": "string", "enum": ["brand", "po", "style"]},
+                "scope_target": {"type": "string", "description": "Buyer name, PO number/ID, or Style name/ID"},
+                "title": {"type": "string"},
+                "body": {"type": "string", "description": "Meeting recap & directives staff must keep in mind"},
+                "note_kind": {"type": "string", "enum": ["meeting_summary", "directive", "comment"]},
+                "pinned": {"type": "boolean"},
+            },
+            "required": ["scope_type", "scope_target", "body"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "propose_ceo_quick_task",
+        "description": "Prepare 1-tap card to assign an ad-hoc CEO Quick Task straight into a merchandiser's My Tasks.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "assignee_name": {"type": "string"},
+                "title": {"type": "string"},
+                "instructions": {"type": "string"},
+                "due_in_hours": {"type": "number"},
+                "priority": {"type": "string", "enum": ["normal", "urgent"]},
+                "style_query": {"type": "string"},
+            },
+            "required": ["assignee_name", "title"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "propose_merchandiser_handover",
+        "description": "Prepare 1-tap emergency handover transferring styles & launching a Visual Classroom briefing from an outgoing merchandiser to a replacement.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "from_merchandiser": {"type": "string"},
+                "to_merchandiser": {"type": "string"},
+                "reason": {"type": "string"},
+                "custom_steps": {"type": "array", "items": {"type": "string"}, "description": "Priority handover steps for the new merchandiser"},
+            },
+            "required": ["from_merchandiser", "to_merchandiser"],
+        },
+    },
+    {
+        "type": "function",
         "name": "save_executive_memory",
         "description": "Save a standing CEO rule, preference, watchlist or decision permanently.",
         "parameters": {
@@ -1302,6 +1369,174 @@ def _execute_tool(
         proposed_actions.append(action)
         return {"action_card_prepared": True, "action_id": action["id"]}
 
+    if name == "track_courier_consignment":
+        from app.services.ops_service import detect_courier_and_url, lookup_courier_consignments
+
+        q_str = str(args.get("query") or "").strip()
+        dispatches = lookup_courier_consignments(db, q_str)
+        for d in dispatches[:4]:
+            _add_ref("style", d["style_id"], d["style_name"], f"{d['carrier']} · {d['courier_awb']}")
+        direct = detect_courier_and_url(q_str) if q_str else None
+        return {
+            "query": q_str,
+            "direct_tracking": direct,
+            "matched_count": len(dispatches),
+            "dispatches": dispatches[:10],
+        }
+
+    if name == "get_waiting_on_buyer_lab":
+        from app.services.ops_service import build_waiting_external_items
+
+        buyer_f = str(args.get("buyer") or "").strip().lower()
+        items = build_waiting_external_items(db, owner)
+        if buyer_f:
+            items = [x for x in items if buyer_f in x["buyer_name"].lower()]
+        for x in items[:4]:
+            _add_ref("style", x["style_id"], x["style_name"], f"{x['stage_label']} · {x['days_waiting']}d waiting")
+        return {
+            "count": len(items),
+            "items": [
+                {
+                    "style_id": x["style_id"],
+                    "buyer": x["buyer_name"],
+                    "po": x["po_number"],
+                    "style": x["style_name"],
+                    "stage": x["stage_label"],
+                    "external_party": x["external_party"],
+                    "days_waiting": x["days_waiting"],
+                    "courier_awb": x["courier_awb"],
+                    "tracking_url": x["tracking_url"],
+                    "merchandiser": x["merchandiser_name"],
+                }
+                for x in items[:12]
+            ],
+        }
+
+    if name == "propose_pin_entity_note":
+        sc_type = str(args.get("scope_type") or "style").strip().lower()
+        sc_target = str(args.get("scope_target") or "").strip()
+        title = str(args.get("title") or "Meeting Summary & Key Directives").strip()
+        body = str(args.get("body") or "").strip()
+        n_kind = str(args.get("note_kind") or "meeting_summary").strip().lower()
+        pinned = bool(args.get("pinned", True))
+        if not body:
+            return {"error": "Note body cannot be empty."}
+
+        resolved_key = sc_target
+        display_label = sc_target
+        if sc_type == "style":
+            st = _resolve_style(db, sc_target)
+            if not st:
+                return {"error": f"Could not find style '{sc_target}'."}
+            resolved_key = str(st.id)
+            display_label = f"{st.po.buyer_name if st.po else ''} · {st.style_name}"
+            _add_ref("style", st.id, st.style_name, f"PO {st.po.po_number if st.po else ''}")
+        elif sc_type == "po":
+            pos = db.query(PurchaseOrder).filter(PurchaseOrder.deleted_at.is_(None)).all()
+            po_match = next(
+                (p for p in pos if str(p.id) == sc_target or sc_target.lower() in p.po_number.lower() or sc_target.lower() in p.buyer_name.lower()),
+                None,
+            )
+            if not po_match:
+                return {"error": f"Could not find PO '{sc_target}'."}
+            resolved_key = str(po_match.id)
+            display_label = f"{po_match.buyer_name} · PO {po_match.po_number}"
+            _add_ref("buyer", po_match.buyer_name, po_match.buyer_name, f"PO {po_match.po_number}")
+        else:
+            sc_type = "brand"
+            pos = db.query(PurchaseOrder).filter(PurchaseOrder.deleted_at.is_(None)).all()
+            b_match = next((p.buyer_name for p in pos if sc_target.lower() in p.buyer_name.lower()), sc_target)
+            resolved_key = b_match
+            display_label = f"Brand · {b_match}"
+            _add_ref("buyer", b_match, b_match, "Brand Dossier")
+
+        action = {
+            "id": f"act_{uuid.uuid4().hex[:8]}",
+            "type": "pin_entity_note",
+            "title": f"Pin {n_kind.replace('_', ' ').title()} on {display_label}",
+            "summary": f"{title}: {body[:160]}{'…' if len(body) > 160 else ''}",
+            "status": "pending",
+            "payload": {
+                "scope_type": sc_type,
+                "scope_key": resolved_key,
+                "display_label": display_label,
+                "note_kind": n_kind,
+                "title": title,
+                "body": body,
+                "pinned": pinned,
+            },
+        }
+        proposed_actions.append(action)
+        return {"action_card_prepared": True, "action_id": action["id"], "target": display_label}
+
+    if name == "propose_ceo_quick_task":
+        assignee = _resolve_user(users, str(args.get("assignee_name") or ""))
+        if not assignee:
+            return {"error": f"Could not find staff member '{args.get('assignee_name')}'."}
+        st = _resolve_style(db, str(args.get("style_query") or "")) if args.get("style_query") else None
+        title = str(args.get("title") or "").strip()
+        instr = str(args.get("instructions") or "").strip()
+        due_h = float(args.get("due_in_hours") or 4.0)
+        prio = "urgent" if str(args.get("priority") or "").lower() == "urgent" else "normal"
+        _add_ref("person", assignee.id, assignee.name, f"{assignee.role.title()}")
+        if st:
+            _add_ref("style", st.id, st.style_name, f"{st.po.buyer_name if st.po else ''}")
+        action = {
+            "id": f"act_{uuid.uuid4().hex[:8]}",
+            "type": "create_ceo_task",
+            "title": f"Assign CEO Task to {assignee.name}: {title}",
+            "summary": f"{'URGENT · ' if prio == 'urgent' else ''}Due in {due_h:g}h — {instr or title}",
+            "status": "pending",
+            "payload": {
+                "assigned_to_id": assignee.id,
+                "assigned_to_name": assignee.name,
+                "title": title,
+                "instructions": instr,
+                "due_in_hours": due_h,
+                "priority": prio,
+                "style_id": st.id if st else None,
+                "po_id": st.po_id if st else None,
+            },
+        }
+        proposed_actions.append(action)
+        return {"action_card_prepared": True, "action_id": action["id"], "assignee": assignee.name}
+
+    if name == "propose_merchandiser_handover":
+        from_u = _resolve_user(users, str(args.get("from_merchandiser") or ""), role_filter="merchandiser")
+        to_u = _resolve_user(users, str(args.get("to_merchandiser") or ""), role_filter="merchandiser")
+        if not from_u or not to_u:
+            return {"error": "Could not match both outgoing and incoming merchandisers."}
+        if from_u.id == to_u.id:
+            return {"error": "Outgoing and incoming merchandiser must be different."}
+        active_count = (
+            db.query(Style)
+            .filter(Style.deleted_at.is_(None), Style.status.in_(["active", "pending_verification"]), Style.assigned_merchandiser_id == from_u.id)
+            .count()
+        )
+        if active_count == 0:
+            return {"error": f"{from_u.name} currently has 0 active styles to hand over."}
+        reason = str(args.get("reason") or "Immediate merchandiser handover").strip()
+        c_steps = [str(x).strip() for x in (args.get("custom_steps") or []) if str(x).strip()]
+        _add_ref("person", from_u.id, from_u.name, f"Outgoing ({active_count} styles)")
+        _add_ref("person", to_u.id, to_u.name, "Incoming replacement")
+        action = {
+            "id": f"act_{uuid.uuid4().hex[:8]}",
+            "type": "execute_handover",
+            "title": f"Handover {active_count} Style(s): {from_u.name} → {to_u.name}",
+            "summary": f"Transfers all {active_count} active style(s), open tasks & launches interactive Visual Handover Classroom ({reason}).",
+            "status": "pending",
+            "payload": {
+                "from_user_id": from_u.id,
+                "from_user_name": from_u.name,
+                "to_user_id": to_u.id,
+                "to_user_name": to_u.name,
+                "reason": reason,
+                "custom_steps": c_steps,
+            },
+        }
+        proposed_actions.append(action)
+        return {"action_card_prepared": True, "action_id": action["id"], "styles_count": active_count}
+
     if name == "save_executive_memory":
         content = str(args.get("content") or "").strip()
         cat = str(args.get("category") or "standing_rule").strip()
@@ -1556,6 +1791,67 @@ def execute_jarvis_action(
         res = run_escalation_sweep(db)
         return {"ok": True, "message": f"Escalation sweep completed — {res.get('triggered', 0)} timely alert(s) dispatched."}
 
+    if action_type == "pin_entity_note":
+        from app.services.ops_service import create_entity_note
+
+        n = create_entity_note(
+            db,
+            author=owner,
+            scope_type=str(payload.get("scope_type") or "style"),
+            scope_key=str(payload.get("scope_key") or ""),
+            body=str(payload.get("body") or ""),
+            note_kind=str(payload.get("note_kind") or "meeting_summary"),
+            title=str(payload.get("title") or "Meeting Summary"),
+            pinned=bool(payload.get("pinned", True)),
+        )
+        return {
+            "ok": True,
+            "note_id": n.id,
+            "message": f"Pinned '{n.title or n.note_kind}' on {payload.get('display_label') or n.scope_key} — visible to all Managers & Merchandisers.",
+        }
+
+    if action_type == "create_ceo_task":
+        from app.services.ops_service import create_ceo_quick_task
+
+        due = _utcnow() + timedelta(hours=max(0.5, float(payload.get("due_in_hours") or 4.0)))
+        t = create_ceo_quick_task(
+            db,
+            actor=owner,
+            assigned_to_id=int(payload["assigned_to_id"]),
+            title=str(payload.get("title") or "CEO Task"),
+            instructions=str(payload.get("instructions") or ""),
+            due_at=due,
+            priority=str(payload.get("priority") or "normal"),
+            style_id=payload.get("style_id"),
+            po_id=payload.get("po_id"),
+        )
+        return {
+            "ok": True,
+            "task_id": t.id,
+            "message": f"Assigned '{t.title}' to {payload.get('assigned_to_name') or 'staff'} and notified them via App Push & WhatsApp.",
+        }
+
+    if action_type == "execute_handover":
+        from app.services.ops_service import execute_merchandiser_handover
+
+        h = execute_merchandiser_handover(
+            db,
+            actor=owner,
+            from_user_id=int(payload["from_user_id"]),
+            to_user_id=int(payload["to_user_id"]),
+            reason=str(payload.get("reason") or "Immediate merchandiser replacement"),
+            custom_steps=payload.get("custom_steps") or [],
+        )
+        cnt = len(json.loads(h.style_ids_json or "[]"))
+        return {
+            "ok": True,
+            "handover_id": h.id,
+            "message": (
+                f"Transferred {cnt} active style(s) from {payload.get('from_user_name')} to {payload.get('to_user_name')} "
+                "and launched their Visual Handover Classroom briefing!"
+            ),
+        }
+
     return {"ok": False, "message": f"Unsupported action type: {action_type}"}
 
 
@@ -1641,7 +1937,7 @@ def _build_system_instruction(db: Session, owner: User, live_voice: bool = False
         f"You are JARVIS, private CEO Chief of Staff for Wiintrack Exports (Tiruppur garment merchandising: PO/PDM intake to Test Sample Sent). IST now: {now_ist_str}. CEO: {owner.name}.\n"
         "RULES: 1) Stay strictly within Wiintrack Exports business; politely decline outside topics. "
         "2) Always call live tools before quoting orders, money, dates, staff, or vendors — zero guessing. "
-        "3) For calls, meetings, nudges, comments, reassignments, pins, or sweeps, call the matching propose_* tool to show a 1-tap Confirm card (never claim execution before CEO confirms). "
+        "3) For calls, meetings, nudges, comments, pinning Brand/PO/Style meeting summaries, CEO quick tasks, reassignments, emergency merchandiser handovers, pins, or sweeps, call the matching propose_* tool to show a 1-tap Confirm card (never claim execution before CEO confirms). Use track_courier_consignment for AWB tracking and get_waiting_on_buyer_lab for external sample follow-ups. "
         "4) Proactively flag shipment threats, overloaded staff, vendor delays & optimization ideas. "
         "5) Call save_executive_memory when CEO states a standing rule/watchlist.\n"
         f"{style_note}\n"

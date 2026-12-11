@@ -30,6 +30,7 @@ from app.routers import (
     styles,
     team,
     vendors,
+    workspace_ops,
 )
 from app.seed import migrate_missing_local_media_to_cloud, seed_database
 from app.services.auth import get_current_user
@@ -120,6 +121,7 @@ app.include_router(notifications.router)
 app.include_router(settings_router.router)
 app.include_router(exports.router)
 app.include_router(jarvis_router.router)
+app.include_router(workspace_ops.router)
 
 
 @app.get("/api/health")

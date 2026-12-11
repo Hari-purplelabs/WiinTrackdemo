@@ -34,6 +34,10 @@ const EVENT_BADGES: Record<string, { label: string; cls: string }> = {
   meeting_reminder: { label: "Meeting Reminder", cls: "bg-[#FEF9EC] text-[#B45309]" },
   meeting_cancelled: { label: "Meeting Cancelled", cls: "bg-[#F4F2EC] text-[#7A756D]" },
   jarvis_ceo_call: { label: "CEO Call Bridge", cls: "bg-[#FBF1EC] text-[#C96442]" },
+  ceo_quick_task: { label: "CEO Quick Task", cls: "bg-[#FEF9EC] text-[#B45309]" },
+  ceo_quick_task_done: { label: "Task Completed", cls: "bg-[#EDF3EE] text-[#3F6951]" },
+  handover_assigned: { label: "Handover Classroom", cls: "bg-[#EEF4FA] text-[#1E5AA8]" },
+  handover_completed: { label: "Handover Signed Off", cls: "bg-[#EDF3EE] text-[#3F6951]" },
 };
 
 function fmtIst(iso: string | null): string {
@@ -76,7 +80,7 @@ export default function AlertHistoryView({ users, onOpenStyle, onRefreshParent }
     if (eventFilter === "due_soon") return logs.filter((l) => ["silent_risk_24h", "due_soon_reminder", "external_followup", "meeting_reminder"].includes(l.event_type));
     if (eventFilter === "samples") return logs.filter((l) => ["sample_sent", "test_sample_sent", "stage_completed", "production_handoff"].includes(l.event_type));
     if (eventFilter === "rejections") return logs.filter((l) => ["sample_rejected", "shade_rejected", "revision_diff_alert", "delay_reason_received"].includes(l.event_type));
-    if (eventFilter === "briefs") return logs.filter((l) => ["morning_brief", "order_assigned", "style_reassigned", "buyer_input_received", "meeting_scheduled", "meeting_cancelled"].includes(l.event_type));
+    if (eventFilter === "briefs") return logs.filter((l) => ["morning_brief", "order_assigned", "style_reassigned", "buyer_input_received", "meeting_scheduled", "meeting_cancelled", "ceo_quick_task", "ceo_quick_task_done", "handover_assigned", "handover_completed"].includes(l.event_type));
     return logs;
   }, [logs, eventFilter]);
 

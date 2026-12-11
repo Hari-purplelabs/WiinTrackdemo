@@ -12,9 +12,12 @@ import {
   CheckCheck,
   ChevronDown,
   ChevronUp,
+  ClipboardCheck,
+  Clock,
   CloudOff,
   ExternalLink,
   FileText,
+  GraduationCap,
   Layers,
   MapPin,
   MessageSquare,
@@ -28,13 +31,23 @@ import {
   ShieldAlert,
   Smartphone,
   Sparkles,
+  Trophy,
 } from "lucide-react";
-import type { AppSettingsData, StaffTaskCard, StaffWorkspaceData, UserItem } from "@/lib/types";
+import type {
+  AppSettingsData,
+  CeoQuickTaskItem,
+  MerchandiserHandoverItem,
+  StaffTaskCard,
+  StaffWorkspaceData,
+  UserItem,
+} from "@/lib/types";
 import { api, mediaUrl } from "@/lib/api";
 import { registerWebPushServiceWorker, startVoiceDictation } from "@/lib/native";
 import { formatProofTypeLabel, getProofTypesForStage } from "@/lib/proofTypes";
 import TimelineBar from "@/components/TimelineBar";
 import BuyerLogoBadge from "@/components/BuyerLogoBadge";
+import HandoverClassroomModal from "@/components/HandoverClassroomModal";
+import WaitingExternalView from "@/components/WaitingExternalView";
 import {
   dataUrlToFile,
   enqueueOfflinePhoto,
@@ -94,7 +107,12 @@ export default function StaffWorkspaceView({
   onRefreshParent,
 }: Props) {
   const [data, setData] = useState<StaffWorkspaceData | null>(null);
-  const [subTab, setSubTab] = useState<"tasks" | "orders" | "alerts" | "record">("tasks");
+  const [subTab, setSubTab] = useState<"tasks" | "orders" | "waiting" | "alerts" | "record">("tasks");
+  const [handovers, setHandovers] = useState<MerchandiserHandoverItem[]>([]);
+  const [openClassroom, setOpenClassroom] = useState<MerchandiserHandoverItem | null>(null);
+  const [quickTasks, setQuickTasks] = useState<CeoQuickTaskItem[]>([]);
+  const [qtNotes, setQtNotes] = useState<Record<number, string>>({});
+  const [qtBusyId, setQtBusyId] = useState<number | null>(null);
   const [buyerFilter, setBuyerFilter] = useState<string>("All");
   const [expandedSpecStyleIds, setExpandedSpecStyleIds] = useState<Record<number, boolean>>({});
   const [msg, setMsg] = useState("");
@@ -113,8 +131,14 @@ export default function StaffWorkspaceView({
   const [postingCommentId, setPostingCommentId] = useState<number | null>(null);
 
   const load = useCallback(async () => {
-    const res = await api.getStaffWorkspace(selectedStaffId);
+    const [res, hoRes, qtRes] = await Promise.all([
+      api.getStaffWorkspace(selectedStaffId),
+      api.listHandovers().catch(() => ({ handovers: [] as MerchandiserHandoverItem[] })),
+      api.listQuickTasks(selectedStaffId, false).catch(() => ({ tasks: [] as CeoQuickTaskItem[] })),
+    ]);
     setData(res);
+    setHandovers((hoRes.handovers || []).filter((h) => h.to_user_id === selectedStaffId));
+    setQuickTasks((qtRes.tasks || []).filter((t) => t.status !== "done"));
   }, [selectedStaffId]);
 
   useEffect(() => {
@@ -169,7 +193,9 @@ export default function StaffWorkspaceView({
   const planningTasks = data?.planning_tasks || [];
   const myBuyersPos = data?.my_buyers_pos || [];
   const uniqueBuyers = Array.from(new Set(myBuyersPos.map((p) => p.buyer_name))).sort();
-  const totalActionTasks = planningTasks.length + (data?.behind_tasks.length || 0) + (data?.active_tasks.length || 0);
+  const totalActionTasks =
+    quickTasks.length + planningTasks.length + (data?.behind_tasks.length || 0) + (data?.active_tasks.length || 0);
+  const activeHandover = handovers.find((h) => h.status !== "completed") || null;
 
   const getSelectedProofType = (cpId: number, stageKey?: string, stageLabel?: string) => {
     const opts = getProofTypesForStage(stageKey, stageLabel);
@@ -606,7 +632,7 @@ export default function StaffWorkspaceView({
   };
 
   return (
-    <div className={`mx-auto space-y-5 ${subTab === "orders" ? "max-w-5xl" : "max-w-3xl"}`}>
+    <div className={`mx-auto space-y-5 pb-24 lg:pb-6 ${subTab === "orders" ? "max-w-5xl" : "max-w-3xl"}`}>
       {/* Editorial Dark-Warm Ambient Hero Card */}
       <section className="wt-dark-glow relative overflow-hidden rounded-[26px] p-6 text-white shadow-[0_18px_48px_rgba(20,18,15,0.16)]">
         <div className="flex flex-wrap items-start justify-between gap-4">
@@ -676,6 +702,42 @@ export default function StaffWorkspaceView({
         </div>
       </section>
 
+      {/* Incoming Emergency Handover Classroom Banner */}
+      {activeHandover && (
+        <div className="wt-card flex flex-wrap items-center justify-between gap-4 border border-[#F0C8AE] bg-gradient-to-r from-[#FFF8F3] via-[#FFFDF9] to-[#F3F8F5] p-5 shadow-sm">
+          <div className="flex min-w-0 flex-1 items-start gap-3.5">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#161514] text-[#F5B971] shadow-sm">
+              <GraduationCap className="h-5 w-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-full bg-[#DC5F30] px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white">
+                  Visual Handover Classroom
+                </span>
+                <span className="text-[11px] font-semibold text-[#5B5852]">
+                  {activeHandover.acknowledged_count} of {activeHandover.total_styles} styles briefed
+                </span>
+              </div>
+              <h2 className="mt-1 text-[16px] font-bold text-[#161514]">
+                Takeover from {activeHandover.from_user_name} ({activeHandover.total_styles} style
+                {activeHandover.total_styles === 1 ? "" : "s"})
+              </h2>
+              <p className="mt-0.5 text-xs text-[#64615B]">
+                Open your guided visual briefing pack — buyer penalty traps, pinned meeting directives, proof photos, courier AWBs &amp; Tiruppur vendor phone numbers.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setOpenClassroom(activeHandover)}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-gradient-to-b from-[#EE7845] to-[#CE5224] px-4 py-2.5 text-xs font-semibold text-white shadow-sm hover:brightness-105"
+          >
+            <GraduationCap className="h-4 w-4" />
+            Start Handover Classroom
+          </button>
+        </div>
+      )}
+
       {/* Offline Queue Banner */}
       {offlineQueue.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#EAD4C8] bg-[#FCF6F2] px-4 py-3 text-xs text-[#9A4220]">
@@ -744,6 +806,18 @@ export default function StaffWorkspaceView({
         >
           <BookOpen className="h-3.5 w-3.5" />
           My Buyers &amp; POs ({myBuyersPos.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubTab("waiting")}
+          className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 transition ${
+            subTab === "waiting"
+              ? "bg-gradient-to-b from-[#E57543] to-[#C85629] text-white shadow-xs"
+              : "text-[#64615B] hover:text-[#161514]"
+          }`}
+        >
+          <Clock className="h-3.5 w-3.5" />
+          Waiting on Buyer ({data?.waiting_tasks.length ?? 0})
         </button>
         <button
           type="button"
@@ -1173,8 +1247,116 @@ export default function StaffWorkspaceView({
         </div>
       )}
 
+      {subTab === "waiting" && (
+        <WaitingExternalView onOpenStyle={onOpenStyle} compact />
+      )}
+
       {subTab === "tasks" && data && (
         <div className="space-y-6">
+          {/* Pinned CEO / Manager Quick Tasks */}
+          {quickTasks.length > 0 && (
+            <section className="space-y-3">
+              <h2 className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#9E4742]">
+                <ClipboardCheck className="h-3.5 w-3.5" />
+                Direct CEO / Manager Tasks ({quickTasks.length})
+              </h2>
+              {quickTasks.map((qt) => (
+                <div
+                  key={qt.id}
+                  className="wt-card space-y-3 border border-[#EED2C2] bg-gradient-to-br from-[#FFFDF9] to-[#FFF6EF]/80 p-5"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                            qt.priority === "urgent"
+                              ? "bg-[#FBF1F0] text-[#9E4742] ring-1 ring-[#E8C8C5]"
+                              : "bg-[#FFF3EC] text-[#C25427]"
+                          }`}
+                        >
+                          {qt.priority === "urgent" ? "Urgent CEO Task" : "Direct Task"}
+                        </span>
+                        <span className="text-[#8C8880]">From {qt.assigned_by_name}</span>
+                        {qt.style_id && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenStyle(qt.style_id!)}
+                            className="font-semibold text-[#DC5F30] hover:underline"
+                          >
+                            · {qt.style_name || `Style #${qt.style_id}`}
+                          </button>
+                        )}
+                      </div>
+                      <h3 className="mt-1 text-[17px] font-semibold text-[#161514]">{qt.title}</h3>
+                      {qt.instructions && (
+                        <p className="mt-1 text-xs leading-relaxed text-[#5B5852]">{qt.instructions}</p>
+                      )}
+                    </div>
+                    {qt.due_at && (
+                      <span className={`text-[11px] font-semibold ${qt.is_overdue ? "text-[#9E4742]" : "text-[#8C8880]"}`}>
+                        Due {formatDateShort(qt.due_at)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      value={qtNotes[qt.id] || ""}
+                      onChange={(e) => setQtNotes((p) => ({ ...p, [qt.id]: e.target.value }))}
+                      placeholder="Quick completion note for CEO (optional)..."
+                      className="min-w-[200px] flex-1 rounded-xl border border-[#E6E2D8] bg-white px-3 py-2 text-xs outline-none focus:border-[#DC5F30]"
+                    />
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[#E6E2D8] bg-white px-3 py-2 text-xs font-semibold text-[#5B5852] hover:border-[#DC5F30] hover:text-[#DC5F30]">
+                      <Camera className="h-3.5 w-3.5" />
+                      Photo
+                      <input
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        className="hidden"
+                        onChange={async (e) => {
+                          const f = e.target.files?.[0];
+                          if (!f) return;
+                          setQtBusyId(qt.id);
+                          try {
+                            await api.uploadQuickTaskPhoto(qt.id, f);
+                            flash("Proof photo attached to CEO task.");
+                            await load();
+                          } finally {
+                            setQtBusyId(null);
+                          }
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      disabled={qtBusyId === qt.id}
+                      onClick={async () => {
+                        setQtBusyId(qt.id);
+                        try {
+                          await api.updateQuickTask(qt.id, {
+                            status: "done",
+                            completion_note: (qtNotes[qt.id] || "").trim(),
+                          });
+                          flash(`Completed '${qt.title}' — CEO notified immediately.`);
+                          await load();
+                          onRefreshParent();
+                        } finally {
+                          setQtBusyId(null);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[#2F6B4B] px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-[#25573C] disabled:opacity-40"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      {qtBusyId === qt.id ? "Saving..." : "Mark Done"}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </section>
+          )}
+
           {/* Step 0.5 Mandatory Date Planning Cards */}
           {planningTasks.length > 0 && (
             <section className="space-y-3">
@@ -1409,6 +1591,69 @@ export default function StaffWorkspaceView({
           </div>
         </div>
       )}
+
+      {/* Visual Handover Classroom Modal for Incoming Merchandiser */}
+      {openClassroom && (
+        <HandoverClassroomModal
+          handover={openClassroom}
+          canAcknowledge={true}
+          onUpdated={(next) => {
+            setOpenClassroom(next);
+            setHandovers((prev) => prev.map((h) => (h.id === next.id ? next : h)));
+            if (next.status === "completed") {
+              flash(`Handover complete! You have reviewed and taken charge of all ${next.total_styles} style(s).`);
+              onRefreshParent();
+            }
+          }}
+          onOpenStyle={(sid) => {
+            setOpenClassroom(null);
+            onOpenStyle(sid);
+          }}
+          onClose={() => setOpenClassroom(null)}
+        />
+      )}
+
+      {/* True Mobile-First Thumb-Friendly Bottom Tab Bar (phones & tablets) */}
+      <nav
+        aria-label="Mobile Staff Navigation"
+        className="fixed bottom-0 left-0 right-0 z-30 border-t border-[#E6E1D8] bg-white/92 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1.5 shadow-[0_-6px_24px_rgba(20,18,15,0.08)] backdrop-blur-xl lg:hidden"
+      >
+        <div className="mx-auto grid max-w-lg grid-cols-5 gap-1">
+          {(
+            [
+              { key: "tasks", label: "Tasks", icon: ClipboardCheck, count: totalActionTasks },
+              { key: "orders", label: "POs", icon: BookOpen, count: myBuyersPos.length },
+              { key: "waiting", label: "Waiting", icon: Clock, count: data?.waiting_tasks.length ?? 0 },
+              { key: "alerts", label: "Alerts", icon: Bell, count: unreadAlerts },
+              { key: "record", label: "Record", icon: Trophy, count: 0 },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = subTab === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => {
+                  setSubTab(item.key);
+                  if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                className={`relative flex flex-col items-center justify-center rounded-xl py-1.5 text-[10px] font-semibold transition ${
+                  active ? "bg-[#FFF3EC] text-[#DC5F30]" : "text-[#7A756D]"
+                }`}
+              >
+                <Icon className="h-4 w-4" />
+                <span className="mt-0.5">{item.label}</span>
+                {item.count > 0 && (
+                  <span className="absolute right-2 top-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#DC5F30] px-1 text-[9px] font-bold text-white">
+                    {item.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </nav>
     </div>
   );
 }

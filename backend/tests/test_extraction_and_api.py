@@ -639,4 +639,249 @@ def test_auth_rbac_dag_styles_vendors_and_analytics():
             assert enriched_kik["sample_size"] == "68"
             assert len(enriched_kik["trims_bom"]) >= 10
 
+
+def test_workspace_ops_and_jarvis_controls():
+    with TestClient(app) as client:
+        owner_h = _login_headers(client, "owner@wiintrackexports.com")
+        priya_h = _login_headers(client, "priya@wiintrackexports.com")
+        ravi_h = _login_headers(client, "ravi@wiintrackexports.com")
+        kavitha_h = _login_headers(client, "kavitha@wiintrackexports.com")
+
+        team = client.get("/api/team", headers=owner_h).json()["users"]
+        ravi = next(u for u in team if "Ravi" in u["name"])
+        kavitha = next(u for u in team if "Kavitha" in u["name"])
+
+        styles = client.get("/api/styles?sort_by=priority&status=active", headers=owner_h).json()["styles"]
+        ww_style = next(s for s in styles if "WOOLWORTH" in s["buyer_name"])
+        ww_detail = client.get(f"/api/styles/{ww_style['id']}", headers=owner_h).json()
+
+        # 1. 4-Level Notes + Inherited Pinned Brand & PO Meeting Summaries on Style!
+        n_brand = client.post(
+            "/api/ops/notes",
+            json={
+                "scope_type": "brand",
+                "scope_key": ww_style["buyer_name"],
+                "note_kind": "directive",
+                "title": "Woolworth Shade Tolerance Rule",
+                "body": "Always check under D65 and TL84 lightbox before couriering.",
+                "pinned": True,
+            },
+            headers=owner_h,
+        )
+        assert n_brand.status_code == 200, n_brand.text
+
+        n_po = client.post(
+            "/api/ops/notes",
+            json={
+                "scope_type": "po",
+                "scope_key": str(ww_style["po_id"]),
+                "note_kind": "meeting_summary",
+                "title": "CEO Review Meeting Notes",
+                "body": "Air freight penalty applies if handover slips past 25 Jan.",
+                "pinned": True,
+            },
+            headers=owner_h,
+        )
+        assert n_po.status_code == 200, n_po.text
+
+        n_style_comment = client.post(
+            "/api/ops/notes",
+            json={
+                "scope_type": "style",
+                "scope_key": str(ww_style["id"]),
+                "note_kind": "comment",
+                "body": "Yarn cone lot verified at knitting floor.",
+                "pinned": False,
+            },
+            headers=ravi_h,
+        )
+        assert n_style_comment.status_code == 200, n_style_comment.text
+
+        # Merchandiser cannot delete CEO's pinned brand note (403)
+        assert client.delete(f"/api/ops/notes/{n_brand.json()['id']}", headers=ravi_h).status_code == 403
+
+        style_notes = client.get(
+            f"/api/ops/notes?scope_type=style&scope_key={ww_style['id']}&include_inherited=true",
+            headers=ravi_h,
+        )
+        assert style_notes.status_code == 200, style_notes.text
+        bundle = style_notes.json()
+        pinned_titles = {p["title"] for p in bundle["pinned_directives"]}
+        assert "Woolworth Shade Tolerance Rule" in pinned_titles
+        assert "CEO Review Meeting Notes" in pinned_titles
+        assert any("Brand" in p["inherited_from"] for p in bundle["pinned_directives"])
+        assert any("PO" in p["inherited_from"] for p in bundle["pinned_directives"])
+        assert any("Yarn cone lot verified" in c["body"] for c in bundle["comments"])
+
+        # 2. CEO Quick-Task Delegation -> Staff sees -> Marks Done -> CEO notified!
+        qt = client.post(
+            "/api/ops/tasks",
+            json={
+                "assigned_to_id": ravi["id"],
+                "title": "Confirm BV Test Lab slot today",
+                "instructions": "Call Bureau Veritas Tiruppur and confirm Friday morning slot.",
+                "priority": "urgent",
+                "due_in_hours": 4,
+                "style_id": ww_style["id"],
+            },
+            headers=owner_h,
+        )
+        assert qt.status_code == 200, qt.text
+        qt_id = qt.json()["id"]
+
+        ravi_tasks = client.get("/api/ops/tasks", headers=ravi_h).json()["tasks"]
+        assert any(t["id"] == qt_id for t in ravi_tasks)
+
+        qt_done = client.patch(
+            f"/api/ops/tasks/{qt_id}",
+            json={"status": "done", "completion_note": "BV slot booked for 10:30 AM Friday."},
+            headers=ravi_h,
+        )
+        assert qt_done.status_code == 200, qt_done.text
+        assert qt_done.json()["status"] == "done"
+        owner_notifs = client.get("/api/notifications", headers=owner_h).json()["logs"]
+        assert any(n["event_type"] == "ceo_quick_task_done" for n in owner_notifs)
+
+        # 3. Courier AWB Consignment Tracking + Waiting on Buyer/Lab Aging View
+        target_cp = ww_detail["checkpoints"][1]
+        trk_upd = client.post(
+            f"/api/ops/checkpoints/{target_cp['id']}/tracking-update",
+            json={"courier_awb": "DHL-99214488", "tracking_note": "Cleared Leipzig hub"},
+            headers=ravi_h,
+        )
+        assert trk_upd.status_code == 200, trk_upd.text
+        assert trk_upd.json()["courier"]["carrier"] == "DHL Express"
+
+        trk_search = client.get("/api/ops/track-courier?q=DHL-99214488", headers=owner_h)
+        assert trk_search.status_code == 200, trk_search.text
+        trk_data = trk_search.json()
+        assert trk_data["direct_lookup"]["carrier"] == "DHL Express"
+        assert any(m["checkpoint_id"] == target_cp["id"] for m in trk_data["matched_dispatches"])
+
+        waiting_res = client.get("/api/ops/waiting-external", headers=owner_h)
+        assert waiting_res.status_code == 200, waiting_res.text
+        w_items = waiting_res.json()["items"]
+        if w_items:
+            assert "whatsapp_draft" in w_items[0]
+            assert "mailto_url" in w_items[0]
+
+        # 4. Emergency Merchandiser Handover + Interactive Visual Classroom Sign-Off
+        ho_res = client.post(
+            "/api/ops/handovers",
+            json={
+                "from_user_id": ravi["id"],
+                "to_user_id": kavitha["id"],
+                "reason": "Sudden resignation before Woolworth shipment",
+                "custom_steps": ["Call Sri Murugan Dyeing before 11 AM", "Confirm Woolworth Main Label trims"],
+            },
+            headers=owner_h,
+        )
+        assert ho_res.status_code == 200, ho_res.text
+        ho = ho_res.json()
+        assert ho["total_styles"] >= 1
+        assert ho["status"] == "in_progress"
+        assert len(ho["briefings"]) == ho["total_styles"]
+        assert any("Call Sri Murugan Dyeing" in step for step in ho["briefings"][0]["first_24h_checklist"])
+
+        # Incoming merchandiser Kavitha sees handover and signs off every style card
+        kav_hos = client.get("/api/ops/handovers", headers=kavitha_h).json()["handovers"]
+        assert any(h["id"] == ho["id"] for h in kav_hos)
+        last_ack = None
+        for sid in ho["style_ids"]:
+            ack_r = client.post(f"/api/ops/handovers/{ho['id']}/acknowledge/{sid}", headers=kavitha_h)
+            assert ack_r.status_code == 200, ack_r.text
+            last_ack = ack_r.json()
+        assert last_ack is not None and last_ack["status"] == "completed"
+        owner_notifs_after_ho = client.get("/api/notifications", headers=owner_h).json()["logs"]
+        assert any(n["event_type"] == "handover_completed" for n in owner_notifs_after_ho)
+
+        # 5. Inline Vendor Category + Password Controls
+        vc_res = client.post("/api/ops/vendor-categories", json={"category": "Mercerizing"}, headers=priya_h)
+        assert vc_res.status_code == 200, vc_res.text
+        assert "Mercerizing" in vc_res.json()["vendor_categories"]
+
+        pw_res = client.post(
+            "/api/ops/change-password",
+            json={"current_password": "wintrack2026", "new_password": "newpass2026"},
+            headers=ravi_h,
+        )
+        assert pw_res.status_code == 200, pw_res.text
+        ravi_new_h = _login_headers(client, "ravi@wiintrackexports.com", "newpass2026")
+        assert client.get("/api/auth/me", headers=ravi_new_h).status_code == 200
+
+        # Manager Priya CANNOT reset staff password (403); CEO CAN
+        assert client.post(
+            f"/api/ops/reset-password/{ravi['id']}",
+            json={"new_password": "wintrack2026"},
+            headers=priya_h,
+        ).status_code == 403
+        assert client.post(
+            f"/api/ops/reset-password/{ravi['id']}",
+            json={"new_password": "wintrack2026"},
+            headers=owner_h,
+        ).status_code == 200
+
+        # 6. Jarvis In-App Control Action Executors (CEO-only!)
+        assert client.post(
+            "/api/jarvis/actions/execute",
+            json={"action_type": "pin_entity_note", "payload": {"scope_type": "brand", "scope_key": "KiK", "body": "Test"}},
+            headers=priya_h,
+        ).status_code == 403
+
+        j_pin = client.post(
+            "/api/jarvis/actions/execute",
+            json={
+                "action_type": "pin_entity_note",
+                "payload": {
+                    "scope_type": "brand",
+                    "scope_key": ww_style["buyer_name"],
+                    "note_kind": "meeting_summary",
+                    "title": "Jarvis Pinned Board Note",
+                    "body": "Double-check woven main label GSM on next dispatch.",
+                    "pinned": True,
+                },
+            },
+            headers=owner_h,
+        )
+        assert j_pin.status_code == 200 and j_pin.json()["ok"] is True
+
+        j_task = client.post(
+            "/api/jarvis/actions/execute",
+            json={
+                "action_type": "create_ceo_task",
+                "payload": {
+                    "assigned_to_id": kavitha["id"],
+                    "title": "Jarvis delegated lab follow-up",
+                    "instructions": "Chase SGS Tiruppur for wet crocking report.",
+                    "priority": "urgent",
+                    "due_in_hours": 3,
+                },
+            },
+            headers=owner_h,
+        )
+        assert j_task.status_code == 200 and j_task.json()["ok"] is True
+
+        # 7. Clear Demo Data (RBAC + Safety Phrase + Preserves Team & Vendors!)
+        assert client.post(
+            "/api/ops/clear-demo-data",
+            json={"confirm_phrase": "CLEAR DEMO", "keep_vendors": True},
+            headers=priya_h,
+        ).status_code == 403
+        assert client.post(
+            "/api/ops/clear-demo-data",
+            json={"confirm_phrase": "WRONG", "keep_vendors": True},
+            headers=owner_h,
+        ).status_code == 422
+
+        clr = client.post(
+            "/api/ops/clear-demo-data",
+            json={"confirm_phrase": "CLEAR DEMO", "keep_vendors": True},
+            headers=owner_h,
+        )
+        assert clr.status_code == 200, clr.text
+        assert clr.json()["ok"] is True
+        assert client.get("/api/styles?status=active", headers=owner_h).json()["total"] == 0
+        assert len(client.get("/api/team", headers=owner_h).json()["users"]) >= 8
+        assert len(client.get("/api/vendors", headers=owner_h).json()["vendors"]) >= 10
+
     shutil.rmtree(TMP_TEST_DIR, ignore_errors=True)

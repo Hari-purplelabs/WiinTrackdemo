@@ -8,6 +8,7 @@ import {
   Bell,
   BookOpen,
   Building2,
+  Clock,
   Download,
   Inbox,
   Layers,
@@ -47,12 +48,15 @@ import JarvisDrawer from "@/components/JarvisDrawer";
 import StaffWorkspaceView from "@/components/StaffWorkspaceView";
 import BuyerPoDetailView from "@/components/BuyerPoDetailView";
 import VendorDetailView from "@/components/VendorDetailView";
+import WaitingExternalView from "@/components/WaitingExternalView";
+import NotificationBellPopover from "@/components/NotificationBellPopover";
 
 type TabKey =
   | "dashboard"
   | "styles"
   | "order_book"
   | "new_pos"
+  | "waiting_external"
   | "team"
   | "assignments"
   | "vendors"
@@ -76,6 +80,7 @@ const TAB_LABELS: Record<TabKey, string> = {
   styles: "Styles",
   order_book: "Order Book",
   new_pos: "PO & Tech Pack Intake",
+  waiting_external: "Waiting on Buyer/Lab",
   team: "Team",
   assignments: "Assignments",
   vendors: "Vendors",
@@ -474,6 +479,7 @@ export default function HomePage() {
   ];
 
   const opsNav: Array<{ key: TabKey; label: string; icon: React.ReactNode; ownerOnly?: boolean }> = [
+    { key: "waiting_external", label: "Waiting on Buyer/Lab", icon: <Clock className="h-[17px] w-[17px]" /> },
     { key: "team", label: "Team", icon: <Users className="h-[17px] w-[17px]" /> },
     { key: "assignments", label: "Assignments", icon: <ArrowLeftRight className="h-[17px] w-[17px]" /> },
     { key: "vendors", label: "Vendors", icon: <Building2 className="h-[17px] w-[17px]" /> },
@@ -769,17 +775,11 @@ export default function HomePage() {
             )}
 
             {isManagerOrOwner && (
-              <button
-                type="button"
-                title="Alert History"
-                onClick={() => drillToTab("alert_history")}
-                className="relative flex h-9 w-9 items-center justify-center rounded-xl border border-[#ECEAE4] bg-white text-[#5B5852] transition hover:border-[#DC5F30]/50 hover:text-[#DC5F30]"
-              >
-                <Bell className="h-4 w-4" />
-                {(analytics?.summary.late_styles || 0) > 0 && (
-                  <span className="absolute right-2 top-2 h-2 w-2 rounded-full bg-[#DC5F30] ring-2 ring-white" />
-                )}
-              </button>
+              <NotificationBellPopover
+                isOwner={isOwner}
+                onOpenStyle={openStyle}
+                onOpenAlertHistory={() => drillToTab("alert_history")}
+              />
             )}
 
             {isManagerOrOwner && (
@@ -901,6 +901,9 @@ export default function HomePage() {
             <BuyerPoDetailView
               buyerName={selectedBuyerPo.buyerName}
               initialPoId={selectedBuyerPo.poId}
+              canPin={isManagerOrOwner}
+              currentUserId={authUser.id}
+              isOwner={isOwner}
               backLabel={prevLocation ? `Back to ${prevLocation.label}` : "Back to Order Book"}
               onBack={goBack}
               onOpenStyle={openStyle}
@@ -969,6 +972,9 @@ export default function HomePage() {
                   onRefresh={loadAll}
                 />
               )}
+              {activeTab === "waiting_external" && (
+                <WaitingExternalView onOpenStyle={openStyle} />
+              )}
               {activeTab === "team" && (
                 <TeamPerformanceView
                   users={users}
@@ -1013,7 +1019,11 @@ export default function HomePage() {
                 <AlertHistoryView users={users} onOpenStyle={openStyle} onRefreshParent={loadAll} />
               )}
               {activeTab === "settings" && settings && isOwner && (
-                <SettingsCleanView settings={settings} onUpdated={(next) => setSettings(next)} />
+                <SettingsCleanView
+                  settings={settings}
+                  onUpdated={(next) => setSettings(next)}
+                  onRefreshParent={loadAll}
+                />
               )}
             </>
           )}

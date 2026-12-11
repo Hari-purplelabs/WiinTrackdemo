@@ -1,9 +1,24 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
-import { CalendarOff, Check, GripVertical, Split, UserMinus, UserPlus, X } from "lucide-react";
-import type { StyleItem, UserItem } from "@/lib/types";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  CalendarOff,
+  Check,
+  CheckCircle2,
+  ClipboardList,
+  Clock,
+  GraduationCap,
+  GripVertical,
+  KeyRound,
+  Send,
+  Split,
+  UserMinus,
+  UserPlus,
+  X,
+} from "lucide-react";
+import type { CeoQuickTaskItem, MerchandiserHandoverItem, StyleItem, UserItem } from "@/lib/types";
 import { api, mediaUrl } from "@/lib/api";
+import HandoverClassroomModal from "@/components/HandoverClassroomModal";
 
 interface Props {
   users: UserItem[];
@@ -35,6 +50,43 @@ export default function AssignmentsView({ users, styles, ownerId, isOwner = true
   const [splitCounts, setSplitCounts] = useState<Record<number, number>>({});
   const [splitStyleMap, setSplitStyleMap] = useState<Record<number, number>>({});
   const [savingSplit, setSavingSplit] = useState(false);
+
+  // Emergency Handover + Visual Classroom & CEO Quick Tasks + Password Reset
+  const [handovers, setHandovers] = useState<MerchandiserHandoverItem[]>([]);
+  const [quickTasks, setQuickTasks] = useState<CeoQuickTaskItem[]>([]);
+  const [showHandoverForm, setShowHandoverForm] = useState(false);
+  const [handoverFromId, setHandoverFromId] = useState<number | "">("");
+  const [handoverToId, setHandoverToId] = useState<number | "">("");
+  const [handoverReason, setHandoverReason] = useState("");
+  const [launchingHandover, setLaunchingHandover] = useState(false);
+  const [openClassroom, setOpenClassroom] = useState<MerchandiserHandoverItem | null>(null);
+
+  const [showQuickTaskForm, setShowQuickTaskForm] = useState(false);
+  const [qtAssigneeId, setQtAssigneeId] = useState<number | "">("");
+  const [qtTitle, setQtTitle] = useState("");
+  const [qtInstructions, setQtInstructions] = useState("");
+  const [qtStyleId, setQtStyleId] = useState<number | "">("");
+  const [qtPriority, setQtPriority] = useState<"normal" | "urgent">("normal");
+  const [qtDueHours, setQtDueHours] = useState<number>(24);
+  const [creatingQt, setCreatingQt] = useState(false);
+
+  const [resetPwTarget, setResetPwTarget] = useState<UserItem | null>(null);
+  const [resetPwValue, setResetPwValue] = useState("");
+  const [resettingPw, setResettingPw] = useState(false);
+
+  const loadOps = useCallback(async () => {
+    try {
+      const [ho, qt] = await Promise.all([api.listHandovers(), api.listQuickTasks(undefined, true)]);
+      setHandovers(ho.handovers || []);
+      setQuickTasks(qt.tasks || []);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    loadOps();
+  }, [loadOps]);
 
   const managers = users.filter((u) => u.role === "manager" && u.active);
   const merchandisers = users.filter((u) => u.role === "merchandiser" && u.active);
@@ -208,11 +260,38 @@ export default function AssignmentsView({ users, styles, ownerId, isOwner = true
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setShowHandoverForm(!showHandoverForm);
+              setShowQuickTaskForm(false);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#F0D5C5] bg-[#FFF8F4] px-3.5 py-2 text-xs font-semibold text-[#C25427] shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition hover:border-[#DC5F30] hover:bg-[#FFF0E8]"
+          >
+            <GraduationCap className="h-4 w-4 text-[#DC5F30]" />
+            Emergency Handover
+            {handovers.filter((h) => h.status !== "completed").length > 0 && (
+              <span className="rounded-full bg-[#DC5F30] px-1.5 py-0.5 text-[10px] font-bold text-white">
+                {handovers.filter((h) => h.status !== "completed").length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowQuickTaskForm(!showQuickTaskForm);
+              setShowHandoverForm(false);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#E6E2D8] bg-white px-3.5 py-2 text-xs font-semibold text-[#161514] shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition hover:border-[#DC5F30]/60 hover:text-[#DC5F30]"
+          >
+            <ClipboardList className="h-4 w-4 text-[#DC5F30]" />
+            Delegate Quick Task ({quickTasks.filter((t) => t.status !== "done").length})
+          </button>
           {multiStylePos.length > 0 && (
             <button
               type="button"
               onClick={() => openSplitModal()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[#E6E2D8] bg-white px-4 py-2 text-xs font-semibold text-[#161514] shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition hover:border-[#DC5F30]/60 hover:text-[#DC5F30]"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#E6E2D8] bg-white px-3.5 py-2 text-xs font-semibold text-[#161514] shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition hover:border-[#DC5F30]/60 hover:text-[#DC5F30]"
             >
               <Split className="h-4 w-4 text-[#DC5F30]" />
               Split Multi-Style PO ({multiStylePos.length})
@@ -235,6 +314,324 @@ export default function AssignmentsView({ users, styles, ownerId, isOwner = true
         <div className="rounded-xl border border-[#EAD4C8] bg-[#FBF1EC] px-4 py-3 text-xs font-semibold text-[#C96442]">
           {banner}
         </div>
+      )}
+
+      {/* Emergency Merchandiser Handover + Visual Classroom Panel */}
+      {(showHandoverForm || handovers.some((h) => h.status !== "completed")) && (
+        <section className="wt-card space-y-4 border border-[#F0D5C5] bg-gradient-to-br from-[#FFFDF9] to-[#FFF6EF]/70 p-5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#161514] text-[#F5B971]">
+                <GraduationCap className="h-4 w-4" />
+              </div>
+              <div>
+                <h2 className="font-serif text-lg font-semibold text-[#161514]">
+                  Emergency Merchandiser Handover &amp; Visual Classroom
+                </h2>
+                <p className="text-[11px] text-[#64615B]">
+                  Instantly transfer all active styles &amp; tasks from a departing merchandiser to a replacement — auto-generating a card-by-card Visual Classroom pack with buyer traps, AWBs, proof photos &amp; Tiruppur vendor contacts.
+                </p>
+              </div>
+            </div>
+            {showHandoverForm && (
+              <button
+                type="button"
+                onClick={() => setShowHandoverForm(false)}
+                className="rounded-lg p-1.5 text-[#8C8880] hover:bg-white hover:text-[#161514]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+
+          {showHandoverForm && (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!handoverFromId || !handoverToId || handoverFromId === handoverToId) {
+                  flash("Pick two different merchandisers for handover.");
+                  return;
+                }
+                setLaunchingHandover(true);
+                try {
+                  const created = await api.createHandover({
+                    from_user_id: Number(handoverFromId),
+                    to_user_id: Number(handoverToId),
+                    reason: handoverReason.trim() || "Immediate merchandiser transition",
+                  });
+                  setHandoverReason("");
+                  setShowHandoverForm(false);
+                  await loadOps();
+                  onRefresh();
+                  setOpenClassroom(created);
+                  flash(
+                    `Transferred ${created.total_styles} style(s) from ${created.from_user_name} to ${created.to_user_name} & launched Visual Handover Classroom.`
+                  );
+                } catch (err) {
+                  flash(`Handover failed: ${String(err).replace(/^ApiError:\s*|^Error:\s*/i, "")}`);
+                } finally {
+                  setLaunchingHandover(false);
+                }
+              }}
+              className="grid grid-cols-1 gap-3 rounded-2xl border border-[#EFE6DC] bg-white/90 p-4 sm:grid-cols-4"
+            >
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-[#5B5852]">Outgoing Merchandiser</label>
+                <select
+                  required
+                  value={handoverFromId}
+                  onChange={(e) => setHandoverFromId(e.target.value ? Number(e.target.value) : "")}
+                  className="w-full rounded-xl border border-[#E6E2D8] bg-white px-3 py-2 font-semibold"
+                >
+                  <option value="">Select outgoing...</option>
+                  {merchandisers.map((m) => {
+                    const cnt = styles.filter((s) => s.assigned_merchandiser_id === m.id).length;
+                    return (
+                      <option key={m.id} value={m.id}>
+                        {m.name} ({cnt} styles)
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-[#5B5852]">Incoming Replacement</label>
+                <select
+                  required
+                  value={handoverToId}
+                  onChange={(e) => setHandoverToId(e.target.value ? Number(e.target.value) : "")}
+                  className="w-full rounded-xl border border-[#E6E2D8] bg-white px-3 py-2 font-semibold"
+                >
+                  <option value="">Select incoming...</option>
+                  {merchandisers
+                    .filter((m) => m.id !== handoverFromId)
+                    .map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name}
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-[#5B5852]">Reason / Transition Note</label>
+                <input
+                  value={handoverReason}
+                  onChange={(e) => setHandoverReason(e.target.value)}
+                  placeholder="e.g. Sudden resignation before shipment"
+                  className="w-full rounded-xl border border-[#E6E2D8] bg-white px-3 py-2"
+                />
+              </div>
+              <div className="flex items-end">
+                <button
+                  type="submit"
+                  disabled={launchingHandover || !handoverFromId || !handoverToId}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-gradient-to-b from-[#EE7845] to-[#CE5224] px-4 py-2 font-semibold text-white shadow-xs hover:brightness-105 disabled:opacity-40"
+                >
+                  <GraduationCap className="h-4 w-4" />
+                  {launchingHandover ? "Transferring..." : "Transfer & Launch Classroom"}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {handovers.length > 0 && (
+            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+              {handovers.slice(0, 4).map((ho) => {
+                const pct = ho.total_styles > 0 ? Math.round((ho.acknowledged_count / ho.total_styles) * 100) : 100;
+                return (
+                  <div
+                    key={ho.id}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#ECE6DC] bg-white/95 px-4 py-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5 font-semibold text-[#161514]">
+                        <span>{ho.from_user_name}</span>
+                        <span className="text-[#DC5F30]">→</span>
+                        <span>{ho.to_user_name}</span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                            ho.status === "completed"
+                              ? "bg-[#EDF3EE] text-[#2F6B4B]"
+                              : "bg-[#FFF3EC] text-[#C25427]"
+                          }`}
+                        >
+                          {ho.acknowledged_count}/{ho.total_styles} styles briefed ({pct}%)
+                        </span>
+                      </div>
+                      <div className="mt-0.5 truncate text-[11px] text-[#64615B]">{ho.reason}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setOpenClassroom(ho)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-[#161514] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#DC5F30]"
+                    >
+                      <GraduationCap className="h-3.5 w-3.5" />
+                      Open Classroom
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* CEO Quick Task Delegation Panel */}
+      {showQuickTaskForm && (
+        <section className="wt-card space-y-4 border border-[#E6E2D8] bg-white/95 p-5 text-xs">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="font-serif text-lg font-semibold text-[#161514]">Delegate CEO / Manager Quick Task</h2>
+              <p className="text-[11px] text-[#64615B]">
+                Pins directly to the top of the merchandiser&apos;s mobile <strong>My Tasks</strong> screen and alerts you when marked done.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowQuickTaskForm(false)}
+              className="rounded-lg p-1.5 text-[#8C8880] hover:text-[#161514]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!qtAssigneeId || !qtTitle.trim()) return;
+              setCreatingQt(true);
+              try {
+                await api.createQuickTask({
+                  assigned_to_id: Number(qtAssigneeId),
+                  title: qtTitle.trim(),
+                  instructions: qtInstructions.trim(),
+                  priority: qtPriority,
+                  due_in_hours: qtDueHours,
+                  style_id: qtStyleId ? Number(qtStyleId) : null,
+                });
+                setQtTitle("");
+                setQtInstructions("");
+                setQtStyleId("");
+                await loadOps();
+                flash("Quick task sent straight to staff member's My Tasks.");
+              } catch (err) {
+                flash(`Task failed: ${String(err).replace(/^ApiError:\s*|^Error:\s*/i, "")}`);
+              } finally {
+                setCreatingQt(false);
+              }
+            }}
+            className="grid grid-cols-1 gap-3 sm:grid-cols-6"
+          >
+            <select
+              required
+              value={qtAssigneeId}
+              onChange={(e) => setQtAssigneeId(e.target.value ? Number(e.target.value) : "")}
+              className="rounded-xl border border-[#E6E2D8] bg-white px-3 py-2 font-semibold sm:col-span-2"
+            >
+              <option value="">Assign to staff...</option>
+              {users
+                .filter((u) => u.active && u.role !== "owner")
+                .map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.name} ({u.role})
+                  </option>
+                ))}
+            </select>
+            <input
+              required
+              value={qtTitle}
+              onChange={(e) => setQtTitle(e.target.value)}
+              placeholder="Task headline (e.g. Collect BV lab report & share AWB)"
+              className="rounded-xl border border-[#E6E2D8] bg-white px-3 py-2 sm:col-span-4"
+            />
+            <input
+              value={qtInstructions}
+              onChange={(e) => setQtInstructions(e.target.value)}
+              placeholder="Optional detailed instructions..."
+              className="rounded-xl border border-[#E6E2D8] bg-white px-3 py-2 sm:col-span-3"
+            />
+            <select
+              value={qtStyleId}
+              onChange={(e) => setQtStyleId(e.target.value ? Number(e.target.value) : "")}
+              className="rounded-xl border border-[#E6E2D8] bg-white px-3 py-2"
+            >
+              <option value="">Any style (optional)</option>
+              {styles.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.buyer_name} · {s.style_name.slice(0, 28)}
+                </option>
+              ))}
+            </select>
+            <select
+              value={qtPriority}
+              onChange={(e) => setQtPriority(e.target.value as "normal" | "urgent")}
+              className="rounded-xl border border-[#E6E2D8] bg-white px-3 py-2 font-semibold"
+            >
+              <option value="normal">Normal</option>
+              <option value="urgent">Urgent</option>
+            </select>
+            <button
+              type="submit"
+              disabled={creatingQt || !qtAssigneeId || !qtTitle.trim()}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#161514] px-3 py-2 font-semibold text-white hover:bg-[#DC5F30] disabled:opacity-40"
+            >
+              <Send className="h-3.5 w-3.5" />
+              {creatingQt ? "Sending..." : "Assign"}
+            </button>
+          </form>
+
+          {quickTasks.length > 0 && (
+            <div className="space-y-2 border-t border-[#F0ECE4] pt-3">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-[#8C8880]">
+                Active &amp; Recent Delegated Tasks ({quickTasks.length})
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {quickTasks.slice(0, 6).map((t) => (
+                  <div key={t.id} className="flex items-start justify-between gap-2.5 rounded-xl border border-[#ECEAE4] bg-[#FAF9F6] p-3">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                            t.status === "done"
+                              ? "bg-[#EDF3EE] text-[#2F6B4B]"
+                              : t.priority === "urgent"
+                              ? "bg-[#FBF1F0] text-[#9E4742]"
+                              : "bg-[#FFF3EC] text-[#C25427]"
+                          }`}
+                        >
+                          {t.status === "done" ? "Done" : t.priority}
+                        </span>
+                        <span className="font-semibold text-[#161514]">{t.title}</span>
+                      </div>
+                      <div className="mt-1 text-[11px] text-[#64615B]">
+                        Assigned to <strong>{t.assigned_to_name}</strong>
+                        {t.style_name ? ` · ${t.style_name}` : ""}
+                      </div>
+                      {t.completion_note && (
+                        <div className="mt-1 text-[11px] font-medium text-[#2F6B4B]">
+                          Reply: &ldquo;{t.completion_note}&rdquo;
+                        </div>
+                      )}
+                    </div>
+                    {t.completion_photo_url ? (
+                      <a href={mediaUrl(t.completion_photo_url)} target="_blank" rel="noreferrer" className="shrink-0">
+                        <img
+                          src={mediaUrl(t.completion_photo_url)}
+                          alt="Proof"
+                          className="h-11 w-11 rounded-lg border border-[#E6E2D8] object-cover"
+                        />
+                      </a>
+                    ) : t.status === "done" ? (
+                      <CheckCircle2 className="h-4 w-4 shrink-0 text-[#2F6B4B]" />
+                    ) : (
+                      <Clock className="h-4 w-4 shrink-0 text-[#C25427]" />
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
       )}
 
       {showHire && isOwner && (
@@ -331,6 +728,18 @@ export default function AssignmentsView({ users, styles, ownerId, isOwner = true
                           >
                             <CalendarOff className="h-3.5 w-3.5" />
                           </button>
+                          {isOwner && (
+                            <button
+                              title="Reset staff password"
+                              onClick={() => {
+                                setResetPwTarget(merch);
+                                setResetPwValue("");
+                              }}
+                              className="rounded-lg p-1.5 text-[#6B6860] hover:bg-[#FAF6EF] hover:text-[#161514]"
+                            >
+                              <KeyRound className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                           {isOwner && (
                             <button
                               title="Remove staff member"
@@ -623,6 +1032,68 @@ export default function AssignmentsView({ users, styles, ownerId, isOwner = true
             </div>
           </div>
         </div>
+      )}
+
+      {/* CEO Reset Staff Password Modal */}
+      {resetPwTarget && isOwner && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#141413]/50 p-4">
+          <div className="w-full max-w-sm rounded-2xl border border-[#E6E2D8] bg-white p-6 shadow-xl">
+            <h3 className="font-serif text-lg font-semibold text-[#141413]">Reset Password — {resetPwTarget.name}</h3>
+            <p className="mt-1 text-xs text-[#6B6860]">Set a new login password for {resetPwTarget.email}.</p>
+            <input
+              type="password"
+              value={resetPwValue}
+              onChange={(e) => setResetPwValue(e.target.value)}
+              placeholder="New password (min 6 characters)"
+              className="mt-4 w-full rounded-xl border border-[#E6E2D8] px-3 py-2 text-xs outline-none focus:border-[#DC5F30]"
+            />
+            <div className="mt-4 flex justify-end gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => setResetPwTarget(null)}
+                className="px-3 py-1.5 text-[#6B6860]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={resettingPw || resetPwValue.length < 6}
+                onClick={async () => {
+                  setResettingPw(true);
+                  try {
+                    const res = await api.resetStaffPassword(resetPwTarget.id, resetPwValue);
+                    flash(res.message);
+                    setResetPwTarget(null);
+                  } catch (err) {
+                    flash(String(err).replace(/^ApiError:\s*|^Error:\s*/i, ""));
+                  } finally {
+                    setResettingPw(false);
+                  }
+                }}
+                className="rounded-xl bg-[#161514] px-4 py-2 font-semibold text-white hover:bg-[#DC5F30] disabled:opacity-40"
+              >
+                {resettingPw ? "Resetting..." : "Update Password"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Interactive Visual Handover Classroom Modal */}
+      {openClassroom && (
+        <HandoverClassroomModal
+          handover={openClassroom}
+          canAcknowledge={false}
+          onUpdated={(next) => {
+            setOpenClassroom(next);
+            setHandovers((prev) => prev.map((h) => (h.id === next.id ? next : h)));
+          }}
+          onOpenStyle={(sid) => {
+            setOpenClassroom(null);
+            onOpenStyle(sid);
+          }}
+          onClose={() => setOpenClassroom(null)}
+        />
       )}
     </div>
   );

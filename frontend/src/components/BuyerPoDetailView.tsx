@@ -25,10 +25,14 @@ import type { BuyerDossierData, PurchaseOrderItem } from "@/lib/types";
 import { api, mediaUrl } from "@/lib/api";
 import { formatCurrencyBuckets, formatInrCompact, formatMoney } from "@/lib/currency";
 import BuyerLogoBadge from "@/components/BuyerLogoBadge";
+import EntityNotesPanel from "@/components/EntityNotesPanel";
 
 interface Props {
   buyerName: string;
   initialPoId?: number | null;
+  canPin?: boolean;
+  currentUserId?: number;
+  isOwner?: boolean;
   backLabel?: string;
   onBack: () => void;
   onOpenStyle: (styleId: number) => void;
@@ -90,6 +94,9 @@ function StatusPill({ status }: { status: string }) {
 export default function BuyerPoDetailView({
   buyerName,
   initialPoId = null,
+  canPin = false,
+  currentUserId,
+  isOwner = false,
   backLabel = "Back to Order Book",
   onBack,
   onOpenStyle,
@@ -272,6 +279,16 @@ export default function BuyerPoDetailView({
         </div>
       </section>
 
+      {/* Brand-Level Pinned Meeting Summaries, Keep-in-Mind Directives & Comments */}
+      <EntityNotesPanel
+        scopeType="brand"
+        scopeKey={dossier.buyer_name}
+        scopeLabel={dossier.buyer_name}
+        canPin={canPin}
+        currentUserId={currentUserId}
+        isOwner={isOwner}
+      />
+
       {/* PO Selector Strip (when buyer has multiple POs, or shows active PO card cleanly) */}
       <section className="space-y-2.5">
         <div className="flex items-center justify-between">
@@ -320,6 +337,16 @@ export default function BuyerPoDetailView({
       {/* Selected PO Full Commercial, Approval & Compliance Dossier */}
       {activePo && (
         <div className="space-y-6">
+          {/* PO-Level Pinned Meeting Summaries, Keep-in-Mind Directives & Comments */}
+          <EntityNotesPanel
+            scopeType="po"
+            scopeKey={String(activePo.id)}
+            scopeLabel={`PO ${activePo.po_number}`}
+            canPin={canPin}
+            currentUserId={currentUserId}
+            isOwner={isOwner}
+          />
+
           {/* Commercial Terms & Approval Confirmation Card */}
           <section className="wt-card p-6">
             <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#ECEAE4]/80 pb-4">
