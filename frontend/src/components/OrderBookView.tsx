@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
+  Archive,
   ArrowDownUp,
   BookOpen,
   ChevronDown,
@@ -16,15 +17,17 @@ import {
   Search,
   Trash2,
   User,
+  Users,
   Wallet,
 } from "lucide-react";
-import type { OrderBookRow } from "@/lib/types";
+import type { OrderBookRow, UserItem } from "@/lib/types";
 import { api, mediaUrl } from "@/lib/api";
 import { formatCurrencyBuckets, formatInrCompact, formatMoney } from "@/lib/currency";
 import BuyerLogoBadge from "@/components/BuyerLogoBadge";
 
 interface Props {
   isOwner?: boolean;
+  users?: UserItem[];
   onOpenStyle: (styleId: number) => void;
   onOpenBuyer: (buyerName: string, poId: number) => void;
   onRefresh?: () => void;
@@ -43,7 +46,7 @@ function fmtDate(iso: string | null) {
   }
 }
 
-export default function OrderBookView({ isOwner = false, onOpenStyle, onOpenBuyer, onRefresh }: Props) {
+export default function OrderBookView({ isOwner = false, users = [], onOpenStyle, onOpenBuyer, onRefresh }: Props) {
   const [rows, setRows] = useState<OrderBookRow[]>([]);
   const [totals, setTotals] = useState<{
     orders: number;
@@ -62,6 +65,14 @@ export default function OrderBookView({ isOwner = false, onOpenStyle, onOpenBuye
   const [confirmDelete, setConfirmDelete] = useState<OrderBookRow | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [expandedPoIds, setExpandedPoIds] = useState<Record<number, boolean>>({});
+  const [selectedPoIds, setSelectedPoIds] = useState<number[]>([]);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkMgrId, setBulkMgrId] = useState<number | "">("");
+  const [bulkMerchId, setBulkMerchId] = useState<number | "">("");
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+
+  const managers = users.filter((u) => u.role === "manager" && u.active);
+  const merchandisers = users.filter((u) => u.role === "merchandiser" && u.active);
 
   const toggleExpandPo = (poId: number) => {
     setExpandedPoIds((prev) => ({ ...prev, [poId]: !prev[poId] }));
@@ -71,6 +82,41 @@ export default function OrderBookView({ isOwner = false, onOpenStyle, onOpenBuye
     const res = await api.getOrderBook(sortBy, sortDir, q);
     setRows(res.orders);
     setTotals(res.totals);
+    setSelectedPoIds((prev) => prev.filter((id) => res.orders.some((r) => r.id === id)));
+  };
+
+  const handleBulkAction = async (action: "delete" | "archive" | "reassign") => {
+    if (selectedPoIds.length === 0) return;
+    if (action === "reassign" && !bulkMgrId && !bulkMerchId) {
+      setSyncMsg("Pick a Manager or Merchandiser to reassign the selected orders.");
+      return;
+    }
+    setBulkBusy(true);
+    try {
+      const res = await api.bulkOrdersAction({
+        po_ids: selectedPoIds,
+        action,
+        permanent: action === "delete",
+        assigned_manager_id: action === "reassign" && bulkMgrId ? Number(bulkMgrId) : undefined,
+        assigned_merchandiser_id: action === "reassign" && bulkMerchId ? Number(bulkMerchId) : undefined,
+      });
+      setConfirmBulkDelete(false);
+      setSelectedPoIds([]);
+      setSyncMsg(
+        action === "delete"
+          ? `Permanently deleted ${res.affected} selected order${res.affected === 1 ? "" : "s"}.`
+          : action === "archive"
+          ? `Archived ${res.affected} selected order${res.affected === 1 ? "" : "s"}.`
+          : `Reassigned ${res.affected} selected order${res.affected === 1 ? "" : "s"} and their styles.`
+      );
+      await load();
+      onRefresh?.();
+    } catch (e) {
+      setSyncMsg(`Bulk action failed: ${String(e).replace(/^ApiError:\s*|^Error:\s*/i, "")}`);
+      setConfirmBulkDelete(false);
+    } finally {
+      setBulkBusy(false);
+    }
   };
 
   const handleConfirmDelete = async () => {
@@ -253,12 +299,105 @@ export default function OrderBookView({ isOwner = false, onOpenStyle, onOpenBuye
         </div>
       </div>
 
+      {/* Bulk Selection Action Bar */}
+      {selectedPoIds.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#EAC5B2] bg-[#FFF6F0] px-4 py-3 text-xs shadow-xs">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="font-bold text-[#161514]">
+              {selectedPoIds.length} order{selectedPoIds.length === 1 ? "" : "s"} selected
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedPoIds([])}
+              className="rounded-lg border border-[#E6E2D8] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#5B5852] hover:text-[#161514]"
+            >
+              Clear
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {(managers.length > 0 || merchandisers.length > 0) && (
+              <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[#ECEAE4] bg-white px-2.5 py-1">
+                <Users className="h-3.5 w-3.5 text-[#DC5F30]" />
+                {managers.length > 0 && (
+                  <select
+                    value={bulkMgrId}
+                    onChange={(e) => setBulkMgrId(e.target.value ? Number(e.target.value) : "")}
+                    className="bg-transparent text-[11px] font-semibold text-[#161514] outline-none"
+                  >
+                    <option value="">Manager…</option>
+                    {managers.map((m) => (
+                      <option key={m.id} value={m.id}>{m.name}</option>
+                    ))}
+                  </select>
+                )}
+                {merchandisers.length > 0 && (
+                  <select
+                    value={bulkMerchId}
+                    onChange={(e) => setBulkMerchId(e.target.value ? Number(e.target.value) : "")}
+                    className="bg-transparent text-[11px] font-semibold text-[#161514] outline-none"
+                  >
+                    <option value="">Merchandiser…</option>
+                    {merchandisers.map((m) => (
+                      <option key={m.id} value={m.id}>{m.name}</option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  disabled={bulkBusy || (!bulkMgrId && !bulkMerchId)}
+                  onClick={() => handleBulkAction("reassign")}
+                  className="rounded-lg bg-[#161514] px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-[#32302D] disabled:opacity-40"
+                >
+                  Reassign
+                </button>
+              </div>
+            )}
+
+            {isOwner && (
+              <>
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={() => handleBulkAction("archive")}
+                  className="inline-flex items-center gap-1 rounded-xl border border-[#E6E2D8] bg-white px-3 py-1.5 font-semibold text-[#5B5852] transition hover:border-[#DC5F30]/50 hover:text-[#161514] disabled:opacity-50"
+                >
+                  <Archive className="h-3.5 w-3.5" />
+                  Archive
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={() => setConfirmBulkDelete(true)}
+                  className="inline-flex items-center gap-1 rounded-xl bg-[#9E4742] px-3 py-1.5 font-semibold text-white transition hover:bg-[#883934] disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete Selected ({selectedPoIds.length})
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Clean Expandable Order Book Table with Modern Frosted Headers & Buyer Logo Thumbnails */}
       <div className="wt-card overflow-x-auto">
         <table className="w-full text-left text-xs">
           <thead>
             <tr className="border-b border-[#E5E1D8] bg-white/55 text-[11px] font-bold uppercase tracking-[0.06em] text-[#2A2825]">
-              <th className="px-5 py-4">Buyer &amp; PO</th>
+              <th className="w-10 py-4 pl-4 pr-1">
+                <input
+                  type="checkbox"
+                  title="Select all visible orders"
+                  checked={rows.length > 0 && rows.every((r) => selectedPoIds.includes(r.id))}
+                  onChange={() => {
+                    const allSelected = rows.length > 0 && rows.every((r) => selectedPoIds.includes(r.id));
+                    setSelectedPoIds(allSelected ? [] : rows.map((r) => r.id));
+                  }}
+                  className="h-3.5 w-3.5 cursor-pointer accent-[#DC5F30]"
+                />
+              </th>
+              <th className="px-4 py-4">Buyer &amp; PO</th>
               <th className="px-4 py-4">Styles</th>
               <th className="px-4 py-4 text-right">Pieces</th>
               <th className="px-4 py-4 text-right">Order Value</th>
@@ -272,15 +411,33 @@ export default function OrderBookView({ isOwner = false, onOpenStyle, onOpenBuye
           <tbody className="divide-y divide-[#EFECE5]/80">
             {rows.map((r) => {
               const isExpanded = Boolean(expandedPoIds[r.id]);
-              const colSpan = isOwner ? 9 : 8;
+              const isRowSelected = selectedPoIds.includes(r.id);
+              const colSpan = isOwner ? 10 : 9;
               return (
                 <React.Fragment key={r.id}>
                   <tr
                     className={`transition ${
-                      isExpanded ? "bg-[#FFF9F5]/65" : "hover:bg-white/55"
+                      isRowSelected
+                        ? "bg-[#FFF3EC]/70"
+                        : isExpanded
+                        ? "bg-[#FFF9F5]/65"
+                        : "hover:bg-white/55"
                     }`}
                   >
-                    <td className="px-5 py-4">
+                    <td className="py-4 pl-4 pr-1 align-top">
+                      <input
+                        type="checkbox"
+                        checked={isRowSelected}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() =>
+                          setSelectedPoIds((prev) =>
+                            prev.includes(r.id) ? prev.filter((id) => id !== r.id) : [...prev, r.id]
+                          )
+                        }
+                        className="mt-2 h-3.5 w-3.5 cursor-pointer accent-[#DC5F30]"
+                      />
+                    </td>
+                    <td className="px-4 py-4">
                       <div className="flex items-start gap-2.5">
                         {r.styles.length > 1 ? (
                           <button
@@ -543,6 +700,46 @@ export default function OrderBookView({ isOwner = false, onOpenStyle, onOpenBuye
           </tbody>
         </table>
       </div>
+
+      {/* Owner Confirmation Modal for Bulk Order Deletion */}
+      {confirmBulkDelete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#161514]/45 p-4 backdrop-blur-[2px]">
+          <div className="wt-card w-full max-w-md p-6 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#FBF1F0] text-[#9E4742]">
+                <AlertTriangle className="h-5 w-5" />
+              </span>
+              <div className="min-w-0">
+                <h3 className="text-base font-semibold text-[#161514]">
+                  Permanently Delete {selectedPoIds.length} Selected Order{selectedPoIds.length === 1 ? "" : "s"}?
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-[#64615B]">
+                  This will completely erase all {selectedPoIds.length} selected POs along with their styles, checkpoints, sub-POs, comments, and alerts. You can re-upload their files fresh anytime.
+                </p>
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2 text-xs">
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => setConfirmBulkDelete(false)}
+                className="rounded-xl border border-[#ECEAE4] bg-white px-4 py-2 font-semibold text-[#5B5852] transition hover:bg-[#FAF9F6]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => handleBulkAction("delete")}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#9E4742] px-4 py-2 font-semibold text-white transition hover:bg-[#883934] disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {bulkBusy ? "Deleting..." : `Delete ${selectedPoIds.length} Permanently`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Owner Confirmation Modal for Permanent Order Deletion */}
       {confirmDelete && (

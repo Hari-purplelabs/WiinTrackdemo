@@ -21,7 +21,7 @@ from app.models import (
     User,
     Vendor,
 )
-from app.schemas import StyleCreate, StylePlanDatesRequest, StyleUpdate
+from app.schemas import BulkStyleActionRequest, StyleCreate, StylePlanDatesRequest, StyleUpdate
 from app.services.auth import (
     ensure_style_access,
     get_accessible_style_ids,
@@ -646,6 +646,56 @@ def serialize_style(
             }
         )
     return result
+
+
+@router.post("/bulk-action")
+def bulk_styles_action(
+    payload: BulkStyleActionRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_owner),
+):
+    """Bulk Reassign, Pin/Unpin, or Delete multiple selected Styles at once."""
+    if payload.action == "delete" and current_user.role != "owner":
+        raise HTTPException(status_code=403, detail="Only the Owner/CEO can bulk delete styles.")
+    allowed_ids = get_accessible_style_ids(db, current_user)
+    styles = db.query(Style).filter(Style.id.in_(payload.style_ids), Style.deleted_at.is_(None)).all()
+    if allowed_ids is not None:
+        styles = [s for s in styles if s.id in allowed_ids]
+    if not styles:
+        return {"affected": 0, "action": payload.action}
+
+    now = datetime.now(timezone.utc)
+    users_by_id = {u.id: u for u in db.query(User).all()}
+    affected = 0
+    for st in styles:
+        if payload.action == "pin":
+            st.pinned = True
+            affected += 1
+        elif payload.action == "unpin":
+            st.pinned = False
+            affected += 1
+        elif payload.action == "delete":
+            st.deleted_at = now
+            affected += 1
+        elif payload.action == "reassign":
+            old_m = st.assigned_merchandiser_id
+            if payload.assigned_merchandiser_id is not None:
+                st.assigned_merchandiser_id = payload.assigned_merchandiser_id
+                mu = users_by_id.get(payload.assigned_merchandiser_id)
+                if payload.assigned_manager_id is not None:
+                    st.assigned_manager_id = payload.assigned_manager_id
+                elif mu and mu.manager_id:
+                    st.assigned_manager_id = mu.manager_id
+            elif payload.assigned_manager_id is not None:
+                st.assigned_manager_id = payload.assigned_manager_id
+            if payload.assigned_merchandiser_id is not None and payload.assigned_merchandiser_id != old_m:
+                notify_style_reassigned(db, st, payload.assigned_merchandiser_id, current_user, payload.note or "")
+            affected += 1
+
+    db.commit()
+    background_tasks.add_task(export_excel_in_background)
+    return {"affected": affected, "action": payload.action}
 
 
 @router.get("")

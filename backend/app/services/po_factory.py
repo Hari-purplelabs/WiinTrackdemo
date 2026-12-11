@@ -74,7 +74,8 @@ def default_inputs_readiness(overrides: Optional[Dict[str, Any]] = None) -> Dict
 STAGE_CATALOG: List[Dict[str, Any]] = [
     {"key": "po_received", "label": "Order & PDM Intake", "track": "intake", "depends_on": [], "optional": False, "loop": False, "photo": False, "sample": False, "vendor_cat": ""},
     {"key": "sales_confirmation", "label": "Sales Confirmation", "track": "intake", "depends_on": ["po_received"], "optional": True, "loop": False, "photo": True, "sample": False, "vendor_cat": ""},
-    # Phase 2 · Track A: Initial Sampling & Approvals (Day 1 parallel)
+    # Phase 2 · Track A: Early Sampling & Approvals (Day 1 parallel)
+    {"key": "sample_fabric_yarn", "label": "Sample Fabric / Yarn", "track": "initial_sampling", "depends_on": ["po_received"], "optional": True, "loop": False, "photo": True, "sample": False, "vendor_cat": "Knitting"},
     {"key": "fit_sample", "label": "Fit Sample", "track": "initial_sampling", "depends_on": ["po_received"], "optional": False, "loop": True, "photo": True, "sample": True, "vendor_cat": "Courier"},
     {"key": "lab_dip", "label": "Lab Dips", "track": "initial_sampling", "depends_on": ["po_received"], "optional": False, "loop": True, "photo": True, "sample": True, "vendor_cat": "Dyeing"},
     {"key": "artwork_cad", "label": "Artwork CAD", "track": "initial_sampling", "depends_on": ["po_received"], "optional": True, "loop": True, "photo": True, "sample": True, "vendor_cat": "Printing"},
@@ -82,11 +83,11 @@ STAGE_CATALOG: List[Dict[str, Any]] = [
     {"key": "trims_labels", "label": "Main Label & Trims", "track": "initial_sampling", "depends_on": ["po_received"], "optional": False, "loop": True, "photo": True, "sample": False, "vendor_cat": "Trims & Labels"},
     {"key": "embroidery_approval", "label": "Embroidery / Rhinestone Strike-Off", "track": "initial_sampling", "depends_on": ["po_received"], "optional": True, "loop": True, "photo": True, "sample": True, "vendor_cat": "Embroidery"},
     {"key": "washing_approval", "label": "Garment Wash Approval", "track": "initial_sampling", "depends_on": ["po_received"], "optional": True, "loop": True, "photo": True, "sample": True, "vendor_cat": "Washing"},
-    # Phase 2 · Track B: Bulk Fabric Prep (runs in parallel with initial sampling!)
-    {"key": "yarn_buy", "label": "Yarn Complete", "track": "fabric_prep", "depends_on": ["po_received"], "optional": False, "loop": False, "photo": True, "sample": False, "vendor_cat": "Knitting"},
-    {"key": "knitting_complete", "label": "Knitting Complete", "track": "fabric_prep", "depends_on": ["yarn_buy"], "optional": False, "loop": False, "photo": True, "sample": False, "vendor_cat": "Knitting"},
-    {"key": "dyeing_complete", "label": "Dyeing Complete", "track": "fabric_prep", "depends_on": ["knitting_complete", "lab_dip"], "optional": False, "loop": False, "photo": True, "sample": False, "vendor_cat": "Dyeing"},
-    {"key": "fabric_inhouse", "label": "Fabric In-House", "track": "fabric_prep", "depends_on": ["dyeing_complete"], "optional": False, "loop": False, "photo": True, "sample": False, "vendor_cat": "Compacting/Finishing"},
+    # Phase 2 · Track B: Bulk Fabric Readiness (runs alongside sampling — needed before PPS!)
+    {"key": "yarn_buy", "label": "Bulk Yarn Booked", "track": "fabric_prep", "depends_on": ["po_received"], "optional": False, "loop": False, "photo": True, "sample": False, "vendor_cat": "Knitting"},
+    {"key": "knitting_complete", "label": "Bulk Knitting Complete", "track": "fabric_prep", "depends_on": ["yarn_buy"], "optional": False, "loop": False, "photo": True, "sample": False, "vendor_cat": "Knitting"},
+    {"key": "dyeing_complete", "label": "Bulk Dyeing Complete", "track": "fabric_prep", "depends_on": ["knitting_complete", "lab_dip"], "optional": False, "loop": False, "photo": True, "sample": False, "vendor_cat": "Dyeing"},
+    {"key": "fabric_inhouse", "label": "Bulk Fabric In-House", "track": "fabric_prep", "depends_on": ["dyeing_complete"], "optional": False, "loop": False, "photo": True, "sample": False, "vendor_cat": "Compacting/Finishing"},
     # Phase 3: Pre-Production Approval (converging gate)
     {
         "key": "pp_sample",
@@ -112,6 +113,7 @@ STAGE_CATALOG: List[Dict[str, Any]] = [
 # (from Order & PDM Intake to Test Sample Sent, leaving ~25 days before Handover for mass production).
 STAGE_PLAN_FRACTIONS: Dict[str, float] = {
     "sales_confirmation": 0.08,
+    "sample_fabric_yarn": 0.12,
     "yarn_buy": 0.16,
     "fit_sample": 0.20,
     "lab_dip": 0.22,
@@ -488,6 +490,7 @@ def create_or_revise_po_from_extraction(
     assigned_merchandiser_id: Optional[int] = None,
     clean_pdf_bytes: Optional[bytes] = None,
     extra_styles: Optional[List[Dict[str, Any]]] = None,
+    import_dates: bool = True,
 ) -> tuple[PurchaseOrder, Optional[PORevision]]:
     base_po = (extracted.get("link_order_number") or extracted.get("po_number") or "").split("/")[0].strip()
     existing = None
@@ -817,7 +820,12 @@ def create_or_revise_po_from_extraction(
         )
 
     triggered_map = {t["key"]: t.get("reason", "") for t in (extracted.get("triggered_optional_checkpoints") or [])}
-    sample_deadlines = extracted.get("sample_deadlines") or {}
+    raw_deadlines = extracted.get("sample_deadlines") or {}
+    sample_deadlines = (
+        raw_deadlines
+        if import_dates
+        else {"po_received": raw_deadlines.get("po_received")}
+    )
 
     # Automatically create N distinct Style records when multi-style POs are parsed!
     parsed_styles = extracted.get("styles") or []
@@ -897,7 +905,7 @@ def create_or_revise_po_from_extraction(
                 shared_fabric_ref=sdef.get("shared_fabric_ref") or "",
                 requested_shipment_window=sdef.get("requested_shipment_window") or "",
                 requested_extension_days=sdef.get("requested_extension_days"),
-                factory_schedule_json=json.dumps(sdef.get("factory_schedule") or {}),
+                factory_schedule_json=json.dumps((sdef.get("factory_schedule") or {}) if import_dates else {}),
                 inputs_readiness_json=json.dumps(default_inputs_readiness(sdef.get("inputs_readiness"))),
                 fabric_description=sdef.get("fabric_description") or po.fabric_description,
                 colors_json=json.dumps(sdef.get("colors") or extracted.get("colors") or []),
@@ -920,6 +928,16 @@ def create_or_revise_po_from_extraction(
                 if "triggered_optional_checkpoints" in sdef
                 else triggered_map
             )
+            raw_ov = sdef.get("checkpoint_overrides") or {}
+            if import_dates:
+                eff_overrides = raw_ov
+            else:
+                # Preserve only N/A / Awaiting Details flags when user opts NOT to import sheet dates!
+                eff_overrides = {
+                    k: {"status": v.get("status"), "remarks": v.get("remarks", "")}
+                    for k, v in raw_ov.items()
+                    if isinstance(v, dict) and v.get("status") in ("not_applicable", "awaiting_details")
+                }
             create_checkpoints_for_style(
                 db,
                 po,
@@ -930,7 +948,7 @@ def create_or_revise_po_from_extraction(
                 spec_status=st_spec_status,
                 colorways_lab_dip=sdef.get("colorways_lab_dip"),
                 colorways_strike_off=sdef.get("colorways_strike_off"),
-                checkpoint_overrides=sdef.get("checkpoint_overrides"),
+                checkpoint_overrides=eff_overrides,
             )
     finally:
         if shared_pdf_doc is not None:

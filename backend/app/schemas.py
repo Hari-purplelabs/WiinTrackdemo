@@ -153,7 +153,26 @@ class VerifyPORequest(BaseModel):
     currency: Optional[str] = None
     enabled_checkpoint_keys: Optional[List[str]] = None
     checkpoint_target_dates: Dict[str, Optional[str]] = Field(default_factory=dict)
+    preserve_per_style_dates: bool = True
+    clear_imported_dates: bool = False
     verified_by_id: Optional[int] = None
+
+
+class BulkPOActionRequest(BaseModel):
+    po_ids: List[int] = Field(..., min_length=1)
+    action: str = Field(..., pattern="^(delete|archive|reassign)$")
+    permanent: bool = True
+    assigned_manager_id: Optional[int] = None
+    assigned_merchandiser_id: Optional[int] = None
+    note: str = ""
+
+
+class BulkStyleActionRequest(BaseModel):
+    style_ids: List[int] = Field(..., min_length=1)
+    action: str = Field(..., pattern="^(reassign|pin|unpin|delete)$")
+    assigned_manager_id: Optional[int] = None
+    assigned_merchandiser_id: Optional[int] = None
+    note: str = ""
 
 
 class SplitPOAssignmentsRequest(BaseModel):

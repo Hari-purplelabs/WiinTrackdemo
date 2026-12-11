@@ -937,6 +937,7 @@ export default function HomePage() {
               {activeTab === "styles" && (
                 <StylesView
                   styles={styles}
+                  users={users}
                   total={stylesTotal}
                   page={stylesPage}
                   totalPages={stylesTotalPages}
@@ -945,6 +946,7 @@ export default function HomePage() {
                   stageFilter={stageFilter}
                   riskRowTints={Boolean(settings?.integrations?.style_risk_row_tints)}
                   canPin={isManagerOrOwner}
+                  isOwner={isOwner}
                   onClearStageFilter={() => setStageFilter(null)}
                   onChangePage={setStylesPage}
                   onChangeSort={(s) => {
@@ -958,6 +960,7 @@ export default function HomePage() {
               {activeTab === "order_book" && (
                 <OrderBookView
                   isOwner={isOwner}
+                  users={users}
                   onOpenStyle={openStyle}
                   onOpenBuyer={openBuyerPo}
                   onRefresh={loadAll}

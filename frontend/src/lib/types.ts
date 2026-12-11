@@ -385,10 +385,23 @@ export interface PurchaseOrderItem {
     style_name: string;
     pdm_number?: string;
     wgr?: string;
+    shipment_date?: string | null;
     packaging_notes?: string;
     shared_fabric_ref?: string;
     requested_shipment_window?: string;
     requested_extension_days?: number | null;
+    inputs_readiness?: StyleInputsReadiness;
+    factory_schedule?: Record<string, string>;
+    stage_dates_preview?: Array<{
+      stage_key: string;
+      stage_label: string;
+      status: string;
+      target_date: string | null;
+      sent_at?: string | null;
+      completed_at?: string | null;
+      timing_label?: string;
+      round_log?: CheckpointRoundLogItem[];
+    }>;
     licensor?: string;
     license_name?: string;
     fob_price?: number;

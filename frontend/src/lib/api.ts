@@ -213,6 +213,17 @@ export const api = {
       { method: "POST", body: fd }
     );
   },
+  bulkStylesAction: (payload: {
+    style_ids: number[];
+    action: "reassign" | "pin" | "unpin" | "delete";
+    assigned_manager_id?: number | null;
+    assigned_merchandiser_id?: number | null;
+    note?: string;
+  }) =>
+    req<{ affected: number; action: string }>("/api/styles/bulk-action", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   // Analytics, Staff Workspace & Order Book
   getAnalytics: () => req<AnalyticsData>("/api/dashboard/analytics"),
@@ -230,11 +241,12 @@ export const api = {
 
   // New POs, Verification, Encrypted PDF, Excel PO, Soft-Delete & Restore
   listOrders: (status?: string) => req<{ orders: PurchaseOrderItem[] }>(`/api/orders${status ? `?status=${status}` : ""}`),
-  uploadPo: (file: File, emailSubject = "", emailBody = "", pdfPassword = "") => {
+  uploadPo: (file: File, emailSubject = "", emailBody = "", pdfPassword = "", importDates = true) => {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("email_subject", emailSubject);
     fd.append("email_body", emailBody);
+    fd.append("import_dates", importDates ? "true" : "false");
     if (pdfPassword) fd.append("pdf_password", pdfPassword);
     return req<{ order: PurchaseOrderItem; is_revision: boolean; pdf_repaired: boolean; is_scanned_pdf: boolean; needs_ocr: boolean }>(
       "/api/orders/upload",
@@ -254,9 +266,23 @@ export const api = {
       currency?: string;
       enabled_checkpoint_keys?: string[];
       checkpoint_target_dates?: Record<string, string | null>;
+      preserve_per_style_dates?: boolean;
+      clear_imported_dates?: boolean;
       verified_by_id?: number;
     }
   ) => req<PurchaseOrderItem>(`/api/orders/${poId}/verify`, { method: "POST", body: JSON.stringify(payload) }),
+  bulkOrdersAction: (payload: {
+    po_ids: number[];
+    action: "delete" | "archive" | "reassign";
+    permanent?: boolean;
+    assigned_manager_id?: number | null;
+    assigned_merchandiser_id?: number | null;
+    note?: string;
+  }) =>
+    req<{ affected: number; action: string }>("/api/orders/bulk-action", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   splitPoAssignments: (
     poId: number,
     payload: {

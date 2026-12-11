@@ -80,8 +80,9 @@ def _serialize_user(
     order_counts: dict[int, int],
     weight_sums: dict[int, float],
     overdue_counts: dict[int, int],
-    rates_map: dict[int, int],
+    rates_map: dict[int, int] | None = None,
 ):
+    rates_map = rates_map or {}
     now = datetime.now(timezone.utc)
     on_leave = False
     if u.on_leave_until:
@@ -314,7 +315,7 @@ def hire_member(
     db.commit()
     db.refresh(u)
     all_users = {x.id: x for x in db.query(User).all()}
-    return _serialize_user(u, all_users, {}, {}, {}, {})
+    return _serialize_user(u, all_users, {}, {}, {}, {}, {})
 
 
 @router.patch("/{user_id}")
@@ -340,7 +341,7 @@ def update_member(
     db.commit()
     db.refresh(u)
     all_users = {x.id: x for x in db.query(User).all()}
-    return _serialize_user(u, all_users, {}, {}, {}, {})
+    return _serialize_user(u, all_users, {}, {}, {}, {}, {})
 
 
 @router.post("/{user_id}/leave-cover")
@@ -368,7 +369,7 @@ def set_temporary_leave_cover(
     db.commit()
     db.refresh(u)
     all_users = {x.id: x for x in db.query(User).all()}
-    return _serialize_user(u, all_users, {}, {}, {}, {})
+    return _serialize_user(u, all_users, {}, {}, {}, {}, {})
 
 
 @router.post("/{user_id}/heartbeat")

@@ -26,7 +26,7 @@ from app.models import (
     Vendor,
 )
 from app.routers.styles import serialize_style_checkpoint
-from app.schemas import AddCustomStageRequest, ReassignPORequest, SplitPOAssignmentsRequest, VerifyPORequest
+from app.schemas import AddCustomStageRequest, BulkPOActionRequest, ReassignPORequest, SplitPOAssignmentsRequest, VerifyPORequest
 from app.services.auth import (
     get_accessible_style_ids,
     get_current_user,
@@ -122,6 +122,29 @@ def serialize_po(
             }
         )
 
+        try:
+            st_inputs = json.loads(s.inputs_readiness_json or "{}")
+        except Exception:
+            st_inputs = {}
+        try:
+            st_fsched = json.loads(getattr(s, "factory_schedule_json", "{}") or "{}")
+        except Exception:
+            st_fsched = {}
+        st_stage_dates = [
+            {
+                "stage_key": c["stage_key"],
+                "stage_label": c["stage_label"],
+                "status": c["status"],
+                "target_date": c["target_date"],
+                "sent_at": c["sent_at"],
+                "completed_at": c["completed_at"],
+                "timing_label": c["timing_label"],
+                "round_log": c.get("round_log") or [],
+            }
+            for c in cps
+            if c.get("style_id") == s.id and c.get("is_enabled") and c.get("stage_key") != "po_received"
+        ]
+
         styles_preview_items.append(
             {
                 "id": s.id,
@@ -129,10 +152,14 @@ def serialize_po(
                 "style_name": s.style_name,
                 "pdm_number": s.pdm_number or "",
                 "wgr": s.wgr or "",
+                "shipment_date": s.shipment_date or po.earliest_shipment_date,
                 "packaging_notes": getattr(s, "packaging_notes", "") or "",
                 "shared_fabric_ref": getattr(s, "shared_fabric_ref", "") or "",
                 "requested_shipment_window": getattr(s, "requested_shipment_window", "") or "",
                 "requested_extension_days": getattr(s, "requested_extension_days", None),
+                "inputs_readiness": st_inputs,
+                "factory_schedule": st_fsched,
+                "stage_dates_preview": st_stage_dates,
                 "licensor": s.licensor or "",
                 "license_name": s.license_name or "",
                 "fob_price": round(float(s.fob_price or 0.0), 2),
@@ -612,6 +639,75 @@ def list_orders(
     return {"orders": serialized}
 
 
+@router.post("/bulk-action")
+def bulk_orders_action(
+    payload: BulkPOActionRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_manager_or_owner),
+):
+    """Bulk Delete, Archive, or Reassign multiple selected POs / Tech Packs / Trackers in one tap."""
+    if payload.action in ("delete", "archive") and current_user.role != "owner":
+        raise HTTPException(status_code=403, detail="Only the Owner/CEO can bulk delete or archive orders.")
+    pos = (
+        db.query(PurchaseOrder)
+        .options(selectinload(PurchaseOrder.styles), selectinload(PurchaseOrder.checkpoints))
+        .filter(PurchaseOrder.id.in_(payload.po_ids), PurchaseOrder.deleted_at.is_(None))
+        .all()
+    )
+    if not pos:
+        return {"affected": 0, "action": payload.action}
+
+    allowed_style_ids = get_accessible_style_ids(db, current_user)
+    now = datetime.now(timezone.utc)
+    affected = 0
+    for po in pos:
+        if payload.action == "delete":
+            if payload.permanent:
+                style_ids = [s.id for s in po.styles]
+                cp_ids = [c.id for c in po.checkpoints]
+                db.query(NotificationLog).filter(NotificationLog.po_id == po.id).delete(synchronize_session=False)
+                if style_ids:
+                    db.query(NotificationLog).filter(NotificationLog.style_id.in_(style_ids)).delete(synchronize_session=False)
+                if cp_ids:
+                    db.query(NotificationLog).filter(NotificationLog.checkpoint_id.in_(cp_ids)).delete(synchronize_session=False)
+                db.delete(po)
+            else:
+                po.deleted_at = now
+                po.status = "archived"
+                for st in po.styles:
+                    st.deleted_at = now
+            affected += 1
+        elif payload.action == "archive":
+            po.status = "archived"
+            po.deleted_at = now
+            for st in po.styles:
+                st.deleted_at = now
+            affected += 1
+        elif payload.action == "reassign":
+            po_styles = [
+                st for st in po.styles
+                if st.deleted_at is None and (allowed_style_ids is None or st.id in allowed_style_ids)
+            ]
+            if allowed_style_ids is not None and not po_styles:
+                continue
+            if allowed_style_ids is None:
+                if payload.assigned_manager_id is not None:
+                    po.assigned_manager_id = payload.assigned_manager_id
+                if payload.assigned_merchandiser_id is not None:
+                    po.assigned_merchandiser_id = payload.assigned_merchandiser_id
+            for st in po_styles:
+                if payload.assigned_manager_id is not None:
+                    st.assigned_manager_id = payload.assigned_manager_id
+                if payload.assigned_merchandiser_id is not None:
+                    st.assigned_merchandiser_id = payload.assigned_merchandiser_id
+            affected += 1
+
+    db.commit()
+    background_tasks.add_task(export_excel_in_background)
+    return {"affected": affected, "action": payload.action}
+
+
 @router.get("/{po_id}")
 def get_order(
     po_id: int,
@@ -635,6 +731,7 @@ def upload_and_extract_po(
     email_subject: str = Form(""),
     email_body: str = Form(""),
     pdf_password: Optional[str] = Form(None),
+    import_dates: bool = Form(True),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_owner),
 ):
@@ -682,6 +779,7 @@ def upload_and_extract_po(
             email_subject=email_subject,
             email_body=email_body,
             clean_pdf_bytes=clean_bytes,
+            import_dates=import_dates,
         )
     finally:
         del clean_bytes
@@ -957,8 +1055,11 @@ def verify_and_activate_po(
                 st.assigned_manager_id = payload.assigned_manager_id
             if payload.assigned_merchandiser_id is not None:
                 st.assigned_merchandiser_id = payload.assigned_merchandiser_id
-        if payload.fabric_description is not None:
+        # CRITICAL MULTI-STYLE GUARD: Never overwrite 35 distinct styles' individual fabrics with Style #1's fabric!
+        if len(po.styles) == 1 and payload.fabric_description is not None:
             st.fabric_description = payload.fabric_description
+        if payload.clear_imported_dates:
+            st.factory_schedule_json = "{}"
         if payload.earliest_shipment_date is not None and not st.shipment_date:
             st.shipment_date = payload.earliest_shipment_date
         if len(po.styles) == 1:
@@ -967,12 +1068,28 @@ def verify_and_activate_po(
             if payload.total_value is not None:
                 st.total_value = payload.total_value
 
+    is_multi_style = len([s for s in po.styles if s.deleted_at is None]) > 1
     for cp in po.checkpoints:
         if payload.enabled_checkpoint_keys is not None and cp.is_optional:
             cp.is_enabled = cp.stage_key in payload.enabled_checkpoint_keys
-        if cp.stage_key in payload.checkpoint_target_dates:
+        if payload.clear_imported_dates and cp.stage_key != "po_received":
+            cp.target_date = None
+            if cp.status not in ("not_applicable", "awaiting_details"):
+                cp.status = "not_started"
+                cp.sent_at = None
+                cp.completed_at = None
+                cp.clock_mode = "internal"
+                cp.external_wait_since = None
+                cp.round_log_json = "[]"
+        elif cp.stage_key in payload.checkpoint_target_dates:
             val = payload.checkpoint_target_dates[cp.stage_key]
-            cp.target_date = val.strip() if isinstance(val, str) and val.strip() else None
+            cleaned = val.strip() if isinstance(val, str) and val.strip() else None
+            # CRITICAL MULTI-STYLE GUARD: Preserve each style's individual Excel/PDM dates instead of clobbering all 35 rows with Row #1!
+            if is_multi_style and payload.preserve_per_style_dates:
+                if cleaned and not cp.target_date:
+                    cp.target_date = cleaned
+            else:
+                cp.target_date = cleaned
 
     po.status = "active"
     po.needs_ocr = False
