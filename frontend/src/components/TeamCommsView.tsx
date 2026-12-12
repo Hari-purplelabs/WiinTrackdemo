@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeft,
   CheckCircle2,
   Clock,
   Hash,
@@ -71,6 +72,10 @@ export default function TeamCommsView({
 
   const [railTab, setRailTab] = useState<"chats" | "people" | "calls">("chats");
   const [selectedChannelId, setSelectedChannelId] = useState<number | null>(null);
+  const [activeChannelOverride, setActiveChannelOverride] = useState<CommsChannel | null>(null);
+  const [openingUserId, setOpeningUserId] = useState<number | null>(null);
+  const [commsError, setCommsError] = useState("");
+  const [mobileView, setMobileView] = useState<"list" | "thread">("list");
   const [messages, setMessages] = useState<CommsMessage[]>([]);
   const [loadingMsgs, setLoadingMsgs] = useState(false);
   const [draft, setDraft] = useState("");
@@ -90,10 +95,16 @@ export default function TeamCommsView({
 
   const endRef = useRef<HTMLDivElement | null>(null);
 
-  const activeChannel: CommsChannel | null = useMemo(
-    () => channels.find((c) => c.id === selectedChannelId) || channels[0] || null,
-    [channels, selectedChannelId]
-  );
+  const activeChannel: CommsChannel | null = useMemo(() => {
+    if (selectedChannelId) {
+      const fromList = channels.find((c) => c.id === selectedChannelId);
+      if (fromList) return fromList;
+      if (activeChannelOverride && activeChannelOverride.id === selectedChannelId) {
+        return activeChannelOverride;
+      }
+    }
+    return channels[0] || null;
+  }, [channels, selectedChannelId, activeChannelOverride]);
 
   // Open direct DM automatically if launched from Style Detail / Jarvis / Team
   useEffect(() => {
@@ -101,7 +112,9 @@ export default function TeamCommsView({
     api
       .commsOpenDm(initialTargetUserId, initialStyleId || null)
       .then((ch) => {
+        setActiveChannelOverride(ch);
         setSelectedChannelId(ch.id);
+        setMobileView("thread");
         setRailTab("chats");
         if (initialStyleId) setTagStyleId(initialStyleId);
         refreshBootstrap();
@@ -121,7 +134,10 @@ export default function TeamCommsView({
     try {
       const res = await api.commsListMessages(chId);
       setMessages(res.messages || []);
+      if (res.channel) setActiveChannelOverride(res.channel);
       refreshBootstrap();
+    } catch {
+      // ignore transient error
     } finally {
       setLoadingMsgs(false);
     }
@@ -146,11 +162,42 @@ export default function TeamCommsView({
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  const handleOpenDm = async (userId: number) => {
-    const ch = await api.commsOpenDm(userId);
-    await refreshBootstrap();
+  const handleSelectChannel = (ch: CommsChannel) => {
+    setCommsError("");
+    setActiveChannelOverride(ch);
     setSelectedChannelId(ch.id);
-    setRailTab("chats");
+    setMobileView("thread");
+  };
+
+  const handleOpenDm = async (userId: number) => {
+    if (openingUserId === userId) return;
+    setCommsError("");
+    setOpeningUserId(userId);
+    try {
+      // If DM already exists in channels, switch immediately for zero perceived latency
+      const existing = channels.find((c) => c.kind === "dm" && c.peer_user?.id === userId);
+      if (existing) {
+        setActiveChannelOverride(existing);
+        setSelectedChannelId(existing.id);
+        setMobileView("thread");
+        setRailTab("chats");
+        setSearchQ("");
+        return;
+      }
+      const ch = await api.commsOpenDm(userId);
+      setActiveChannelOverride(ch);
+      setSelectedChannelId(ch.id);
+      setMobileView("thread");
+      setRailTab("chats");
+      setSearchQ("");
+      refreshBootstrap();
+    } catch (e) {
+      setCommsError(
+        `Could not open conversation (${String(e).replace(/^ApiError:\s*|^Error:\s*/i, "")})`
+      );
+    } finally {
+      setOpeningUserId(null);
+    }
   };
 
   const handleSend = async (e: React.FormEvent) => {
@@ -230,6 +277,14 @@ export default function TeamCommsView({
     );
   }, [directory, searchQ]);
 
+  // People in directory who do NOT already have an open DM channel (shown right inside Chats tab too!)
+  const remainingDirectory = useMemo(() => {
+    const dmPeerIds = new Set(
+      channels.filter((c) => c.kind === "dm" && c.peer_user).map((c) => c.peer_user!.id)
+    );
+    return filteredDirectory.filter((u) => !dmPeerIds.has(u.id));
+  }, [channels, filteredDirectory]);
+
   const peerIsOnline =
     activeChannel?.peer_user ? onlineUserIds.includes(activeChannel.peer_user.id) : false;
 
@@ -254,11 +309,21 @@ export default function TeamCommsView({
         </button>
       </div>
 
-      {/* Main Split Glass Workspace */}
-      <div className="wt-card grid h-[min(74vh,680px)] grid-cols-1 overflow-hidden lg:grid-cols-12">
+      {commsError && (
+        <div className="rounded-2xl border border-[#E7C7C4] bg-[#FBF1F0] px-4 py-2.5 text-xs font-medium text-[#9E4742]">
+          {commsError}
+        </div>
+      )}
+
+      {/* Main Split Glass Workspace — Strict min-h-0 & Full-Height Scrolling on Desktop + Clean Mobile View Switch */}
+      <div className="wt-card flex h-[min(76vh,700px)] flex-col overflow-hidden lg:grid lg:grid-cols-12 lg:grid-rows-1">
         {/* LEFT RAIL: Channels / People / Call Log */}
-        <div className="flex flex-col border-b border-[#E6E2D8]/70 lg:col-span-4 lg:border-b-0 lg:border-r">
-          <div className="space-y-2.5 border-b border-[#E6E2D8]/65 p-3">
+        <div
+          className={`${
+            mobileView === "list" ? "flex" : "hidden lg:flex"
+          } h-full min-h-0 flex-1 flex-col overflow-hidden border-[#E6E2D8]/70 lg:col-span-4 lg:border-r`}
+        >
+          <div className="shrink-0 space-y-2.5 border-b border-[#E6E2D8]/65 p-3">
             <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#F4F2EC]/80 p-1 text-[11px] font-semibold">
               {(
                 [
@@ -285,103 +350,216 @@ export default function TeamCommsView({
               <input
                 value={searchQ}
                 onChange={(e) => setSearchQ(e.target.value)}
-                placeholder="Search team or channel…"
-                className="w-full rounded-xl border border-[#E6E2D8] bg-white/75 py-1.5 pl-8 pr-3 text-xs outline-none focus:border-[#DC5F30]"
+                placeholder="Search any person or channel…"
+                className="w-full rounded-xl border border-[#E6E2D8] bg-white/75 py-1.5 pl-8 pr-7 text-xs outline-none focus:border-[#DC5F30]"
               />
+              {searchQ && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQ("")}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#8C8880] hover:text-[#161514]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-2 space-y-1">
-            {railTab === "chats" &&
-              filteredChannels.map((ch) => {
-                const isSel = activeChannel?.id === ch.id;
-                const isOnline = ch.peer_user ? onlineUserIds.includes(ch.peer_user.id) : false;
-                return (
-                  <button
-                    key={ch.id}
-                    type="button"
-                    onClick={() => setSelectedChannelId(ch.id)}
-                    className={`flex w-full items-center justify-between gap-2.5 rounded-2xl px-3 py-2.5 text-left transition ${
-                      isSel ? "bg-[#FFF3EC] ring-1 ring-[#DC5F30]/30" : "hover:bg-white/65"
-                    }`}
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#161514] text-xs font-bold text-white">
-                        {ch.kind === "group" ? <Hash className="h-4 w-4" /> : initials(ch.name)}
-                        {ch.kind === "dm" && (
+          <div className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain p-2">
+            {railTab === "chats" && (
+              <>
+                {filteredChannels.map((ch) => {
+                  const isSel = activeChannel?.id === ch.id;
+                  const isOnline = ch.peer_user ? onlineUserIds.includes(ch.peer_user.id) : false;
+                  return (
+                    <button
+                      key={ch.id}
+                      type="button"
+                      onClick={() => handleSelectChannel(ch)}
+                      className={`flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-2xl px-3 py-2.5 text-left transition ${
+                        isSel ? "bg-[#FFF3EC] ring-1 ring-[#DC5F30]/30" : "hover:bg-white/65"
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#161514] text-xs font-bold text-white">
+                          {ch.kind === "group" ? <Hash className="h-4 w-4" /> : initials(ch.name)}
+                          {ch.kind === "dm" && (
+                            <span
+                              className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-white ${
+                                isOnline ? "bg-[#34B772]" : "bg-[#B8B4AC]"
+                              }`}
+                            />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-bold text-[#161514]">{ch.name}</div>
+                          <div className="truncate text-[11px] text-[#7A756D]">
+                            {ch.last_message
+                              ? ch.last_message.body
+                              : ch.kind === "group"
+                                ? "Team broadcast channel"
+                                : "Start a conversation"}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 flex-col items-end gap-1">
+                        <span className="text-[10px] text-[#8C8880]">
+                          {fmtTime(ch.last_message_at)}
+                        </span>
+                        {ch.unread_count > 0 && (
+                          <span className="flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#DC5F30] px-1 text-[9.5px] font-bold text-white">
+                            {ch.unread_count}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+
+                {/* Team Directory right inside Chats tab so every staff member (e.g. Ravi) is 1 click away! */}
+                {remainingDirectory.length > 0 && (
+                  <div className="pt-2">
+                    <div className="mb-1.5 px-2 text-[10px] font-semibold uppercase tracking-[0.06em] text-[#8C8880]">
+                      Team Members ({remainingDirectory.length})
+                    </div>
+                    <div className="space-y-1">
+                      {remainingDirectory.map((u) => {
+                        const isOnline = onlineUserIds.includes(u.id);
+                        const isOpening = openingUserId === u.id;
+                        return (
+                          <div
+                            key={`dir-${u.id}`}
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => handleOpenDm(u.id)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                handleOpenDm(u.id);
+                              }
+                            }}
+                            className={`flex cursor-pointer items-center justify-between gap-2 rounded-2xl px-3 py-2 transition hover:bg-white/75 ${
+                              isOpening ? "bg-[#FFF3EC] opacity-80" : ""
+                            }`}
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#F0804B] to-[#C84E21] text-[11px] font-bold text-white">
+                                {initials(u.name)}
+                                <span
+                                  className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-white ${
+                                    isOnline ? "bg-[#34B772]" : "bg-[#B8B4AC]"
+                                  }`}
+                                />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="truncate text-xs font-semibold text-[#161514]">
+                                  {u.name}
+                                </div>
+                                <div className="text-[10px] capitalize text-[#7A756D]">
+                                  {isOpening ? "Opening chat…" : `${u.role} · ${isOnline ? "Online" : "Offline"}`}
+                                </div>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                startCall(u.id, u.name, u.phone);
+                              }}
+                              title={`Voice call ${u.name}`}
+                              className="shrink-0 rounded-xl bg-[#EDF5F0] p-1.5 text-[#2A7F54] transition hover:bg-[#2A7F54] hover:text-white"
+                            >
+                              <PhoneCall className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {filteredChannels.length === 0 && remainingDirectory.length === 0 && (
+                  <div className="p-6 text-center text-xs text-[#8C8880]">
+                    No team member or channel matches &ldquo;{searchQ}&rdquo;.
+                  </div>
+                )}
+              </>
+            )}
+
+            {railTab === "people" && (
+              <>
+                {filteredDirectory.map((u) => {
+                  const isOnline = onlineUserIds.includes(u.id);
+                  const isOpening = openingUserId === u.id;
+                  const isActivePeer = activeChannel?.peer_user?.id === u.id;
+                  return (
+                    <div
+                      key={u.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => handleOpenDm(u.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          handleOpenDm(u.id);
+                        }
+                      }}
+                      className={`flex cursor-pointer items-center justify-between gap-2 rounded-2xl px-3 py-2.5 transition ${
+                        isActivePeer
+                          ? "bg-[#FFF3EC] ring-1 ring-[#DC5F30]/30"
+                          : "hover:bg-white/75"
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#F0804B] to-[#C84E21] text-xs font-bold text-white">
+                          {initials(u.name)}
                           <span
                             className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-white ${
                               isOnline ? "bg-[#34B772]" : "bg-[#B8B4AC]"
                             }`}
                           />
-                        )}
-                      </div>
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-bold text-[#161514]">{ch.name}</div>
-                        <div className="truncate text-[11px] text-[#7A756D]">
-                          {ch.last_message ? ch.last_message.body : ch.kind === "group" ? "Team broadcast channel" : "Start a conversation"}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-bold text-[#161514]">{u.name}</div>
+                          <div className="text-[10.5px] capitalize text-[#7A756D]">
+                            {isOpening ? "Opening chat…" : `${u.role} · ${isOnline ? "Online now" : "Offline"}`}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                    <div className="flex shrink-0 flex-col items-end gap-1">
-                      <span className="text-[10px] text-[#8C8880]">
-                        {fmtTime(ch.last_message_at)}
-                      </span>
-                      {ch.unread_count > 0 && (
-                        <span className="flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#DC5F30] px-1 text-[9.5px] font-bold text-white">
-                          {ch.unread_count}
-                        </span>
-                      )}
-                    </div>
-                  </button>
-                );
-              })}
-
-            {railTab === "people" &&
-              filteredDirectory.map((u) => {
-                const isOnline = onlineUserIds.includes(u.id);
-                return (
-                  <div
-                    key={u.id}
-                    className="flex items-center justify-between gap-2 rounded-2xl px-3 py-2.5 hover:bg-white/65"
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#F0804B] to-[#C84E21] text-xs font-bold text-white">
-                        {initials(u.name)}
-                        <span
-                          className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-white ${
-                            isOnline ? "bg-[#34B772]" : "bg-[#B8B4AC]"
-                          }`}
-                        />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-bold text-[#161514]">{u.name}</div>
-                        <div className="text-[10.5px] capitalize text-[#7A756D]">
-                          {u.role} · {isOnline ? "Online now" : "Offline"}
-                        </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOpenDm(u.id);
+                          }}
+                          title={`Message ${u.name}`}
+                          className="rounded-xl border border-[#E6E2D8] bg-white p-1.5 text-[#5B5852] hover:border-[#DC5F30] hover:text-[#DC5F30]"
+                        >
+                          <MessageSquare className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            startCall(u.id, u.name, u.phone);
+                          }}
+                          title={`Start In-App Voice Call with ${u.name}`}
+                          className="rounded-xl bg-[#2A7F54] p-1.5 text-white hover:brightness-110"
+                        >
+                          <PhoneCall className="h-3.5 w-3.5" />
+                        </button>
                       </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => handleOpenDm(u.id)}
-                        title="Message in-app"
-                        className="rounded-xl border border-[#E6E2D8] bg-white p-1.5 text-[#5B5852] hover:border-[#DC5F30] hover:text-[#DC5F30]"
-                      >
-                        <MessageSquare className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => startCall(u.id, u.name, u.phone)}
-                        title="Start In-App Voice Call"
-                        className="rounded-xl bg-[#2A7F54] p-1.5 text-white hover:brightness-110"
-                      >
-                        <PhoneCall className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
+                  );
+                })}
+                {filteredDirectory.length === 0 && (
+                  <div className="p-6 text-center text-xs text-[#8C8880]">
+                    No person found matching &ldquo;{searchQ}&rdquo;.
                   </div>
-                );
-              })}
+                )}
+              </>
+            )}
 
             {railTab === "calls" && (
               <div className="space-y-1.5 p-1">
@@ -428,12 +606,24 @@ export default function TeamCommsView({
         </div>
 
         {/* RIGHT PANE: Active Conversation & Inline Checkpoint Actions */}
-        <div className="flex min-h-0 flex-col lg:col-span-8">
+        <div
+          className={`${
+            mobileView === "thread" ? "flex" : "hidden lg:flex"
+          } h-full min-h-0 flex-1 flex-col overflow-hidden lg:col-span-8`}
+        >
           {activeChannel ? (
             <>
               {/* Channel Header */}
-              <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[#E6E2D8]/65 px-5 py-3.5">
-                <div className="flex min-w-0 items-center gap-3">
+              <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[#E6E2D8]/65 px-4 py-3.5 sm:px-5">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setMobileView("list")}
+                    className="rounded-xl border border-[#E6E2D8] bg-white/80 p-1.5 text-[#161514] lg:hidden"
+                    title="Back to chats"
+                  >
+                    <ArrowLeft className="h-4 w-4" />
+                  </button>
                   <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#161514] text-xs font-bold text-white">
                     {activeChannel.kind === "group" ? <Users className="h-4 w-4" /> : initials(activeChannel.name)}
                   </div>
