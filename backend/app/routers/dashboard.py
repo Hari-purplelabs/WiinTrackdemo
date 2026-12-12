@@ -934,37 +934,80 @@ def staff_workspace(
     dossier (PO terms, compliance clauses, Tech Pack specs, measurement charts & prints).
     """
     ensure_user_access(db, current_user, user_id)
-    user = db.query(User).filter(User.id == user_id).first()
-    users_map = {u.id: u for u in db.query(User).all()}
+    users_all = db.query(User).all()
+    users_map = {u.id: u for u in users_all}
+    user = users_map.get(user_id)
     vendors_map = {v.id: v for v in db.query(Vendor).all()}
     now = datetime.now(timezone.utc)
 
-    active_styles = (
+    # Pre-filter Styles IN SQL (instead of eager-loading & serializing every style in the factory!)
+    style_q = (
         db.query(Style)
         .options(
-            selectinload(Style.po).selectinload(PurchaseOrder.sub_pos),
-            selectinload(Style.po).selectinload(PurchaseOrder.revisions),
+            selectinload(Style.po),
             selectinload(Style.checkpoints).selectinload(Checkpoint.photos),
-            selectinload(Style.checkpoints).selectinload(Checkpoint.history),
             selectinload(Style.checkpoints).selectinload(Checkpoint.comments),
             selectinload(Style.checkpoints).selectinload(Checkpoint.extra_vendors),
             selectinload(Style.checkpoints).selectinload(Checkpoint.colorways),
         )
         .filter(Style.status == "active", Style.deleted_at.is_(None))
-        .all()
     )
+    if user and user.role == "merchandiser":
+        # Include styles directly assigned to this merchandiser + anyone they are covering on leave
+        covered_ids = [
+            u.id
+            for u in users_all
+            if u.on_leave_until
+            and (u.on_leave_until if u.on_leave_until.tzinfo else u.on_leave_until.replace(tzinfo=timezone.utc)) > now
+            and u.cover_user_id == user.id
+        ]
+        target_ids = list({user.id, *covered_ids})
+        style_q = style_q.filter(
+            (Style.assigned_merchandiser_id.in_(target_ids))
+            | (
+                Style.assigned_merchandiser_id.is_(None)
+                & Style.po.has(PurchaseOrder.assigned_merchandiser_id.in_(target_ids))
+            )
+        )
+    elif user and user.role == "manager":
+        sub_ids = [u.id for u in users_all if u.manager_id == user.id]
+        if sub_ids:
+            style_q = style_q.filter(
+                (Style.assigned_manager_id == user.id)
+                | (Style.assigned_merchandiser_id.in_(sub_ids))
+                | (
+                    Style.assigned_manager_id.is_(None)
+                    & Style.po.has(PurchaseOrder.assigned_manager_id == user.id)
+                )
+            )
+        else:
+            style_q = style_q.filter(
+                (Style.assigned_manager_id == user.id)
+                | (
+                    Style.assigned_manager_id.is_(None)
+                    & Style.po.has(PurchaseOrder.assigned_manager_id == user.id)
+                )
+            )
+
+    active_styles = style_q.all()
 
     my_styles: List[Dict[str, Any]] = []
     for st in active_styles:
         if not st.po or st.po.deleted_at is not None:
             continue
-        ser = serialize_style(st, db, users_map, vendors_map, include_full_po=True, now=now)
+        ser = serialize_style(
+            st,
+            db,
+            users_map,
+            vendors_map,
+            include_full_po=True,
+            include_pdf_scan=False,
+            include_history=False,
+            now=now,
+        )
         if not user or user.role == "owner":
             my_styles.append(ser)
-        elif user.role == "manager" and (
-            st.assigned_manager_id == user.id
-            or (st.assigned_merchandiser_id in users_map and users_map[st.assigned_merchandiser_id].manager_id == user.id)
-        ):
+        elif user.role == "manager":
             my_styles.append(ser)
         elif ser["effective_merchandiser_id"] == user.id or st.assigned_merchandiser_id == user.id:
             my_styles.append(ser)

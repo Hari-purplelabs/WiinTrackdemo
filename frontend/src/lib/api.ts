@@ -571,6 +571,41 @@ export const api = {
     req<{ cancelled: boolean; id: number }>(`/api/jarvis/meetings/${meetingId}/cancel`, { method: "POST" }),
   meetingIcsUrl: (meetingId: number) => `${API_BASE}/api/jarvis/meetings/${meetingId}/ics`,
 
+  // Staff & Manager Text-Only Wiintrack Assistant (Strictly Role-Scoped, ZERO Voice!)
+  getStaffAssistantSummary: () =>
+    req<{
+      role: string;
+      user_name: string;
+      assigned_styles: number;
+      overdue_steps: number;
+      due_soon_steps: number;
+      waiting_external: number;
+      gemini_ready: boolean;
+    }>("/api/assistant/summary"),
+  listStaffAssistantSessions: () =>
+    req<{ retention_days?: number; sessions: JarvisSessionSummary[] }>("/api/assistant/sessions"),
+  getStaffAssistantSession: (sessionId: number) =>
+    req<{ id: number; title: string; model_used: string; messages: JarvisMessageItem[] }>(
+      `/api/assistant/sessions/${sessionId}`
+    ),
+  closeStaffAssistantSession: (sessionId: number) =>
+    req<{ id: number; title: string; message_count: number; updated_at: string | null }>(
+      `/api/assistant/sessions/${sessionId}/close`,
+      { method: "POST" }
+    ),
+  deleteStaffAssistantSession: (sessionId: number) =>
+    req<{ deleted: boolean; id: number }>(`/api/assistant/sessions/${sessionId}`, { method: "DELETE" }),
+  staffAssistantChat: (message: string, sessionId?: number | null) =>
+    req<{
+      session_id: number;
+      session_title: string;
+      model_used: string;
+      message: JarvisMessageItem;
+    }>("/api/assistant/chat", {
+      method: "POST",
+      body: JSON.stringify({ message, session_id: sessionId || null }),
+    }),
+
   // Workspace Ops: 4-Level Notes, CEO Quick Tasks, Waiting External, Courier Tracker, Handover Classroom & Production Controls
   getEntityNotes: (scopeType: "brand" | "po" | "style", scopeKey: string, includeInherited = true) =>
     req<EntityNotesBundle>(

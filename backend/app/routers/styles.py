@@ -135,6 +135,7 @@ def serialize_style_checkpoint(
     vendors_map: Dict[int, Vendor],
     *,
     include_details: bool = True,
+    include_history: bool = True,
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     lag_h = compute_lag_hours(cp, now)
@@ -256,20 +257,24 @@ def serialize_style_checkpoint(
             }
             for p in sorted(cp.photos, key=lambda x: x.uploaded_at or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
         ]
-        base["history"] = [
-            {
-                "id": h.id,
-                "action_type": h.action_type,
-                "old_status": h.old_status,
-                "new_status": h.new_status,
-                "revision_round": h.revision_round,
-                "note": h.note,
-                "actor_name": users_map[h.actor_id].name if h.actor_id in users_map else "System",
-                "cover_for_name": users_map[h.acting_as_cover_for_id].name if h.acting_as_cover_for_id in users_map else None,
-                "created_at": h.created_at.isoformat() if h.created_at else None,
-            }
-            for h in cp.history[:20]
-        ]
+        base["history"] = (
+            [
+                {
+                    "id": h.id,
+                    "action_type": h.action_type,
+                    "old_status": h.old_status,
+                    "new_status": h.new_status,
+                    "revision_round": h.revision_round,
+                    "note": h.note,
+                    "actor_name": users_map[h.actor_id].name if h.actor_id in users_map else "System",
+                    "cover_for_name": users_map[h.acting_as_cover_for_id].name if h.acting_as_cover_for_id in users_map else None,
+                    "created_at": h.created_at.isoformat() if h.created_at else None,
+                }
+                for h in cp.history[:20]
+            ]
+            if include_history
+            else []
+        )
         base["comments"] = [
             {
                 "id": cm.id,
@@ -304,6 +309,8 @@ def serialize_style(
     include_full_po: bool = False,
     photo_counts_by_cp: Optional[Dict[int, int]] = None,
     now: Optional[datetime] = None,
+    include_pdf_scan: bool = True,
+    include_history: bool = True,
 ) -> Dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     if users_map is None:
@@ -318,7 +325,14 @@ def serialize_style(
 
     raw_cps = style.checkpoints if style.checkpoints else po.checkpoints
     cps = [
-        serialize_style_checkpoint(c, users_map, vendors_map, include_details=include_full_po, now=now)
+        serialize_style_checkpoint(
+            c,
+            users_map,
+            vendors_map,
+            include_details=include_full_po,
+            include_history=include_history,
+            now=now,
+        )
         for c in raw_cps
     ]
     if not include_full_po and photo_counts_by_cp is not None:
@@ -562,38 +576,40 @@ def serialize_style(
     }
 
     if include_full_po:
-        pdf_bytes = read_stored_file_bytes(po.stored_pdf_path) if has_stored_file(po.stored_pdf_path) else None
-        has_pdf = bool(pdf_bytes)
+        has_pdf = bool(po.stored_pdf_path)
         pdf_page_count = 0
         style_pdf_pages: List[int] = []
-        if has_pdf and pdf_bytes:
-            doc = None
-            try:
-                doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-                pdf_page_count = len(doc)
-                # Find pages specifically belonging to this style_code (crucial for 19-style WavePLM bundles!)
-                code_needle = (style.style_code or "").strip().upper()
-                if code_needle and len(code_needle) >= 4 and pdf_page_count > 1:
-                    for idx, pg in enumerate(doc):
-                        if code_needle in (pg.get_text("text") or "").upper():
-                            style_pdf_pages.append(idx + 1)
-                # Fill interior artwork/sketch pages (e.g. WavePLM pages 26 & 29) that omit text headers
-                if len(style_pdf_pages) >= 2 and (max(style_pdf_pages) - min(style_pdf_pages)) <= 12:
-                    style_pdf_pages = list(range(min(style_pdf_pages), max(style_pdf_pages) + 1))
-                if not style_pdf_pages:
-                    style_pdf_pages = list(range(1, min(pdf_page_count, 16) + 1))
-            except Exception:
-                pass
-            finally:
-                if doc is not None:
-                    doc.close()
-                release_pdf_memory()
-        # Also include any Vision-referenced artwork page numbers (e.g. p.29)
-        for art in result.get("artwork_specs") or []:
-            pn = art.get("page_number")
-            if isinstance(pn, int) and 1 <= pn <= pdf_page_count and pn not in style_pdf_pages:
-                style_pdf_pages.append(pn)
-        style_pdf_pages = sorted(set(style_pdf_pages))
+        if include_pdf_scan:
+            pdf_bytes = read_stored_file_bytes(po.stored_pdf_path) if has_stored_file(po.stored_pdf_path) else None
+            has_pdf = bool(pdf_bytes)
+            if has_pdf and pdf_bytes:
+                doc = None
+                try:
+                    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+                    pdf_page_count = len(doc)
+                    # Find pages specifically belonging to this style_code (crucial for 19-style WavePLM bundles!)
+                    code_needle = (style.style_code or "").strip().upper()
+                    if code_needle and len(code_needle) >= 4 and pdf_page_count > 1:
+                        for idx, pg in enumerate(doc):
+                            if code_needle in (pg.get_text("text") or "").upper():
+                                style_pdf_pages.append(idx + 1)
+                    # Fill interior artwork/sketch pages (e.g. WavePLM pages 26 & 29) that omit text headers
+                    if len(style_pdf_pages) >= 2 and (max(style_pdf_pages) - min(style_pdf_pages)) <= 12:
+                        style_pdf_pages = list(range(min(style_pdf_pages), max(style_pdf_pages) + 1))
+                    if not style_pdf_pages:
+                        style_pdf_pages = list(range(1, min(pdf_page_count, 16) + 1))
+                except Exception:
+                    pass
+                finally:
+                    if doc is not None:
+                        doc.close()
+                    release_pdf_memory()
+            # Also include any Vision-referenced artwork page numbers (e.g. p.29)
+            for art in result.get("artwork_specs") or []:
+                pn = art.get("page_number")
+                if isinstance(pn, int) and 1 <= pn <= pdf_page_count and pn not in style_pdf_pages:
+                    style_pdf_pages.append(pn)
+            style_pdf_pages = sorted(set(style_pdf_pages))
 
         result.update(
             {
@@ -616,33 +632,41 @@ def serialize_style(
                 ),
                 "penalty_warnings": json.loads(po.penalty_warnings_json or "[]"),
                 "pdf_repair": json.loads(po.pdf_repair_json or "{}"),
-                "sub_pos": [
-                    {
-                        "id": sp.id,
-                        "sub_po_number": sp.sub_po_number,
-                        "destination": sp.destination,
-                        "shipment_date": sp.shipment_date,
-                        "incoterms": sp.incoterms,
-                        "forwarder": sp.forwarder,
-                        "cartons": sp.cartons,
-                        "total_pieces": sp.total_pieces,
-                        "net_value": sp.net_value,
-                        "notes": sp.notes,
-                    }
-                    for sp in po.sub_pos
-                ],
-                "revisions": [
-                    {
-                        "id": r.id,
-                        "from_revision": r.from_revision,
-                        "to_revision": r.to_revision,
-                        "diffs": json.loads(r.diffs_json or "[]"),
-                        "source_filename": r.source_filename,
-                        "acknowledged_by_merchandiser": r.acknowledged_by_merchandiser,
-                        "created_at": r.created_at.isoformat() if r.created_at else None,
-                    }
-                    for r in po.revisions
-                ],
+                "sub_pos": (
+                    [
+                        {
+                            "id": sp.id,
+                            "sub_po_number": sp.sub_po_number,
+                            "destination": sp.destination,
+                            "shipment_date": sp.shipment_date,
+                            "incoterms": sp.incoterms,
+                            "forwarder": sp.forwarder,
+                            "cartons": sp.cartons,
+                            "total_pieces": sp.total_pieces,
+                            "net_value": sp.net_value,
+                            "notes": sp.notes,
+                        }
+                        for sp in po.sub_pos
+                    ]
+                    if include_history
+                    else []
+                ),
+                "revisions": (
+                    [
+                        {
+                            "id": r.id,
+                            "from_revision": r.from_revision,
+                            "to_revision": r.to_revision,
+                            "diffs": json.loads(r.diffs_json or "[]"),
+                            "source_filename": r.source_filename,
+                            "acknowledged_by_merchandiser": r.acknowledged_by_merchandiser,
+                            "created_at": r.created_at.isoformat() if r.created_at else None,
+                        }
+                        for r in po.revisions
+                    ]
+                    if include_history
+                    else []
+                ),
             }
         )
     return result
@@ -832,7 +856,40 @@ def get_style_detail(
     )
     if not style:
         raise HTTPException(status_code=404, detail="Style not found")
-    ensure_style_access(db, current_user, style.id)
+    try:
+        ensure_style_access(db, current_user, style.id)
+    except HTTPException as exc:
+        if exc.status_code != 403:
+            raise
+        # Allow read access when this style was explicitly shared/tagged in an in-app chat channel the user belongs to!
+        from app.models import ChatChannel, ChatMessage
+
+        shared_ok = False
+        user_channels = db.query(ChatChannel).all()
+        member_ch_ids = []
+        for ch in user_channels:
+            try:
+                mids = json.loads(ch.member_ids_json or "[]")
+            except Exception:
+                mids = []
+            if current_user.id in mids:
+                member_ch_ids.append(ch.id)
+                if ch.linked_style_id == style.id:
+                    shared_ok = True
+                    break
+        if not shared_ok and member_ch_ids:
+            tagged = (
+                db.query(ChatMessage.id)
+                .filter(
+                    ChatMessage.channel_id.in_(member_ch_ids),
+                    ChatMessage.linked_style_id == style.id,
+                )
+                .first()
+            )
+            if tagged:
+                shared_ok = True
+        if not shared_ok:
+            raise
     return serialize_style(style, db, include_full_po=True)
 
 

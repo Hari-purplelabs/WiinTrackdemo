@@ -57,6 +57,7 @@ import { LiveMicStreamer, LivePcmPlayer } from "@/lib/jarvisLiveAudio";
 import WeJarvisOrb from "@/components/WeJarvisOrb";
 
 interface Props {
+  mode?: "ceo" | "staff";
   ownerName: string;
   hasBottomFloatingBar?: boolean;
   onOpenStyle: (styleId: number) => void;
@@ -112,6 +113,25 @@ const QUICK_PROMPTS = [
   {
     label: "Money at Risk",
     prompt: "Break down our confirmed order book by buyer and show how much money in INR and foreign currency is tied up in delayed styles.",
+  },
+];
+
+const STAFF_QUICK_PROMPTS = [
+  {
+    label: "What's urgent today?",
+    prompt: "What are my most urgent overdue or due-soon milestones right now, and which style should I chase first?",
+  },
+  {
+    label: "My Overdue Steps",
+    prompt: "Summarize every overdue step across my assigned styles with exact buyer, PO, stage, and Tiruppur vendor contacts.",
+  },
+  {
+    label: "Draft Buyer Follow-Up",
+    prompt: "Draft a concise, polite buyer follow-up email for my pending approvals currently waiting on buyer or lab.",
+  },
+  {
+    label: "Deadlines & Fabric Notes",
+    prompt: "List my upcoming shipment deadlines, fabric specs, and any colorway approvals I need to track closely.",
   },
 ];
 
@@ -212,6 +232,7 @@ function FormattedJarvisText({ content }: { content: string }) {
 }
 
 export default function JarvisDrawer({
+  mode = "ceo",
   ownerName,
   hasBottomFloatingBar = false,
   onOpenStyle,
@@ -222,10 +243,20 @@ export default function JarvisDrawer({
   onOpenInAppChat,
   onRefreshParent,
 }: Props) {
+  const isStaffMode = mode === "staff";
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<DrawerTab>("chat");
 
   const [radar, setRadar] = useState<JarvisRadarData | null>(null);
+  const [staffSummary, setStaffSummary] = useState<{
+    role: string;
+    user_name: string;
+    assigned_styles: number;
+    overdue_steps: number;
+    due_soon_steps: number;
+    waiting_external: number;
+    gemini_ready: boolean;
+  } | null>(null);
   const [sessions, setSessions] = useState<JarvisSessionSummary[]>([]);
   const [retentionDays, setRetentionDays] = useState<number>(30);
   const [activeSessionId, setActiveSessionId] = useState<number | null>(null);
@@ -292,16 +323,21 @@ export default function JarvisDrawer({
 
   const loadRadar = useCallback(async () => {
     try {
-      const r = await api.getJarvisRadar();
-      setRadar(r);
+      if (isStaffMode) {
+        const s = await api.getStaffAssistantSummary();
+        setStaffSummary(s);
+      } else {
+        const r = await api.getJarvisRadar();
+        setRadar(r);
+      }
     } catch {
       // ignore
     }
-  }, []);
+  }, [isStaffMode]);
 
   const loadSessions = useCallback(async () => {
     try {
-      const res = await api.listJarvisSessions();
+      const res = isStaffMode ? await api.listStaffAssistantSessions() : await api.listJarvisSessions();
       setSessions(res.sessions || []);
       if (typeof res.retention_days === "number") {
         setRetentionDays(res.retention_days);
@@ -309,34 +345,49 @@ export default function JarvisDrawer({
     } catch {
       // ignore
     }
-  }, []);
+  }, [isStaffMode]);
 
   const loadMeetings = useCallback(async () => {
+    if (isStaffMode) return;
     try {
       const res = await api.listJarvisMeetings();
       setMeetings(res.meetings || []);
     } catch {
       // ignore
     }
-  }, []);
+  }, [isStaffMode]);
 
   const loadMemories = useCallback(async () => {
+    if (isStaffMode) return;
     try {
       const res = await api.listJarvisMemories();
       setMemories(res.memories || []);
     } catch {
       // ignore
     }
-  }, []);
+  }, [isStaffMode]);
 
   const loadVoices = useCallback(async () => {
+    if (isStaffMode) return;
     try {
       const res = await api.listJarvisVoices();
       if (res.voices?.length) setVoices(res.voices);
     } catch {
       // keep defaults
     }
-  }, []);
+  }, [isStaffMode]);
+
+  useEffect(() => {
+    // Reset active chat view cleanly whenever role/mode or signed-in user changes
+    setActiveSessionId(null);
+    setMessages([]);
+    setSessions([]);
+    setTab("chat");
+    setChatError(null);
+    if (isStaffMode) {
+      setAutoSpeak(false);
+    }
+  }, [isStaffMode, ownerName]);
 
   useEffect(() => {
     loadRadar();
@@ -493,9 +544,9 @@ export default function JarvisDrawer({
     };
   }, [stopSpeaking, endLiveCall]);
 
-  // Start Real-Time Bidirectional Live Voice Call (Gemini 3.8 Live)
+  // Start Real-Time Bidirectional Live Voice Call (Gemini 3.8 Live — CEO Only)
   const startLiveCall = useCallback(async () => {
-    if (liveState !== "idle") return;
+    if (isStaffMode || liveState !== "idle") return;
     stopSpeaking();
     try {
       recognitionRef.current?.stop();
@@ -679,9 +730,10 @@ export default function JarvisDrawer({
     }
   };
 
-  // Studio-Grade Human Spoken Reply via Flagship Gemini 3.8 Flash TTS (NEVER silent Windows robot!)
+  // Studio-Grade Human Spoken Reply via Flagship Gemini 3.8 Flash TTS (CEO Only)
   const speakMessage = useCallback(
     async (msgId: number, rawText: string) => {
+      if (isStaffMode) return;
       if (speakingMsgId === msgId || loadingTtsId === msgId) {
         stopSpeaking();
         return;
@@ -755,29 +807,37 @@ export default function JarvisDrawer({
       setMessages((prev) => [...prev, tempUserMsg]);
       setSending(true);
       try {
-        const res = await api.jarvisChat(text, activeSessionId);
+        const res = isStaffMode
+          ? await api.staffAssistantChat(text, activeSessionId)
+          : await api.jarvisChat(text, activeSessionId);
         setActiveSessionId(res.session_id);
         setMessages((prev) => [...prev, res.message]);
         loadSessions();
         loadRadar();
-        if (res.message.tools_used?.includes("save_executive_memory")) {
+        if (!isStaffMode && res.message.tools_used?.includes("save_executive_memory")) {
           loadMemories();
         }
-        if (autoSpeak && res.message.content && res.model_used !== "offline_fallback") {
+        if (!isStaffMode && autoSpeak && res.message.content && res.model_used !== "offline_fallback") {
           speakMessage(res.message.id, res.message.content);
         }
       } catch (err) {
-        setChatError(err instanceof Error ? err.message : "Could not reach Jarvis right now.");
+        setChatError(
+          err instanceof Error
+            ? err.message
+            : isStaffMode
+              ? "Could not reach Wiintrack Assistant right now."
+              : "Could not reach Jarvis right now."
+        );
       } finally {
         setSending(false);
       }
     },
-    [activeSessionId, autoSpeak, input, liveState, loadMemories, loadRadar, loadSessions, sending, speakMessage, stopSpeaking]
+    [activeSessionId, autoSpeak, input, isStaffMode, liveState, loadMemories, loadRadar, loadSessions, sending, speakMessage, stopSpeaking, touchLiveActivity]
   );
 
-  // Quick single-turn Voice Dictation (for typing mode when Live Call is off)
+  // Quick single-turn Voice Dictation (CEO Only)
   const toggleVoiceDictation = () => {
-    if (liveState !== "idle") return;
+    if (isStaffMode || liveState !== "idle") return;
     if (listening) {
       try {
         recognitionRef.current?.stop();
@@ -848,7 +908,7 @@ export default function JarvisDrawer({
     setMobileRailOpen(false);
     setChatError(null);
     try {
-      const res = await api.getJarvisSession(sessId);
+      const res = isStaffMode ? await api.getStaffAssistantSession(sessId) : await api.getJarvisSession(sessId);
       setActiveSessionId(res.id);
       setMessages(res.messages || []);
       setTab("chat");
@@ -862,7 +922,11 @@ export default function JarvisDrawer({
     if (liveState !== "idle") endLiveCall();
     if (activeSessionId && messages.length > 0) {
       try {
-        await api.closeJarvisSession(activeSessionId);
+        if (isStaffMode) {
+          await api.closeStaffAssistantSession(activeSessionId);
+        } else {
+          await api.closeJarvisSession(activeSessionId);
+        }
       } catch {
         // ignore if already archived
       }
@@ -877,6 +941,7 @@ export default function JarvisDrawer({
   };
 
   const handleChangeRetention = async (days: number) => {
+    if (isStaffMode) return;
     setRetentionDays(days);
     try {
       await api.updateSettings({ integrations: { jarvis_retention_days: days } });
@@ -888,7 +953,11 @@ export default function JarvisDrawer({
 
   const handleDeleteSession = async (sessId: number, e: React.MouseEvent) => {
     e.stopPropagation();
-    await api.deleteJarvisSession(sessId);
+    if (isStaffMode) {
+      await api.deleteStaffAssistantSession(sessId);
+    } else {
+      await api.deleteJarvisSession(sessId);
+    }
     if (activeSessionId === sessId) {
       setActiveSessionId(null);
       setMessages([]);
@@ -1026,8 +1095,8 @@ export default function JarvisDrawer({
         <button
           type="button"
           onClick={() => setOpen(true)}
-          aria-label="Open Jarvis"
-          title="Jarvis (⌘J)"
+          aria-label={isStaffMode ? "Open Wiintrack Assistant" : "Open Jarvis"}
+          title={isStaffMode ? "Wiintrack Assistant (⌘J)" : "Jarvis (⌘J)"}
           className={`fixed right-5 z-40 flex h-[62px] w-[62px] cursor-pointer items-center justify-center rounded-full transition duration-300 hover:scale-108 active:scale-95 ${
             hasBottomFloatingBar ? "bottom-24 lg:bottom-20" : "bottom-[84px] lg:bottom-6"
           }`}
@@ -1132,80 +1201,89 @@ export default function JarvisDrawer({
                 )}
               </div>
 
-              {/* Quiet Bottom Utility Switchers + Auto-Retention Control (No Support-Widget Tabs!) */}
-              <div className="space-y-2 border-t border-[#E6E2D8]/55 p-3">
-                <div className="grid grid-cols-3 gap-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTab(tab === "radar" ? "chat" : "radar");
-                      setMobileRailOpen(false);
-                    }}
-                    className={`relative flex flex-col items-center gap-1 rounded-xl py-2 text-[10px] font-semibold transition ${
-                      tab === "radar"
-                        ? "bg-[#161514] text-white"
-                        : "text-[#6E6A63] hover:bg-white/65 hover:text-[#161514]"
-                    }`}
-                  >
-                    <AlertTriangle className="h-3.5 w-3.5" />
-                    Radar
-                    {riskCount > 0 && (
-                      <span className="absolute right-2 top-1.5 h-1.5 w-1.5 rounded-full bg-[#C8423A]" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTab(tab === "meetings" ? "chat" : "meetings");
-                      setMobileRailOpen(false);
-                    }}
-                    className={`relative flex flex-col items-center gap-1 rounded-xl py-2 text-[10px] font-semibold transition ${
-                      tab === "meetings"
-                        ? "bg-[#161514] text-white"
-                        : "text-[#6E6A63] hover:bg-white/65 hover:text-[#161514]"
-                    }`}
-                  >
-                    <Calendar className="h-3.5 w-3.5" />
-                    Meetings
-                    {meetingsCount > 0 && (
-                      <span className="absolute right-2 top-1.5 h-1.5 w-1.5 rounded-full bg-[#1E5AA8]" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTab(tab === "memory" ? "chat" : "memory");
-                      setMobileRailOpen(false);
-                    }}
-                    className={`relative flex flex-col items-center gap-1 rounded-xl py-2 text-[10px] font-semibold transition ${
-                      tab === "memory"
-                        ? "bg-[#161514] text-white"
-                        : "text-[#6E6A63] hover:bg-white/65 hover:text-[#161514]"
-                    }`}
-                  >
-                    <Brain className="h-3.5 w-3.5" />
-                    Memory
-                    {memoriesCount > 0 && (
-                      <span className="absolute right-2 top-1.5 h-1.5 w-1.5 rounded-full bg-[#B88214]" />
-                    )}
-                  </button>
-                </div>
+              {/* Quiet Bottom Utility Switchers + Auto-Retention Control (CEO Only; Staff sees scoped text badge) */}
+              {!isStaffMode ? (
+                <div className="space-y-2 border-t border-[#E6E2D8]/55 p-3">
+                  <div className="grid grid-cols-3 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab(tab === "radar" ? "chat" : "radar");
+                        setMobileRailOpen(false);
+                      }}
+                      className={`relative flex flex-col items-center gap-1 rounded-xl py-2 text-[10px] font-semibold transition ${
+                        tab === "radar"
+                          ? "bg-[#161514] text-white"
+                          : "text-[#6E6A63] hover:bg-white/65 hover:text-[#161514]"
+                      }`}
+                    >
+                      <AlertTriangle className="h-3.5 w-3.5" />
+                      Radar
+                      {riskCount > 0 && (
+                        <span className="absolute right-2 top-1.5 h-1.5 w-1.5 rounded-full bg-[#C8423A]" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab(tab === "meetings" ? "chat" : "meetings");
+                        setMobileRailOpen(false);
+                      }}
+                      className={`relative flex flex-col items-center gap-1 rounded-xl py-2 text-[10px] font-semibold transition ${
+                        tab === "meetings"
+                          ? "bg-[#161514] text-white"
+                          : "text-[#6E6A63] hover:bg-white/65 hover:text-[#161514]"
+                      }`}
+                    >
+                      <Calendar className="h-3.5 w-3.5" />
+                      Meetings
+                      {meetingsCount > 0 && (
+                        <span className="absolute right-2 top-1.5 h-1.5 w-1.5 rounded-full bg-[#1E5AA8]" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab(tab === "memory" ? "chat" : "memory");
+                        setMobileRailOpen(false);
+                      }}
+                      className={`relative flex flex-col items-center gap-1 rounded-xl py-2 text-[10px] font-semibold transition ${
+                        tab === "memory"
+                          ? "bg-[#161514] text-white"
+                          : "text-[#6E6A63] hover:bg-white/65 hover:text-[#161514]"
+                      }`}
+                    >
+                      <Brain className="h-3.5 w-3.5" />
+                      Memory
+                      {memoriesCount > 0 && (
+                        <span className="absolute right-2 top-1.5 h-1.5 w-1.5 rounded-full bg-[#B88214]" />
+                      )}
+                    </button>
+                  </div>
 
-                {/* Auto-Prune Retention Selector */}
-                <div className="flex items-center justify-between gap-2 rounded-xl border border-[#E6E2D8]/60 bg-white/45 px-2.5 py-1.5 text-[10px]">
-                  <span className="text-[#7A756D]">Auto-clear:</span>
-                  <select
-                    value={retentionDays}
-                    onChange={(e) => handleChangeRetention(Number(e.target.value))}
-                    className="bg-transparent font-semibold text-[#161514] outline-none"
-                  >
-                    <option value={7}>7 days</option>
-                    <option value={30}>30 days</option>
-                    <option value={90}>90 days</option>
-                    <option value={0}>Forever</option>
-                  </select>
+                  {/* Auto-Prune Retention Selector */}
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-[#E6E2D8]/60 bg-white/45 px-2.5 py-1.5 text-[10px]">
+                    <span className="text-[#7A756D]">Auto-clear:</span>
+                    <select
+                      value={retentionDays}
+                      onChange={(e) => handleChangeRetention(Number(e.target.value))}
+                      className="bg-transparent font-semibold text-[#161514] outline-none"
+                    >
+                      <option value={7}>7 days</option>
+                      <option value={30}>30 days</option>
+                      <option value={90}>90 days</option>
+                      <option value={0}>Forever</option>
+                    </select>
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="border-t border-[#E6E2D8]/55 p-3">
+                  <div className="rounded-xl border border-[#E6E2D8]/65 bg-white/50 px-3 py-2 text-[10.5px] leading-relaxed text-[#6E6A63]">
+                    <div className="font-semibold text-[#161514]">Text Assistant</div>
+                    <div>Scoped strictly to your assigned styles, specs &amp; deadlines.</div>
+                  </div>
+                </div>
+              )}
             </aside>
 
             {/* RIGHT MAIN FUTURISTIC STAGE */}
@@ -1223,53 +1301,63 @@ export default function JarvisDrawer({
                   <WeJarvisOrb size={30} mode={orbMode} />
                   <div className="min-w-0">
                     <div className="truncate text-[13.5px] font-bold tracking-[-0.015em] text-[#161514]">
-                      {tab === "radar"
+                      {!isStaffMode && tab === "radar"
                         ? "Executive Radar"
-                        : tab === "meetings"
+                        : !isStaffMode && tab === "meetings"
                           ? "Scheduled Meetings"
-                          : tab === "memory"
+                          : !isStaffMode && tab === "memory"
                             ? "Executive Memory"
                             : activeSessionId
                               ? sessions.find((s) => s.id === activeSessionId)?.title || "Active Session"
-                              : "Jarvis"}
+                              : isStaffMode
+                                ? "Wiintrack Assistant"
+                                : "Jarvis"}
                     </div>
                     <div className="truncate text-[10.5px] text-[#8C8880]">
-                      {radar
-                        ? `${radar.quick_stats.active_styles} styles · ${radar.quick_stats.total_value_inr_label}`
-                        : "Live Wiintrack Intelligence"}
+                      {isStaffMode
+                        ? staffSummary
+                          ? `${staffSummary.assigned_styles} assigned style${staffSummary.assigned_styles === 1 ? "" : "s"} · ${staffSummary.overdue_steps} overdue · Text only`
+                          : "Text Assistant · Your assigned styles"
+                        : radar
+                          ? `${radar.quick_stats.active_styles} styles · ${radar.quick_stats.total_value_inr_label}`
+                          : "Live Wiintrack Intelligence"}
                     </div>
                   </div>
                 </div>
 
                 <div className="flex items-center gap-1.5">
-                  <select
-                    value={selectedVoice}
-                    disabled={liveState !== "idle"}
-                    onChange={(e) => setSelectedVoice(e.target.value)}
-                    title="Voice Persona"
-                    className="hidden rounded-xl border border-[#E5E0D6]/80 bg-white/65 px-2.5 py-1 text-[11px] font-medium text-[#2B2926] sm:block disabled:opacity-50"
-                  >
-                    {voices.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.label.split("·")[0].trim()}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (autoSpeak) stopSpeaking();
-                      setAutoSpeak((v) => !v);
-                    }}
-                    title={autoSpeak ? "Spoken replies ON" : "Spoken replies OFF"}
-                    className={`rounded-xl border p-1.5 transition ${
-                      autoSpeak
-                        ? "border-[#E9C99E] bg-[#FFF8EB] text-[#8E5D0C]"
-                        : "border-[#E5E0D6]/80 bg-white/65 text-[#7A756D] hover:text-[#161514]"
-                    }`}
-                  >
-                    {autoSpeak ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
-                  </button>
+                  {!isStaffMode && (
+                    <>
+                      <select
+                        value={selectedVoice}
+                        disabled={liveState !== "idle"}
+                        onChange={(e) => setSelectedVoice(e.target.value)}
+                        title="Voice Persona"
+                        className="hidden rounded-xl border border-[#E5E0D6]/80 bg-white/65 px-2.5 py-1 text-[11px] font-medium text-[#2B2926] sm:block disabled:opacity-50"
+                      >
+                        {voices.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.label.split("·")[0].trim()}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (autoSpeak) stopSpeaking();
+                          setAutoSpeak((v) => !v);
+                        }}
+                        title={autoSpeak ? "Spoken replies ON" : "Spoken replies OFF"}
+                        className={`rounded-xl border p-1.5 transition ${
+                          autoSpeak
+                            ? "border-[#E9C99E] bg-[#FFF8EB] text-[#8E5D0C]"
+                            : "border-[#E5E0D6]/80 bg-white/65 text-[#7A756D] hover:text-[#161514]"
+                        }`}
+                      >
+                        {autoSpeak ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -1428,16 +1516,20 @@ export default function JarvisDrawer({
                           {hourGreeting}, {firstName}.
                         </h3>
                         <p className="mt-1 text-xs text-[#7A756D]">
-                          {radar
-                            ? riskCount > 0
-                              ? `${radar.quick_stats.active_styles} active styles live · ${riskCount} item${riskCount === 1 ? "" : "s"} awaiting your attention.`
-                              : `${radar.quick_stats.active_styles} active styles running cleanly across ${radar.quick_stats.total_value_inr_label}.`
-                            : "Connected to live Wiintrack orders, styles, team workload, and vendors."}
+                          {isStaffMode
+                            ? staffSummary
+                              ? `${staffSummary.assigned_styles} assigned style${staffSummary.assigned_styles === 1 ? "" : "s"} · ${staffSummary.overdue_steps} overdue · ${staffSummary.waiting_external} waiting on buyer/lab.`
+                              : "Ask about your assigned styles, deadlines, Pantone shades, or buyer follow-ups."
+                            : radar
+                              ? riskCount > 0
+                                ? `${radar.quick_stats.active_styles} active styles live · ${riskCount} item${riskCount === 1 ? "" : "s"} awaiting your attention.`
+                                : `${radar.quick_stats.active_styles} active styles running cleanly across ${radar.quick_stats.total_value_inr_label}.`
+                              : "Connected to live Wiintrack orders, styles, team workload, and vendors."}
                         </p>
 
                         {/* Subtle inline suggestions (zero promo boxes!) */}
                         <div className="mt-6 flex flex-wrap justify-center gap-2">
-                          {QUICK_PROMPTS.map((q) => (
+                          {(isStaffMode ? STAFF_QUICK_PROMPTS : QUICK_PROMPTS).map((q) => (
                             <button
                               key={q.label}
                               type="button"
@@ -1461,42 +1553,44 @@ export default function JarvisDrawer({
                               <div className="rounded-2xl rounded-bl-md border border-white/85 bg-white/75 p-4 shadow-[0_6px_22px_-10px_rgba(22,21,20,0.10)] backdrop-blur-md">
                                 <div className="mb-1.5 flex items-center justify-between gap-2">
                                   <span className="inline-flex items-center gap-1.5 text-[10.5px] font-bold uppercase tracking-[0.06em] text-[#94640A]">
-                                    Jarvis
+                                    {isStaffMode ? "Wiintrack Assistant" : "Jarvis"}
                                     {msg.tools_used && msg.tools_used.length > 0 && msg.tools_used[0] !== "radar_fallback" && (
                                       <span className="rounded-full bg-[#F5F2EB] px-1.5 py-0.5 text-[9.5px] font-medium normal-case tracking-normal text-[#7A756D]">
-                                        Live DB ({msg.tools_used.length})
+                                        {isStaffMode ? "My Styles" : `Live DB (${msg.tools_used.length})`}
                                       </span>
                                     )}
                                   </span>
 
-                                  <button
-                                    type="button"
-                                    onClick={() => speakMessage(msg.id, msg.content)}
-                                    className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10.5px] font-semibold transition ${
-                                      speakingMsgId === msg.id
-                                        ? "bg-[#DC5F30] text-white"
-                                        : loadingTtsId === msg.id
-                                          ? "bg-[#FFF3EC] text-[#B5471F]"
-                                          : "bg-[#F5F2EB] text-[#5B5852] hover:bg-[#ECE7DD] hover:text-[#161514]"
-                                    }`}
-                                  >
-                                    {loadingTtsId === msg.id ? (
-                                      <>
-                                        <RefreshCw className="h-3 w-3 animate-spin" />
-                                        Voice…
-                                      </>
-                                    ) : speakingMsgId === msg.id ? (
-                                      <>
-                                        <Square className="h-2.5 w-2.5 fill-current" />
-                                        Stop
-                                      </>
-                                    ) : (
-                                      <>
-                                        <Volume2 className="h-3 w-3" />
-                                        Listen
-                                      </>
-                                    )}
-                                  </button>
+                                  {!isStaffMode && (
+                                    <button
+                                      type="button"
+                                      onClick={() => speakMessage(msg.id, msg.content)}
+                                      className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10.5px] font-semibold transition ${
+                                        speakingMsgId === msg.id
+                                          ? "bg-[#DC5F30] text-white"
+                                          : loadingTtsId === msg.id
+                                            ? "bg-[#FFF3EC] text-[#B5471F]"
+                                            : "bg-[#F5F2EB] text-[#5B5852] hover:bg-[#ECE7DD] hover:text-[#161514]"
+                                      }`}
+                                    >
+                                      {loadingTtsId === msg.id ? (
+                                        <>
+                                          <RefreshCw className="h-3 w-3 animate-spin" />
+                                          Voice…
+                                        </>
+                                      ) : speakingMsgId === msg.id ? (
+                                        <>
+                                          <Square className="h-2.5 w-2.5 fill-current" />
+                                          Stop
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Volume2 className="h-3 w-3" />
+                                          Listen
+                                        </>
+                                      )}
+                                    </button>
+                                  )}
                                 </div>
 
                                 <FormattedJarvisText content={msg.content} />
@@ -1574,26 +1668,28 @@ export default function JarvisDrawer({
                       }}
                       className="flex items-center gap-2 rounded-2xl border border-[#E4DFD5]/90 bg-white/85 p-1.5 shadow-sm focus-within:border-[#DC5F30]/65"
                     >
-                      <button
-                        type="button"
-                        onClick={liveState === "idle" ? toggleVoiceDictation : toggleLiveMute}
-                        title={
-                          liveState !== "idle"
-                            ? liveMuted
-                              ? "Unmute mic"
-                              : "Mute mic"
-                            : listening
-                              ? "Stop dictation"
-                              : "Dictate message"
-                        }
-                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition ${
-                          listening
-                            ? "bg-[#DC5F30] text-white"
-                            : "text-[#64615B] hover:bg-[#F5F2EB] hover:text-[#161514]"
-                        }`}
-                      >
-                        {listening || liveMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-                      </button>
+                      {!isStaffMode && (
+                        <button
+                          type="button"
+                          onClick={liveState === "idle" ? toggleVoiceDictation : toggleLiveMute}
+                          title={
+                            liveState !== "idle"
+                              ? liveMuted
+                                ? "Unmute mic"
+                                : "Mute mic"
+                              : listening
+                                ? "Stop dictation"
+                                : "Dictate message"
+                          }
+                          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition ${
+                            listening
+                              ? "bg-[#DC5F30] text-white"
+                              : "text-[#64615B] hover:bg-[#F5F2EB] hover:text-[#161514]"
+                          }`}
+                        >
+                          {listening || liveMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                        </button>
+                      )}
 
                       <input
                         ref={inputRef}
@@ -1601,30 +1697,36 @@ export default function JarvisDrawer({
                         value={input}
                         onChange={(e) => setInput(e.target.value)}
                         placeholder={
-                          liveState === "active"
-                            ? "Speak naturally or type into the active voice link…"
-                            : "Ask anything about orders, styles, staff, or say 'call Ravi'…"
+                          isStaffMode
+                            ? "Ask about your assigned styles, deadlines, Pantone shades, or draft a buyer email…"
+                            : liveState === "active"
+                              ? "Speak naturally or type into the active voice link…"
+                              : "Ask anything about orders, styles, staff, or say 'call Ravi'…"
                         }
-                        className="h-9 flex-1 bg-transparent px-1.5 text-[13px] text-[#161514] placeholder:text-[#9A958C] focus:outline-none"
+                        className={`h-9 flex-1 bg-transparent text-[13px] text-[#161514] placeholder:text-[#9A958C] focus:outline-none ${
+                          isStaffMode ? "px-3" : "px-1.5"
+                        }`}
                       />
 
-                      {/* Seamless Holographic Voice Toggle inside Command Bar */}
-                      <button
-                        type="button"
-                        onClick={() => (liveState === "idle" ? startLiveCall() : endLiveCall())}
-                        title={liveState === "idle" ? "Switch to Live Hands-Free Voice" : "End Live Voice"}
-                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition ${
-                          liveState !== "idle"
-                            ? "bg-[#C23B35] text-white"
-                            : "bg-[#F5F2EB] text-[#8E5D0C] hover:bg-[#FAF0D6]"
-                        }`}
-                      >
-                        {liveState !== "idle" ? (
-                          <PhoneOff className="h-4 w-4" />
-                        ) : (
-                          <AudioWaveform className="h-4 w-4" />
-                        )}
-                      </button>
+                      {/* Seamless Holographic Voice Toggle inside Command Bar (CEO Only!) */}
+                      {!isStaffMode && (
+                        <button
+                          type="button"
+                          onClick={() => (liveState === "idle" ? startLiveCall() : endLiveCall())}
+                          title={liveState === "idle" ? "Switch to Live Hands-Free Voice" : "End Live Voice"}
+                          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition ${
+                            liveState !== "idle"
+                              ? "bg-[#C23B35] text-white"
+                              : "bg-[#F5F2EB] text-[#8E5D0C] hover:bg-[#FAF0D6]"
+                          }`}
+                        >
+                          {liveState !== "idle" ? (
+                            <PhoneOff className="h-4 w-4" />
+                          ) : (
+                            <AudioWaveform className="h-4 w-4" />
+                          )}
+                        </button>
+                      )}
 
                       <button
                         type="submit"
@@ -1641,7 +1743,7 @@ export default function JarvisDrawer({
         {/* ================================================================ */}
         {/* TAB 2: PROACTIVE SHIPMENT-RISK & OPTIMIZATION RADAR              */}
         {/* ================================================================ */}
-        {tab === "radar" && (
+        {!isStaffMode && tab === "radar" && (
           <div className="flex-1 space-y-3.5 overflow-y-auto px-5 py-4">
             <div className="flex items-center justify-between">
               <div>
@@ -1739,7 +1841,7 @@ export default function JarvisDrawer({
         {/* ================================================================ */}
         {/* TAB 3: SCHEDULED CEO MEETINGS & CALENDAR INVITES                 */}
         {/* ================================================================ */}
-        {tab === "meetings" && (
+        {!isStaffMode && tab === "meetings" && (
           <div className="flex-1 space-y-3.5 overflow-y-auto px-5 py-4">
             <div className="flex items-center justify-between gap-2">
               <div>
@@ -1877,7 +1979,7 @@ export default function JarvisDrawer({
         {/* ================================================================ */}
         {/* TAB 4: LONG-TERM CEO EXECUTIVE MEMORY                            */}
         {/* ================================================================ */}
-        {tab === "memory" && (
+        {!isStaffMode && tab === "memory" && (
           <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
             <div>
               <h3 className="text-[13.5px] font-bold text-[#161514]">Jarvis Executive Memory</h3>

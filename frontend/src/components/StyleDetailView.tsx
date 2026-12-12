@@ -133,6 +133,7 @@ export default function StyleDetailView({
 }: Props) {
   const [style, setStyle] = useState<StyleItem | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [confirmDeletePo, setConfirmDeletePo] = useState(false);
   const [deletingPo, setDeletingPo] = useState(false);
@@ -230,6 +231,7 @@ export default function StyleDetailView({
   };
 
   const load = async () => {
+    setLoadError("");
     try {
       const data = await api.getStyle(styleId);
       setStyle(data);
@@ -256,6 +258,12 @@ export default function StyleDetailView({
       }
       setPlanDraft(initDraft);
       setPlanNaKeys(initNa);
+    } catch (e) {
+      setStyle(null);
+      setLoadError(
+        String(e).replace(/^ApiError:\s*|^Error:\s*/i, "").trim() ||
+          "Could not load this style right now."
+      );
     } finally {
       setLoading(false);
     }
@@ -263,6 +271,8 @@ export default function StyleDetailView({
 
   useEffect(() => {
     setLoading(true);
+    setStyle(null);
+    setLoadError("");
     load();
   }, [styleId]);
 
@@ -271,8 +281,58 @@ export default function StyleDetailView({
     setTimeout(() => setNotice(null), 5000);
   };
 
-  if (loading || !style) {
-    return <div className="py-20 text-center text-sm text-[#6B6860]">Loading style...</div>;
+  if (loading && !style) {
+    return (
+      <div className="mx-auto max-w-4xl space-y-4 py-8">
+        <div className="wt-card animate-pulse p-6">
+          <div className="h-4 w-32 rounded-full bg-[#EAE6DE]" />
+          <div className="mt-3 h-7 w-72 rounded-xl bg-[#E6E1D7]" />
+          <div className="mt-4 grid grid-cols-3 gap-3">
+            <div className="h-16 rounded-2xl bg-[#EFECE5]" />
+            <div className="h-16 rounded-2xl bg-[#EFECE5]" />
+            <div className="h-16 rounded-2xl bg-[#EFECE5]" />
+          </div>
+          <div className="mt-4 text-xs text-[#8C8880]">Loading style details…</div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!style) {
+    return (
+      <div className="mx-auto max-w-xl py-14">
+        <div className="wt-card space-y-4 border border-[#E8C8C5] p-6 text-center">
+          <AlertTriangle className="mx-auto h-8 w-8 text-[#B84A45]" />
+          <div>
+            <h2 className="text-base font-bold text-[#161514]">Could not open this style</h2>
+            <p className="mt-1 text-xs leading-relaxed text-[#64615B]">
+              {loadError || "You may not have access to this style, or the connection was interrupted."}
+            </p>
+          </div>
+          <div className="flex items-center justify-center gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={onBack}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E0D6] bg-white px-4 py-2 text-xs font-semibold text-[#161514] hover:border-[#DC5F30]"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              {backLabel}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setLoading(true);
+                load();
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#161514] px-4 py-2 text-xs font-semibold text-white hover:bg-[#DC5F30]"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Retry
+            </button>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   const enabledSteps = (style.checkpoints || []).filter((c) => c.is_enabled);

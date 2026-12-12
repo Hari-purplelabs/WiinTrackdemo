@@ -122,6 +122,7 @@ app.include_router(notifications.router)
 app.include_router(settings_router.router)
 app.include_router(exports.router)
 app.include_router(jarvis_router.router)
+app.include_router(jarvis_router.staff_assistant_router)
 app.include_router(workspace_ops.router)
 app.include_router(comms_router.router)
 

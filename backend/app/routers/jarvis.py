@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.config import get_effective_gemini_api_key
 from app.database import SessionLocal, get_db
 from app.models import AppSettings, JarvisMemory, JarvisMessage, JarvisSession, ScheduledMeeting, User
-from app.services.auth import decode_access_token, require_owner
+from app.services.auth import decode_access_token, get_current_user, require_owner
 from app.services.escalation_engine import record_notification
 from app.services.jarvis_engine import (
     DEFAULT_JARVIS_VOICE,
@@ -28,7 +28,9 @@ from app.services.jarvis_engine import (
     build_live_jarvis_config,
     build_meeting_ics,
     chat_with_jarvis,
+    chat_with_staff_assistant,
     compute_jarvis_radar,
+    compute_staff_assistant_summary,
     execute_jarvis_action,
     execute_live_tool_call,
     serialize_jarvis_message,
@@ -37,6 +39,7 @@ from app.services.jarvis_engine import (
 )
 
 router = APIRouter(prefix="/api/jarvis", tags=["jarvis"])
+staff_assistant_router = APIRouter(prefix="/api/assistant", tags=["assistant"])
 
 
 class JarvisChatRequest(BaseModel):
@@ -727,3 +730,135 @@ async def jarvis_live_voice_ws(websocket: WebSocket):
             await websocket.close(code=1011)
         except Exception:
             pass
+
+
+# =============================================================================
+# STAFF & MERCHANDISER TEXT-ONLY WIINTRACK ASSISTANT (/api/assistant/*)
+# Strictly scoped to the signed-in user's assigned styles & deadlines.
+# ZERO Voice / TTS / Live Call endpoints. ZERO CEO revenue or executive actions.
+# =============================================================================
+
+
+@staff_assistant_router.get("/summary")
+def staff_assistant_summary(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Lightweight scoped stats for the Staff / Merchandiser Text-Only Assistant."""
+    return compute_staff_assistant_summary(db, current_user)
+
+
+@staff_assistant_router.get("/sessions")
+def list_staff_assistant_sessions(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _prune_expired_jarvis_sessions(db, current_user.id)
+    sessions = (
+        db.query(JarvisSession)
+        .options(selectinload(JarvisSession.messages))
+        .filter(JarvisSession.owner_id == current_user.id)
+        .order_by(JarvisSession.updated_at.desc())
+        .limit(40)
+        .all()
+    )
+    cfg = db.query(AppSettings).first()
+    retention_days = 30
+    if cfg:
+        try:
+            retention_days = int(json.loads(cfg.integrations_json or "{}").get("jarvis_retention_days", 30))
+        except Exception:
+            retention_days = 30
+    return {
+        "retention_days": retention_days,
+        "sessions": [
+            {
+                "id": s.id,
+                "title": s.title,
+                "model_used": s.model_used,
+                "message_count": len(s.messages),
+                "preview": (s.messages[-1].content[:90] + "…" if len(s.messages[-1].content) > 90 else s.messages[-1].content)
+                if s.messages
+                else "",
+                "created_at": s.created_at.isoformat() if s.created_at else None,
+                "updated_at": s.updated_at.isoformat() if s.updated_at else None,
+            }
+            for s in sessions
+        ],
+    }
+
+
+@staff_assistant_router.post("/sessions/{session_id}/close")
+def close_and_name_staff_assistant_session(
+    session_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    s = (
+        db.query(JarvisSession)
+        .options(selectinload(JarvisSession.messages))
+        .filter(JarvisSession.id == session_id, JarvisSession.owner_id == current_user.id)
+        .first()
+    )
+    if not s:
+        raise HTTPException(status_code=404, detail="Assistant session not found")
+    s.title = _derive_session_title(s)
+    s.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(s)
+    return {
+        "id": s.id,
+        "title": s.title,
+        "message_count": len(s.messages),
+        "updated_at": s.updated_at.isoformat() if s.updated_at else None,
+    }
+
+
+@staff_assistant_router.get("/sessions/{session_id}")
+def get_staff_assistant_session(
+    session_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    s = (
+        db.query(JarvisSession)
+        .options(selectinload(JarvisSession.messages))
+        .filter(JarvisSession.id == session_id, JarvisSession.owner_id == current_user.id)
+        .first()
+    )
+    if not s:
+        raise HTTPException(status_code=404, detail="Assistant session not found")
+    return {
+        "id": s.id,
+        "title": s.title,
+        "model_used": s.model_used,
+        "messages": [serialize_jarvis_message(m) for m in s.messages],
+    }
+
+
+@staff_assistant_router.delete("/sessions/{session_id}")
+def delete_staff_assistant_session(
+    session_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    s = (
+        db.query(JarvisSession)
+        .filter(JarvisSession.id == session_id, JarvisSession.owner_id == current_user.id)
+        .first()
+    )
+    if not s:
+        raise HTTPException(status_code=404, detail="Assistant session not found")
+    db.delete(s)
+    db.commit()
+    return {"deleted": True, "id": session_id}
+
+
+@staff_assistant_router.post("/chat")
+def staff_assistant_chat(
+    payload: JarvisChatRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Text-only AI assistant strictly grounded in the signed-in staff member's assigned styles."""
+    return chat_with_staff_assistant(db, current_user, payload.message, session_id=payload.session_id)

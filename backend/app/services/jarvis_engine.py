@@ -2213,6 +2213,275 @@ def serialize_jarvis_message(msg: JarvisMessage) -> Dict[str, Any]:
     }
 
 
+# ===========================================================================
+# STAFF & MANAGER TEXT-ONLY WIINTRACK ASSISTANT (Strictly Role-Scoped RBAC!)
+# ===========================================================================
+
+def _load_scoped_styles_for_staff(db: Session, user: User) -> List[Style]:
+    users_all = db.query(User).all()
+    q = (
+        db.query(Style)
+        .options(
+            selectinload(Style.po),
+            selectinload(Style.checkpoints).selectinload(Checkpoint.colorways),
+            selectinload(Style.checkpoints).selectinload(Checkpoint.comments),
+        )
+        .filter(Style.status == "active", Style.deleted_at.is_(None))
+    )
+    now = _utcnow()
+    if user.role == "merchandiser":
+        covered = [
+            u.id
+            for u in users_all
+            if u.on_leave_until
+            and (u.on_leave_until if u.on_leave_until.tzinfo else u.on_leave_until.replace(tzinfo=timezone.utc)) > now
+            and u.cover_user_id == user.id
+        ]
+        target_ids = list({user.id, *covered})
+        q = q.filter(
+            (Style.assigned_merchandiser_id.in_(target_ids))
+            | (
+                Style.assigned_merchandiser_id.is_(None)
+                & Style.po.has(PurchaseOrder.assigned_merchandiser_id.in_(target_ids))
+            )
+        )
+    elif user.role == "manager":
+        sub_ids = [u.id for u in users_all if u.manager_id == user.id]
+        if sub_ids:
+            q = q.filter(
+                (Style.assigned_manager_id == user.id)
+                | (Style.assigned_merchandiser_id.in_(sub_ids))
+                | (
+                    Style.assigned_manager_id.is_(None)
+                    & Style.po.has(PurchaseOrder.assigned_manager_id == user.id)
+                )
+            )
+        else:
+            q = q.filter(
+                (Style.assigned_manager_id == user.id)
+                | (
+                    Style.assigned_manager_id.is_(None)
+                    & Style.po.has(PurchaseOrder.assigned_manager_id == user.id)
+                )
+            )
+    return [st for st in q.all() if st.po and st.po.deleted_at is None]
+
+
+def compute_staff_assistant_summary(db: Session, user: User) -> Dict[str, Any]:
+    """Fast zero-token snapshot of ONLY this staff/manager's assigned styles & overdue/waiting milestones."""
+    styles = _load_scoped_styles_for_staff(db, user)
+    now = _utcnow()
+    overdue_count = 0
+    waiting_count = 0
+    due_soon_count = 0
+    for st in styles:
+        for cp in st.checkpoints:
+            if not cp.is_enabled or cp.stage_key == "po_received" or cp.status in ("approved", "not_applicable"):
+                continue
+            if cp.clock_mode == "external" or cp.status == "waiting_external":
+                waiting_count += 1
+            elif cp.target_date:
+                td = parse_target_datetime(cp.target_date)
+                if td and td < now:
+                    overdue_count += 1
+                elif td and (td - now).total_seconds() <= 48 * 3600:
+                    due_soon_count += 1
+    return {
+        "role": user.role,
+        "user_name": user.name,
+        "assigned_styles": len(styles),
+        "overdue_steps": overdue_count,
+        "due_soon_steps": due_soon_count,
+        "waiting_external": waiting_count,
+        "gemini_ready": bool(get_effective_gemini_api_key()),
+    }
+
+
+def _build_staff_context_packet(db: Session, user: User) -> Tuple[str, List[Dict[str, Any]]]:
+    """Builds a compact, strictly scoped text context packet of ONLY this user's styles & vendors (NO company INR revenue!)."""
+    styles = _load_scoped_styles_for_staff(db, user)
+    vendors = {v.id: v for v in db.query(Vendor).all()}
+    now = _utcnow()
+    lines: List[str] = []
+    refs: List[Dict[str, Any]] = []
+
+    for st in styles[:30]:
+        po = st.po
+        refs.append({"kind": "style", "id": st.id, "label": f"{po.buyer_name} · {st.style_name[:34]}"})
+        overdue_labels: List[str] = []
+        active_labels: List[str] = []
+        waiting_labels: List[str] = []
+        shades: List[str] = []
+        vendor_contacts: List[str] = []
+
+        for cp in sorted(st.checkpoints, key=lambda c: c.sort_order):
+            if not cp.is_enabled or cp.stage_key == "po_received" or cp.status in ("approved", "not_applicable"):
+                continue
+            dstr = str(cp.target_date)[:10] if cp.target_date else "no date"
+            if cp.vendor_id and cp.vendor_id in vendors:
+                vn = vendors[cp.vendor_id]
+                vendor_contacts.append(f"{cp.stage_label}: {vn.name} ({vn.phone or 'no phone'})")
+            for cw in cp.colorways or []:
+                shades.append(f"{cw.color_name} ({cw.pantone_code or ''}) [{cw.status}]")
+            if cp.clock_mode == "external" or cp.status == "waiting_external":
+                waiting_labels.append(f"{cp.stage_label} (sent to {cp.external_party or po.buyer_name}, AWB: {cp.courier_awb or 'none'})")
+            elif cp.target_date:
+                td = parse_target_datetime(cp.target_date)
+                if td and td < now:
+                    lag = int((now - td).total_seconds() // 3600)
+                    overdue_labels.append(f"{cp.stage_label} (due {dstr}, {lag}h late)")
+                else:
+                    active_labels.append(f"{cp.stage_label} (due {dstr})")
+            else:
+                active_labels.append(f"{cp.stage_label} (date not set)")
+
+        lines.append(
+            f"- Style #{st.id}: {st.style_name} ({st.style_code}) | Buyer: {po.buyer_name} | PO: {po.po_number} | "
+            f"Qty: {st.total_pieces} pcs | Ship: {st.shipment_date or po.earliest_shipment_date or 'TBD'} | "
+            f"Fabric: {(st.fabric_description or po.fabric_description or 'TBD')[:120]}\n"
+            f"  Overdue: {', '.join(overdue_labels) or 'None'} | Active: {', '.join(active_labels[:5]) or 'None'} | "
+            f"Waiting Buyer/Lab: {', '.join(waiting_labels) or 'None'}"
+            + (f"\n  Colorways: {', '.join(shades[:6])}" if shades else "")
+            + (f"\n  Vendors: {', '.join(vendor_contacts[:4])}" if vendor_contacts else "")
+            + (f"\n  Packing/Notes: {st.packaging_notes[:120]}" if st.packaging_notes else "")
+        )
+
+    header = (
+        f"Current IST time: {_now_ist().strftime('%Y-%m-%d %H:%M IST')}\n"
+        f"User: {user.name} (Role: {user.role})\n"
+        f"Assigned Active Styles ({len(styles)} total):\n"
+    )
+    return header + ("\n".join(lines) if lines else "No active styles currently assigned."), refs[:8]
+
+
+def chat_with_staff_assistant(
+    db: Session,
+    user: User,
+    message: str,
+    session_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Strictly Text-Only Wiintrack Merchandising Assistant for Staff & Managers.
+    Scoped exclusively to the user's assigned styles, deadlines, tech packs & vendor contacts.
+    Zero access to company-wide INR order book financials, CEO private memories, or Voice APIs.
+    """
+    text_in = (message or "").strip()
+    if not text_in:
+        raise ValueError("Message cannot be empty.")
+
+    sess: Optional[JarvisSession] = None
+    if session_id:
+        sess = (
+            db.query(JarvisSession)
+            .filter(JarvisSession.id == session_id, JarvisSession.owner_id == user.id)
+            .first()
+        )
+    if not sess:
+        short_title = text_in[:52] + ("…" if len(text_in) > 52 else "")
+        sess = JarvisSession(owner_id=user.id, title=short_title, model_used=get_effective_gemini_model())
+        db.add(sess)
+        db.flush()
+
+    user_msg = JarvisMessage(session_id=sess.id, role="user", content=text_in)
+    db.add(user_msg)
+    db.flush()
+
+    context_text, style_refs = _build_staff_context_packet(db, user)
+    api_key = get_effective_gemini_api_key()
+    model_name = get_effective_gemini_model()
+
+    if not api_key:
+        summary = compute_staff_assistant_summary(db, user)
+        reply_text = (
+            f"Hi {user.name.split()[0]}, you currently have **{summary['assigned_styles']} active style(s)**, "
+            f"**{summary['overdue_steps']} overdue step(s)**, **{summary['due_soon_steps']} due within 48h**, and "
+            f"**{summary['waiting_external']} waiting on buyer/lab**.\n\n"
+            "Ask your CEO/Owner to enable the Gemini API key in Settings to unlock full AI guidance & email drafting."
+        )
+        asst_msg = JarvisMessage(
+            session_id=sess.id,
+            role="assistant",
+            content=reply_text,
+            proposed_actions_json="[]",
+            references_json=json.dumps(style_refs[:5]),
+            tools_used_json=json.dumps(["staff_scope_summary"]),
+        )
+        db.add(asst_msg)
+        sess.updated_at = _utcnow()
+        db.commit()
+        db.refresh(asst_msg)
+        return _serialize_chat_turn(sess, asst_msg, model_name="offline_fallback")
+
+    from google import genai  # type: ignore
+
+    client = genai.Client(api_key=api_key)
+    sys_inst = (
+        "You are Wiintrack Assistant, a concise, helpful garment merchandising assistant for Wiintrack Exports (Tiruppur).\n"
+        f"You are assisting {user.name} ({user.role}).\n"
+        "STRICT RULES:\n"
+        "1. ONLY answer questions about Wiintrack Exports merchandising work — the user's assigned styles, checkpoints, "
+        "deadlines, fabrics, Pantone colorways, buyer follow-up email drafts, and Tiruppur vendor follow-ups.\n"
+        "2. Politely refuse non-business general questions or requests for company-wide revenue / other teams' confidential data.\n"
+        "3. Keep answers crisp, actionable, bulleted, and directly grounded in the LIVE SCOPED DATA below.\n\n"
+        f"LIVE SCOPED DATA:\n{context_text}"
+    )
+
+    prev_id: Optional[str] = (sess.last_interaction_id or "").strip() or None
+    kwargs: Dict[str, Any] = {
+        "model": model_name,
+        "system_instruction": sys_inst,
+        "input": text_in,
+        "store": True,
+    }
+    if prev_id:
+        kwargs["previous_interaction_id"] = prev_id
+
+    try:
+        try:
+            interaction = client.interactions.create(**kwargs)
+        except Exception:
+            if "previous_interaction_id" in kwargs:
+                kwargs.pop("previous_interaction_id", None)
+                interaction = client.interactions.create(**kwargs)
+            else:
+                raise
+        reply_text = (getattr(interaction, "output_text", None) or "").strip() or "How can I help with your styles today?"
+        sess.last_interaction_id = getattr(interaction, "id", "") or ""
+        sess.model_used = model_name
+    except Exception as exc:
+        summary = compute_staff_assistant_summary(db, user)
+        reply_text = (
+            f"I couldn't reach the AI model right now ({type(exc).__name__}), but here is your live scoped status:\n\n"
+            f"- **Assigned active styles:** {summary['assigned_styles']}\n"
+            f"- **Overdue steps:** {summary['overdue_steps']}\n"
+            f"- **Due within 48h:** {summary['due_soon_steps']}\n"
+            f"- **Waiting on buyer/lab:** {summary['waiting_external']}\n\n"
+            "Click any style chip below to open its full timeline & tech pack."
+        )
+        model_name = "offline_fallback"
+        sess.model_used = model_name
+    sess.updated_at = _utcnow()
+
+    # Keep only referenced styles mentioned in reply (or top 4)
+    low_reply = reply_text.lower()
+    matched_refs = [r for r in style_refs if r["label"].split("·")[-1].strip().lower()[:10] in low_reply]
+    if not matched_refs:
+        matched_refs = style_refs[:4]
+
+    asst_msg = JarvisMessage(
+        session_id=sess.id,
+        role="assistant",
+        content=reply_text,
+        proposed_actions_json="[]",
+        references_json=json.dumps(matched_refs[:6]),
+        tools_used_json=json.dumps(["staff_scoped_live_data"]),
+    )
+    db.add(asst_msg)
+    db.commit()
+    db.refresh(asst_msg)
+    return _serialize_chat_turn(sess, asst_msg, model_name=model_name)
+
+
 # ---------------------------------------------------------------------------
 # HUMAN STUDIO VOICE (GEMINI 3.8 FLASH TTS + GEMINI 3.8 LIVE REAL-TIME VOICE)
 # ---------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowRight,
@@ -113,6 +113,9 @@ export default function StaffWorkspaceView({
 }: Props) {
   const { totalUnread: commsUnread } = useComms();
   const [data, setData] = useState<StaffWorkspaceData | null>(null);
+  const [loadingStaff, setLoadingStaff] = useState(true);
+  const [loadErr, setLoadErr] = useState("");
+  const reqSeqRef = useRef(0);
   const [subTab, setSubTab] = useState<"tasks" | "orders" | "comms" | "waiting" | "alerts" | "record">("tasks");
   const [handovers, setHandovers] = useState<MerchandiserHandoverItem[]>([]);
   const [openClassroom, setOpenClassroom] = useState<MerchandiserHandoverItem | null>(null);
@@ -137,17 +140,33 @@ export default function StaffWorkspaceView({
   const [postingCommentId, setPostingCommentId] = useState<number | null>(null);
 
   const load = useCallback(async () => {
-    const [res, hoRes, qtRes] = await Promise.all([
-      api.getStaffWorkspace(selectedStaffId),
-      api.listHandovers().catch(() => ({ handovers: [] as MerchandiserHandoverItem[] })),
-      api.listQuickTasks(selectedStaffId, false).catch(() => ({ tasks: [] as CeoQuickTaskItem[] })),
-    ]);
-    setData(res);
-    setHandovers((hoRes.handovers || []).filter((h) => h.to_user_id === selectedStaffId));
-    setQuickTasks((qtRes.tasks || []).filter((t) => t.status !== "done"));
+    const seq = ++reqSeqRef.current;
+    setLoadingStaff(true);
+    setLoadErr("");
+    try {
+      const [res, hoRes, qtRes] = await Promise.all([
+        api.getStaffWorkspace(selectedStaffId),
+        api.listHandovers().catch(() => ({ handovers: [] as MerchandiserHandoverItem[] })),
+        api.listQuickTasks(selectedStaffId, false).catch(() => ({ tasks: [] as CeoQuickTaskItem[] })),
+      ]);
+      if (seq !== reqSeqRef.current) return;
+      setData(res);
+      setHandovers((hoRes.handovers || []).filter((h) => h.to_user_id === selectedStaffId));
+      setQuickTasks((qtRes.tasks || []).filter((t) => t.status !== "done"));
+    } catch (e) {
+      if (seq !== reqSeqRef.current) return;
+      setLoadErr(String(e).replace(/^ApiError:\s*|^Error:\s*/i, "").trim() || "Could not load staff workspace.");
+    } finally {
+      if (seq === reqSeqRef.current) setLoadingStaff(false);
+    }
   }, [selectedStaffId]);
 
   useEffect(() => {
+    // Clear previous staff member's numbers immediately so switching staff NEVER flashes stale/zero figures!
+    setData(null);
+    setHandovers([]);
+    setQuickTasks([]);
+    setBuyerFilter("All");
     load();
     setOfflineQueue(getOfflineQueue());
   }, [load]);
@@ -195,6 +214,8 @@ export default function StaffWorkspaceView({
   }, [flushOfflineQueue]);
 
   const staffUsers = users.filter((u) => u.active && u.role !== "owner");
+  const selectedUserObj = users.find((u) => u.id === selectedStaffId) || null;
+  const isInitialLoading = loadingStaff && !data;
   const unreadAlerts = (data?.my_alerts || []).filter((a) => !a.acknowledged_at).length;
   const planningTasks = data?.planning_tasks || [];
   const myBuyersPos = data?.my_buyers_pos || [];
@@ -647,7 +668,7 @@ export default function StaffWorkspaceView({
               <Smartphone className="h-3 w-3" /> Floor Merchandiser App
             </span>
             <h1 className="mt-3 font-serif text-[32px] font-normal leading-tight tracking-[-0.02em] text-white">
-              {data?.user?.name || "Staff Workspace"}
+              {data?.user?.name || selectedUserObj?.name || "Staff Workspace"}
             </h1>
             <p className="mt-1 max-w-md text-xs leading-relaxed text-white/65">
               Unlocked parallel sampling &amp; fabric steps. Proof photos auto-queue safely offline inside dyeing &amp; knitting units.
@@ -688,21 +709,39 @@ export default function StaffWorkspaceView({
           {[
             {
               label: "Assigned POs",
-              val: myBuyersPos.length,
+              val: isInitialLoading ? "—" : myBuyersPos.length,
               tone: "text-white",
             },
             {
               label: "Overdue",
-              val: data?.behind_tasks.length ?? 0,
-              tone: (data?.behind_tasks.length ?? 0) > 0 ? "text-[#F4B4B0]" : "text-[#B6D7C1]",
+              val: isInitialLoading ? "—" : data?.behind_tasks.length ?? 0,
+              tone: isInitialLoading
+                ? "text-white/60"
+                : (data?.behind_tasks.length ?? 0) > 0
+                  ? "text-[#F4B4B0]"
+                  : "text-[#B6D7C1]",
             },
-            { label: "Active", val: (data?.active_tasks.length ?? 0) + planningTasks.length, tone: "text-white" },
-            { label: "Waiting", val: data?.waiting_tasks.length ?? 0, tone: "text-[#F2D399]" },
-            { label: "On-Time", val: `${data?.user?.on_time_rate_pct ?? 100}%`, tone: "text-[#F7B99D]" },
+            {
+              label: "Active",
+              val: isInitialLoading ? "—" : (data?.active_tasks.length ?? 0) + planningTasks.length,
+              tone: "text-white",
+            },
+            {
+              label: "Waiting",
+              val: isInitialLoading ? "—" : data?.waiting_tasks.length ?? 0,
+              tone: "text-[#F2D399]",
+            },
+            {
+              label: "On-Time",
+              val: isInitialLoading ? "—" : `${data?.user?.on_time_rate_pct ?? 100}%`,
+              tone: "text-[#F7B99D]",
+            },
           ].map((stat) => (
             <div key={stat.label} className="rounded-2xl border border-white/10 bg-white/[0.07] px-3 py-2.5 backdrop-blur-md">
               <div className="text-[10px] font-medium text-white/55">{stat.label}</div>
-              <div className={`mt-1 text-lg font-bold leading-none tabular-nums ${stat.tone}`}>{stat.val}</div>
+              <div className={`mt-1 text-lg font-bold leading-none tabular-nums ${stat.tone} ${isInitialLoading ? "animate-pulse" : ""}`}>
+                {stat.val}
+              </div>
             </div>
           ))}
         </div>
@@ -799,7 +838,7 @@ export default function StaffWorkspaceView({
               : "text-[#64615B] hover:text-[#161514]"
           }`}
         >
-          My Tasks ({totalActionTasks})
+          My Tasks ({isInitialLoading ? "…" : totalActionTasks})
         </button>
         <button
           type="button"
@@ -811,7 +850,7 @@ export default function StaffWorkspaceView({
           }`}
         >
           <BookOpen className="h-3.5 w-3.5" />
-          My Buyers &amp; POs ({myBuyersPos.length})
+          My Buyers &amp; POs ({isInitialLoading ? "…" : myBuyersPos.length})
         </button>
         <button
           type="button"
@@ -835,7 +874,7 @@ export default function StaffWorkspaceView({
           }`}
         >
           <Clock className="h-3.5 w-3.5" />
-          Waiting on Buyer ({data?.waiting_tasks.length ?? 0})
+          Waiting on Buyer ({isInitialLoading ? "…" : data?.waiting_tasks.length ?? 0})
         </button>
         <button
           type="button"
@@ -860,6 +899,43 @@ export default function StaffWorkspaceView({
           My Record
         </button>
       </div>
+
+      {/* Smooth Frosted-Glass Loading Skeleton while switching/fetching staff data (never flashes 0s!) */}
+      {isInitialLoading && subTab !== "comms" && subTab !== "waiting" && (
+        <div className="space-y-3">
+          <div className="wt-card flex items-center gap-3 p-5">
+            <RefreshCw className="h-4 w-4 animate-spin text-[#DC5F30]" />
+            <div className="text-xs font-semibold text-[#5B5852]">
+              Loading {selectedUserObj?.name || "merchandiser"}&apos;s tasks, POs &amp; deadlines…
+            </div>
+          </div>
+          {[1, 2].map((k) => (
+            <div key={k} className="wt-card animate-pulse space-y-3 p-5">
+              <div className="flex items-center gap-3">
+                <div className="h-12 w-12 rounded-xl bg-[#EAE5DC]" />
+                <div className="flex-1 space-y-2">
+                  <div className="h-3 w-28 rounded-full bg-[#EAE5DC]" />
+                  <div className="h-4 w-56 rounded-lg bg-[#E4DFD4]" />
+                </div>
+              </div>
+              <div className="h-2.5 w-full rounded-full bg-[#EFECE5]" />
+            </div>
+          ))}
+        </div>
+      )}
+
+      {loadErr && !isInitialLoading && (
+        <div className="wt-card flex flex-wrap items-center justify-between gap-3 border border-[#E8C8C5] p-4 text-xs text-[#9E4742]">
+          <span>{loadErr}</span>
+          <button
+            type="button"
+            onClick={load}
+            className="rounded-lg bg-[#161514] px-3 py-1.5 font-semibold text-white hover:bg-[#DC5F30]"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* NEW: MY BUYERS, POs & TECH PACK SPECS SECTION FOR MERCHANDISERS */}
       {subTab === "orders" && data && (

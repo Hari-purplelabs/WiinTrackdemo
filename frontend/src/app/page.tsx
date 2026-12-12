@@ -171,6 +171,10 @@ export default function HomePage() {
   );
 
   const [selectedStaffId, setSelectedStaffId] = useState<number>(7);
+  const selectedStaffIdRef = useRef<number>(7);
+  useEffect(() => {
+    selectedStaffIdRef.current = selectedStaffId;
+  }, [selectedStaffId]);
   const [sortBy, setSortBy] = useState("priority");
   const [stylesPage, setStylesPage] = useState(1);
   const [stylesTotal, setStylesTotal] = useState(0);
@@ -237,9 +241,10 @@ export default function HomePage() {
     if (!authUser) return;
     setLoading(true);
     try {
+      const isMerch = authUser.role === "merchandiser";
       const [stRes, anRes, poRes, tmRes, vnRes, cfgRes] = await Promise.all([
         api.listStyles({ sort_by: sortBy, status: "active", page: stylesPage, page_size: 100 }),
-        api.getAnalytics(),
+        isMerch ? Promise.resolve(null) : api.getAnalytics(),
         authUser.role === "owner" ? api.listOrders("pending_verification") : Promise.resolve({ orders: [] }),
         api.listTeam(),
         api.listVendors("All", "", "distance", "asc"),
@@ -263,7 +268,7 @@ export default function HomePage() {
         setSelectedStaffId(authUser.id);
       } else {
         const merchList = tmRes.users.filter((u) => u.role === "merchandiser");
-        if (merchList.length > 0 && !merchList.some((u) => u.id === selectedStaffId)) {
+        if (merchList.length > 0 && !merchList.some((u) => u.id === selectedStaffIdRef.current)) {
           const preferred = merchList.find((u) => u.name.includes("Ravi")) || merchList[0];
           if (preferred) setSelectedStaffId(preferred.id);
         }
@@ -273,7 +278,7 @@ export default function HomePage() {
     } finally {
       setLoading(false);
     }
-  }, [authUser, sortBy, stylesPage, selectedStaffId]);
+  }, [authUser, sortBy, stylesPage]);
 
   useEffect(() => {
     if (authUser) loadAll();
@@ -1234,20 +1239,19 @@ export default function HomePage() {
         </nav>
       )}
 
-      {/* CEO-Only Jarvis Executive AI Chief of Staff */}
-      {isOwner && workspaceMode === "owner" && (
-        <JarvisDrawer
-          ownerName={authUser.name}
-          hasBottomFloatingBar={Boolean(selectedStyleId)}
-          onOpenStyle={openStyle}
-          onOpenBuyer={openBuyerPo}
-          onOpenVendor={openVendor}
-          onOpenPerson={(uid) => openPerson(uid)}
-          onStartInAppCall={startInAppCall}
-          onOpenInAppChat={openInAppChat}
-          onRefreshParent={loadAll}
-        />
-      )}
+      {/* AI Assistant: CEO gets full Jarvis (Voice + Actions + Radar); Managers & Staff get Text-Only Wiintrack Assistant */}
+      <JarvisDrawer
+        mode={isOwner && workspaceMode === "owner" ? "ceo" : "staff"}
+        ownerName={authUser.name}
+        hasBottomFloatingBar={Boolean(selectedStyleId)}
+        onOpenStyle={openStyle}
+        onOpenBuyer={openBuyerPo}
+        onOpenVendor={openVendor}
+        onOpenPerson={(uid) => openPerson(uid)}
+        onStartInAppCall={startInAppCall}
+        onOpenInAppChat={openInAppChat}
+        onRefreshParent={loadAll}
+      />
     </div>
     </CommsProvider>
   );

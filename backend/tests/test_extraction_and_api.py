@@ -868,6 +868,63 @@ def test_workspace_ops_and_jarvis_controls():
         )
         assert j_task.status_code == 200 and j_task.json()["ok"] is True
 
+        # 6b. Chat-tagged Style Read Access + Staff/Manager Text-Only Assistant RBAC
+        all_active = client.get("/api/styles?status=active&page_size=100", headers=owner_h).json()["styles"]
+        kavitha_styles = [s for s in all_active if s["assigned_merchandiser_id"] == kavitha["id"]]
+        assert len(kavitha_styles) >= 2
+        tagged_st = kavitha_styles[0]
+        untagged_st = kavitha_styles[1]
+        # Before tagging, Ravi gets 403 on both of Kavitha's styles
+        assert client.get(f"/api/styles/{tagged_st['id']}", headers=ravi_h).status_code == 403
+        assert client.get(f"/api/styles/{untagged_st['id']}", headers=ravi_h).status_code == 403
+        # Owner DMs Ravi and tags `tagged_st` asking "Report on this"
+        dm_ch = client.post("/api/comms/dm", json={"target_user_id": ravi["id"]}, headers=owner_h).json()
+        send_res = client.post(
+            f"/api/comms/channels/{dm_ch['id']}/messages",
+            json={"body": "Report on this", "linked_style_id": tagged_st["id"]},
+            headers=owner_h,
+        )
+        assert send_res.status_code == 200
+        # Now Ravi CAN open the tagged style (200 OK!) while untagged style remains 403!
+        opened = client.get(f"/api/styles/{tagged_st['id']}", headers=ravi_h)
+        assert opened.status_code == 200 and opened.json()["id"] == tagged_st["id"]
+        assert client.get(f"/api/styles/{untagged_st['id']}", headers=ravi_h).status_code == 403
+
+        # Staff & Manager Text-Only Assistant (/api/assistant/*) works cleanly while CEO Voice/Jarvis remains 403!
+        # (Note: step 4 above handed Ravi's styles over to Kavitha, so Kavitha has >=2 active styles!)
+        kavitha_sum = client.get("/api/assistant/summary", headers=kavitha_h)
+        assert kavitha_sum.status_code == 200
+        assert kavitha_sum.json()["role"] == "merchandiser"
+        assert kavitha_sum.json()["assigned_styles"] >= 2
+        ravi_sum = client.get("/api/assistant/summary", headers=ravi_h)
+        assert ravi_sum.status_code == 200 and ravi_sum.json()["role"] == "merchandiser"
+        priya_sum = client.get("/api/assistant/summary", headers=priya_h)
+        assert priya_sum.status_code == 200 and priya_sum.json()["role"] == "manager"
+
+        kav_chat = client.post(
+            "/api/assistant/chat",
+            json={"message": "What are my urgent overdue steps?"},
+            headers=kavitha_h,
+        )
+        assert kav_chat.status_code == 200, kav_chat.text
+        chat_data = kav_chat.json()
+        assert chat_data["session_id"] > 0
+        assert chat_data["message"]["role"] == "assistant"
+        assert len(chat_data["message"]["content"]) > 10
+        assert chat_data["message"]["proposed_actions"] == []
+
+        kav_sessions = client.get("/api/assistant/sessions", headers=kavitha_h)
+        assert kav_sessions.status_code == 200
+        assert any(s["id"] == chat_data["session_id"] for s in kav_sessions.json()["sessions"])
+        assert client.post(f"/api/assistant/sessions/{chat_data['session_id']}/close", headers=kavitha_h).status_code == 200
+        assert client.get(f"/api/assistant/sessions/{chat_data['session_id']}", headers=kavitha_h).status_code == 200
+        assert client.delete(f"/api/assistant/sessions/{chat_data['session_id']}", headers=kavitha_h).status_code == 200
+
+        # CEO Voice TTS & CEO Jarvis remain strictly 403 Forbidden for staff & managers!
+        assert client.post("/api/jarvis/speak", json={"text": "hello"}, headers=ravi_h).status_code == 403
+        assert client.post("/api/jarvis/speak", json={"text": "hello"}, headers=priya_h).status_code == 403
+        assert client.post("/api/jarvis/chat", json={"message": "hello"}, headers=ravi_h).status_code == 403
+
         # 7. Clear Demo Data (RBAC + Safety Phrase + Preserves Team & Vendors!)
         assert client.post(
             "/api/ops/clear-demo-data",
