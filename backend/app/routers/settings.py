@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
 from app.config import (
@@ -14,9 +14,11 @@ from app.config import (
 from app.database import get_db
 from app.models import AppSettings, User
 from app.schemas import GeminiTestRequest, ImapTestRequest, SettingsUpdateRequest
+from app.services.ai_provider import provider_catalog
 from app.services.auth import get_current_user, require_owner
 from app.services.email_watcher import poll_inbox_once, test_imap_connection
 from app.services.scheduler import scheduler
+from app.services.storage import save_checkpoint_photo
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -46,6 +48,10 @@ def _serialize_settings(cfg: AppSettings):
         safe_integ["style_risk_row_tints"] = False
     if "monthly_capacity_pcs" not in safe_integ:
         safe_integ["monthly_capacity_pcs"] = 500000
+    if "jarvis_retention_days" not in safe_integ:
+        safe_integ["jarvis_retention_days"] = 30
+    if "ai_provider" not in safe_integ:
+        safe_integ["ai_provider"] = "gemini"
 
     return {
         "company_name": cfg.company_name,
@@ -73,6 +79,7 @@ def _serialize_settings(cfg: AppSettings):
         ),
         "integrations": safe_integ,
         "gemini_models": SUPPORTED_GEMINI_MODELS,
+        "ai_providers": provider_catalog(),
         "scheduler": scheduler.status(),
     }
 
@@ -129,6 +136,24 @@ def update_settings(
     db.commit()
     db.refresh(cfg)
     return _serialize_settings(cfg)
+
+
+@router.post("/wallpaper")
+async def upload_theme_wallpaper(
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_owner),
+):
+    """Uploads a custom CEO workspace wallpaper image to Cloudflare R2 / persistent media."""
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty file")
+    if len(data) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Wallpaper image must be 10 MB or smaller")
+    ctype = (file.content_type or "image/jpeg").lower()
+    if not ctype.startswith("image/"):
+        raise HTTPException(status_code=422, detail="Please upload an image file (JPG, PNG, or WebP)")
+    _, public_url = save_checkpoint_photo(data, f"wallpaper_{file.filename or 'backdrop.jpg'}", ctype)
+    return {"url": public_url, "filename": file.filename or "wallpaper"}
 
 
 @router.post("/test-gemini")

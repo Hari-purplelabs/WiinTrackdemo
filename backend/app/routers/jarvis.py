@@ -9,7 +9,7 @@ import asyncio
 import base64
 import json
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_effective_gemini_api_key
 from app.database import SessionLocal, get_db
-from app.models import JarvisMemory, JarvisMessage, JarvisSession, ScheduledMeeting, User
+from app.models import AppSettings, JarvisMemory, JarvisMessage, JarvisSession, ScheduledMeeting, User
 from app.services.auth import decode_access_token, require_owner
 from app.services.escalation_engine import record_notification
 from app.services.jarvis_engine import (
@@ -70,28 +70,113 @@ def jarvis_radar(
     return compute_jarvis_radar(db, current_user.id)
 
 
+def _prune_expired_jarvis_sessions(db: Session, owner_id: int) -> int:
+    """Prunes old Jarvis chat transcripts past jarvis_retention_days while keeping Executive Memory permanent."""
+    cfg = db.query(AppSettings).first()
+    retention_days = 30
+    if cfg:
+        try:
+            integ = json.loads(cfg.integrations_json or "{}")
+            retention_days = int(integ.get("jarvis_retention_days", 30))
+        except Exception:
+            retention_days = 30
+    if retention_days <= 0:
+        return 0
+    cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+    old = (
+        db.query(JarvisSession)
+        .filter(JarvisSession.owner_id == owner_id, JarvisSession.updated_at < cutoff)
+        .all()
+    )
+    removed = 0
+    for sess in old:
+        db.delete(sess)
+        removed += 1
+    if removed:
+        db.commit()
+    return removed
+
+
+def _derive_session_title(session: JarvisSession) -> str:
+    """Generates a clean concise title from the first CEO message when closing/archiving a session."""
+    if session.title and session.title not in ("Executive Brief", "New Session", "Live Voice Call"):
+        return session.title
+    first_user = next((m for m in session.messages if m.role == "user" and (m.content or "").strip()), None)
+    if not first_user:
+        return f"Session · {datetime.now(timezone.utc).strftime('%d %b')}"
+    raw = " ".join(first_user.content.strip().split())
+    for prefix in ("hey jarvis", "jarvis,", "jarvis ", "please ", "can you ", "tell me ", "give me "):
+        if raw.lower().startswith(prefix):
+            raw = raw[len(prefix):].strip()
+    if len(raw) > 52:
+        raw = raw[:49].rsplit(" ", 1)[0].rstrip(".,;:") + "…"
+    return (raw[0].upper() + raw[1:]) if raw else "Executive Session"
+
+
 @router.get("/sessions")
 def list_jarvis_sessions(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_owner),
 ):
+    _prune_expired_jarvis_sessions(db, current_user.id)
     sessions = (
         db.query(JarvisSession)
+        .options(selectinload(JarvisSession.messages))
         .filter(JarvisSession.owner_id == current_user.id)
         .order_by(JarvisSession.updated_at.desc())
-        .limit(20)
+        .limit(40)
         .all()
     )
+    cfg = db.query(AppSettings).first()
+    retention_days = 30
+    if cfg:
+        try:
+            retention_days = int(json.loads(cfg.integrations_json or "{}").get("jarvis_retention_days", 30))
+        except Exception:
+            retention_days = 30
     return {
+        "retention_days": retention_days,
         "sessions": [
             {
                 "id": s.id,
                 "title": s.title,
                 "model_used": s.model_used,
+                "message_count": len(s.messages),
+                "preview": (s.messages[-1].content[:90] + "…" if len(s.messages[-1].content) > 90 else s.messages[-1].content)
+                if s.messages
+                else "",
+                "created_at": s.created_at.isoformat() if s.created_at else None,
                 "updated_at": s.updated_at.isoformat() if s.updated_at else None,
             }
             for s in sessions
-        ]
+        ],
+    }
+
+
+@router.post("/sessions/{session_id}/close")
+def close_and_name_jarvis_session(
+    session_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_owner),
+):
+    """Cleanly finalizes & auto-names the active session when the CEO taps New Session."""
+    s = (
+        db.query(JarvisSession)
+        .options(selectinload(JarvisSession.messages))
+        .filter(JarvisSession.id == session_id, JarvisSession.owner_id == current_user.id)
+        .first()
+    )
+    if not s:
+        raise HTTPException(status_code=404, detail="Jarvis session not found")
+    s.title = _derive_session_title(s)
+    s.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(s)
+    return {
+        "id": s.id,
+        "title": s.title,
+        "message_count": len(s.messages),
+        "updated_at": s.updated_at.isoformat() if s.updated_at else None,
     }
 
 

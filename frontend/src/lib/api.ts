@@ -8,6 +8,10 @@ import type {
   CheckpointCommentItem,
   CheckpointItem,
   ColorwayItem,
+  CommsBootstrapData,
+  CommsCallItem,
+  CommsChannel,
+  CommsMessage,
   CourierDispatchMatch,
   EntityNoteItem,
   EntityNotesBundle,
@@ -490,9 +494,14 @@ export const api = {
 
   // Jarvis CEO-Only Executive Assistant
   getJarvisRadar: () => req<JarvisRadarData>("/api/jarvis/radar"),
-  listJarvisSessions: () => req<{ sessions: JarvisSessionSummary[] }>("/api/jarvis/sessions"),
+  listJarvisSessions: () => req<{ retention_days?: number; sessions: JarvisSessionSummary[] }>("/api/jarvis/sessions"),
   getJarvisSession: (sessionId: number) =>
     req<{ id: number; title: string; model_used: string; messages: JarvisMessageItem[] }>(`/api/jarvis/sessions/${sessionId}`),
+  closeJarvisSession: (sessionId: number) =>
+    req<{ id: number; title: string; message_count: number; updated_at: string | null }>(
+      `/api/jarvis/sessions/${sessionId}/close`,
+      { method: "POST" }
+    ),
   deleteJarvisSession: (sessionId: number) => req<{ deleted: boolean; id: number }>(`/api/jarvis/sessions/${sessionId}`, { method: "DELETE" }),
   jarvisChat: (message: string, sessionId?: number | null) =>
     req<{ session_id: number; session_title: string; model_used: string; message: JarvisMessageItem }>("/api/jarvis/chat", {
@@ -651,4 +660,65 @@ export const api = {
         body: JSON.stringify({ confirm_phrase: confirmPhrase, keep_vendors: keepVendors }),
       }
     ),
+
+  // Adaptive Wallpaper Upload (Cloudflare R2 / Media)
+  uploadWallpaper: (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return req<{ url: string; filename: string }>("/api/settings/wallpaper", {
+      method: "POST",
+      body: fd,
+    });
+  },
+
+  // In-App Team Messaging & Real-Time WebRTC Audio Calls
+  commsBootstrap: () => req<CommsBootstrapData>("/api/comms/bootstrap"),
+  commsOpenDm: (targetUserId: number, linkedStyleId?: number | null) =>
+    req<CommsChannel>("/api/comms/dm", {
+      method: "POST",
+      body: JSON.stringify({ target_user_id: targetUserId, linked_style_id: linkedStyleId || null }),
+    }),
+  commsCreateChannel: (name: string, memberIds: number[], linkedStyleId?: number | null) =>
+    req<CommsChannel>("/api/comms/channels", {
+      method: "POST",
+      body: JSON.stringify({ name, member_ids: memberIds, linked_style_id: linkedStyleId || null }),
+    }),
+  commsListMessages: (channelId: number) =>
+    req<{ channel: CommsChannel; messages: CommsMessage[] }>(`/api/comms/channels/${channelId}/messages`),
+  commsSendMessage: (
+    channelId: number,
+    payload: { body: string; linked_style_id?: number | null; linked_checkpoint_id?: number | null }
+  ) =>
+    req<CommsMessage>(`/api/comms/channels/${channelId}/messages`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  commsUploadAttachment: (channelId: number, file: File, caption = "", linkedStyleId?: number | null) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("caption", caption);
+    if (linkedStyleId) fd.append("linked_style_id", String(linkedStyleId));
+    return req<CommsMessage>(`/api/comms/channels/${channelId}/upload`, {
+      method: "POST",
+      body: fd,
+    });
+  },
+  commsQuickCheckpoint: (
+    channelId: number,
+    payload: { checkpoint_id: number; action: "start" | "mark_sent" | "approve" | "log_reason"; note?: string }
+  ) =>
+    req<{ updated_status: string; message: CommsMessage }>(
+      `/api/comms/channels/${channelId}/quick-checkpoint`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  commsSaveCallNote: (callId: number, notes: string, postToChat = true) =>
+    req<{ saved: boolean; call_id: number; notes: string; message: CommsMessage | null }>(
+      `/api/comms/calls/${callId}/note`,
+      { method: "POST", body: JSON.stringify({ notes, post_to_chat: postToChat }) }
+    ),
+  commsWsUrl: (): string => {
+    const token = getAuthToken() || "";
+    const wsBase = API_BASE.replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
+    return `${wsBase}/ws/comms?token=${encodeURIComponent(token)}`;
+  },
 };

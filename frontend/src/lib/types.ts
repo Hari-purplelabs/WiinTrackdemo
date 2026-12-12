@@ -806,7 +806,7 @@ export interface AppSettingsData {
   fx_gbp_inr?: number;
   custom_checkpoints: Array<{ key: string; label: string; supports_rejection_loop: boolean; requires_photo: boolean; default_enabled: boolean }>;
   vendor_categories: string[];
-  integrations: Record<string, string | number | boolean>;
+  integrations: Record<string, unknown>;
   gemini_models?: Array<{ id: string; label: string; description: string }>;
   scheduler?: SchedulerStatus;
 }
@@ -1119,6 +1119,9 @@ export interface JarvisSessionSummary {
   id: number;
   title: string;
   model_used: string;
+  message_count?: number;
+  preview?: string;
+  created_at?: string | null;
   updated_at: string | null;
 }
 
@@ -1259,6 +1262,95 @@ export interface CalendarFeedData {
   today: string;
   year: number;
   orders: CalendarOrderEvent[];
+}
+
+// ---------------------------------------------------------------------------
+// IN-APP TEAM CHAT & REAL-TIME WEBRTC AUDIO CALLING
+// ---------------------------------------------------------------------------
+
+export interface CommsDirectoryUser {
+  id: number;
+  name: string;
+  role: string;
+  phone: string;
+  email: string;
+  online: boolean;
+}
+
+export interface CommsChannel {
+  id: number;
+  kind: "dm" | "group" | "style" | string;
+  name: string;
+  member_ids: number[];
+  peer_user: {
+    id: number;
+    name: string;
+    role: string;
+    phone: string;
+    online: boolean;
+  } | null;
+  linked_style_id: number | null;
+  unread_count: number;
+  last_message: {
+    body: string;
+    sender_name: string;
+    message_type: string;
+    created_at: string | null;
+  } | null;
+  last_message_at: string | null;
+}
+
+export interface CommsMessage {
+  id: number;
+  channel_id: number;
+  sender_id: number;
+  sender_name: string;
+  sender_role: string;
+  body: string;
+  message_type: "text" | "attachment" | "call_event" | "status_action" | string;
+  attachment_url: string;
+  attachment_name: string;
+  linked_style: {
+    id: number;
+    style_name: string;
+    style_code: string;
+    buyer_name: string;
+    po_number: string;
+  } | null;
+  linked_checkpoint: {
+    id: number;
+    stage_key: string;
+    stage_label: string;
+    status: string;
+    target_date: string | null;
+  } | null;
+  meta: Record<string, unknown>;
+  read_by: number[];
+  created_at: string | null;
+}
+
+export interface CommsCallItem {
+  id: number;
+  channel_id: number | null;
+  caller_id: number;
+  caller_name: string;
+  callee_id: number;
+  callee_name: string;
+  linked_style_id: number | null;
+  status: "ringing" | "active" | "ended" | "missed" | "declined" | string;
+  duration_sec: number;
+  notes: string;
+  started_at: string | null;
+  ended_at: string | null;
+}
+
+export interface CommsBootstrapData {
+  me_id: number;
+  online_user_ids: number[];
+  total_unread: number;
+  directory: CommsDirectoryUser[];
+  channels: CommsChannel[];
+  recent_calls: CommsCallItem[];
 }
 
 export interface WaitingExternalItem {
@@ -1417,4 +1509,93 @@ export interface CalendarFeedData {
   today: string;
   year: number;
   orders: CalendarOrderEvent[];
+}
+
+// ---------------------------------------------------------------------------
+// IN-APP TEAM CHAT & REAL-TIME WEBRTC AUDIO CALLING
+// ---------------------------------------------------------------------------
+
+export interface CommsDirectoryUser {
+  id: number;
+  name: string;
+  role: string;
+  phone: string;
+  email: string;
+  online: boolean;
+}
+
+export interface CommsChannel {
+  id: number;
+  kind: "dm" | "group" | "style" | string;
+  name: string;
+  member_ids: number[];
+  peer_user: {
+    id: number;
+    name: string;
+    role: string;
+    phone: string;
+    online: boolean;
+  } | null;
+  linked_style_id: number | null;
+  unread_count: number;
+  last_message: {
+    body: string;
+    sender_name: string;
+    message_type: string;
+    created_at: string | null;
+  } | null;
+  last_message_at: string | null;
+}
+
+export interface CommsMessage {
+  id: number;
+  channel_id: number;
+  sender_id: number;
+  sender_name: string;
+  sender_role: string;
+  body: string;
+  message_type: "text" | "attachment" | "call_event" | "status_action" | string;
+  attachment_url: string;
+  attachment_name: string;
+  linked_style: {
+    id: number;
+    style_name: string;
+    style_code: string;
+    buyer_name: string;
+    po_number: string;
+  } | null;
+  linked_checkpoint: {
+    id: number;
+    stage_key: string;
+    stage_label: string;
+    status: string;
+    target_date: string | null;
+  } | null;
+  meta: Record<string, unknown>;
+  read_by: number[];
+  created_at: string | null;
+}
+
+export interface CommsCallItem {
+  id: number;
+  channel_id: number | null;
+  caller_id: number;
+  caller_name: string;
+  callee_id: number;
+  callee_name: string;
+  linked_style_id: number | null;
+  status: "ringing" | "active" | "ended" | "missed" | "declined" | string;
+  duration_sec: number;
+  notes: string;
+  started_at: string | null;
+  ended_at: string | null;
+}
+
+export interface CommsBootstrapData {
+  me_id: number;
+  online_user_ids: number[];
+  total_unread: number;
+  directory: CommsDirectoryUser[];
+  channels: CommsChannel[];
+  recent_calls: CommsCallItem[];
 }

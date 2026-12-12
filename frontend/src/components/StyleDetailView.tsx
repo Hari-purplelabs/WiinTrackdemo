@@ -54,6 +54,8 @@ interface Props {
   settings: AppSettingsData | null;
   backLabel?: string;
   onBack: () => void;
+  onStartInAppCall?: (userId: number, styleId?: number | null) => void;
+  onOpenInAppChat?: (userId: number, styleId?: number | null) => void;
   onRefreshParent: () => void;
 }
 
@@ -125,6 +127,8 @@ export default function StyleDetailView({
   settings,
   backLabel = "Back to Styles",
   onBack,
+  onStartInAppCall,
+  onOpenInAppChat,
   onRefreshParent,
 }: Props) {
   const [style, setStyle] = useState<StyleItem | null>(null);
@@ -1087,8 +1091,36 @@ export default function StyleDetailView({
                 {style.fob_price ? <span className="text-xs text-[#8C8880]"> (FOB {formatUnitPrice(style.fob_price, style.currency)})</span> : null}
               </span>
               <span>Handover <strong className="font-semibold text-[#161514]">{formatDateNice(style.shipment_date)}</strong></span>
-              <span>
-                Merchandiser: <strong className="font-semibold text-[#161514]">{staffName}</strong>
+              <span className="inline-flex flex-wrap items-center gap-2">
+                <span>
+                  Merchandiser: <strong className="font-semibold text-[#161514]">{staffName}</strong>
+                </span>
+                {style.effective_merchandiser_id && style.effective_merchandiser_id !== actorId && (
+                  <span className="inline-flex items-center gap-1">
+                    {onOpenInAppChat && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenInAppChat(style.effective_merchandiser_id!, style.id)}
+                        title={`Message ${staffName} in-app`}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#E6E2D8] bg-white/85 px-2 py-0.5 text-[11px] font-semibold text-[#161514] transition hover:border-[#DC5F30] hover:text-[#DC5F30]"
+                      >
+                        <MessageSquare className="h-3 w-3 text-[#DC5F30]" />
+                        Chat
+                      </button>
+                    )}
+                    {onStartInAppCall && (
+                      <button
+                        type="button"
+                        onClick={() => onStartInAppCall(style.effective_merchandiser_id!, style.id)}
+                        title={`Voice call ${staffName} in-app`}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#2A7F54] px-2 py-0.5 text-[11px] font-semibold text-white transition hover:brightness-110"
+                      >
+                        <Phone className="h-3 w-3" />
+                        Call
+                      </button>
+                    )}
+                  </span>
+                )}
               </span>
               {style.assigned_manager_name && (
                 <span>

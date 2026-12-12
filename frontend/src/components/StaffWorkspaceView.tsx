@@ -39,6 +39,7 @@ import type {
   MerchandiserHandoverItem,
   StaffTaskCard,
   StaffWorkspaceData,
+  StyleItem,
   UserItem,
 } from "@/lib/types";
 import { api, mediaUrl } from "@/lib/api";
@@ -48,6 +49,8 @@ import TimelineBar from "@/components/TimelineBar";
 import BuyerLogoBadge from "@/components/BuyerLogoBadge";
 import HandoverClassroomModal from "@/components/HandoverClassroomModal";
 import WaitingExternalView from "@/components/WaitingExternalView";
+import TeamCommsView from "@/components/TeamCommsView";
+import { useComms } from "@/components/CommsProvider";
 import {
   dataUrlToFile,
   enqueueOfflinePhoto,
@@ -58,6 +61,7 @@ import {
 
 interface Props {
   users: UserItem[];
+  styles?: StyleItem[];
   selectedStaffId: number;
   canSwitchStaff?: boolean;
   onSelectStaff: (id: number) => void;
@@ -99,6 +103,7 @@ function formatDateShort(iso: string | null): string {
 
 export default function StaffWorkspaceView({
   users,
+  styles = [],
   selectedStaffId,
   canSwitchStaff = true,
   onSelectStaff,
@@ -106,8 +111,9 @@ export default function StaffWorkspaceView({
   onOpenStyle,
   onRefreshParent,
 }: Props) {
+  const { totalUnread: commsUnread } = useComms();
   const [data, setData] = useState<StaffWorkspaceData | null>(null);
-  const [subTab, setSubTab] = useState<"tasks" | "orders" | "waiting" | "alerts" | "record">("tasks");
+  const [subTab, setSubTab] = useState<"tasks" | "orders" | "comms" | "waiting" | "alerts" | "record">("tasks");
   const [handovers, setHandovers] = useState<MerchandiserHandoverItem[]>([]);
   const [openClassroom, setOpenClassroom] = useState<MerchandiserHandoverItem | null>(null);
   const [quickTasks, setQuickTasks] = useState<CeoQuickTaskItem[]>([]);
@@ -632,7 +638,7 @@ export default function StaffWorkspaceView({
   };
 
   return (
-    <div className={`mx-auto space-y-5 pb-24 lg:pb-6 ${subTab === "orders" ? "max-w-5xl" : "max-w-3xl"}`}>
+    <div className={`mx-auto space-y-5 pb-24 lg:pb-6 ${subTab === "orders" || subTab === "comms" ? "max-w-5xl" : "max-w-3xl"}`}>
       {/* Editorial Dark-Warm Ambient Hero Card */}
       <section className="wt-dark-glow relative overflow-hidden rounded-[26px] p-6 text-white shadow-[0_18px_48px_rgba(20,18,15,0.16)]">
         <div className="flex flex-wrap items-start justify-between gap-4">
@@ -806,6 +812,18 @@ export default function StaffWorkspaceView({
         >
           <BookOpen className="h-3.5 w-3.5" />
           My Buyers &amp; POs ({myBuyersPos.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubTab("comms")}
+          className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 transition ${
+            subTab === "comms"
+              ? "bg-gradient-to-b from-[#E57543] to-[#C85629] text-white shadow-xs"
+              : "text-[#64615B] hover:text-[#161514]"
+          }`}
+        >
+          <MessageSquare className="h-3.5 w-3.5" />
+          Chat &amp; Calls {commsUnread > 0 ? `(${commsUnread})` : ""}
         </button>
         <button
           type="button"
@@ -1247,6 +1265,15 @@ export default function StaffWorkspaceView({
         </div>
       )}
 
+      {subTab === "comms" && (
+        <TeamCommsView
+          currentUserId={selectedStaffId}
+          styles={styles}
+          onOpenStyle={onOpenStyle}
+          onRefreshParent={onRefreshParent}
+        />
+      )}
+
       {subTab === "waiting" && (
         <WaitingExternalView onOpenStyle={onOpenStyle} compact />
       )}
@@ -1616,13 +1643,14 @@ export default function StaffWorkspaceView({
       {/* True Mobile-First Thumb-Friendly Bottom Tab Bar (phones & tablets) */}
       <nav
         aria-label="Mobile Staff Navigation"
-        className="fixed bottom-0 left-0 right-0 z-30 border-t border-[#E6E1D8] bg-white/92 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1.5 shadow-[0_-6px_24px_rgba(20,18,15,0.08)] backdrop-blur-xl lg:hidden"
+        className="wt-mobile-bottom-nav fixed bottom-0 left-0 right-0 z-30 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1.5 lg:hidden"
       >
-        <div className="mx-auto grid max-w-lg grid-cols-5 gap-1">
+        <div className="mx-auto grid max-w-lg grid-cols-6 gap-1">
           {(
             [
               { key: "tasks", label: "Tasks", icon: ClipboardCheck, count: totalActionTasks },
               { key: "orders", label: "POs", icon: BookOpen, count: myBuyersPos.length },
+              { key: "comms", label: "Chat", icon: MessageSquare, count: commsUnread },
               { key: "waiting", label: "Waiting", icon: Clock, count: data?.waiting_tasks.length ?? 0 },
               { key: "alerts", label: "Alerts", icon: Bell, count: unreadAlerts },
               { key: "record", label: "Record", icon: Trophy, count: 0 },

@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
+  AudioWaveform,
   Bell,
   Bookmark,
   Brain,
@@ -23,6 +24,7 @@ import {
   MessageSquarePlus,
   Mic,
   MicOff,
+  PanelLeft,
   PhoneCall,
   PhoneOff,
   Pin,
@@ -61,6 +63,8 @@ interface Props {
   onOpenBuyer: (buyerName: string, poId?: number | null) => void;
   onOpenVendor: (vendorId: number) => void;
   onOpenPerson: (userId: number) => void;
+  onStartInAppCall?: (userId: number, styleId?: number | null) => void;
+  onOpenInAppChat?: (userId: number, styleId?: number | null) => void;
   onRefreshParent: () => void;
 }
 
@@ -214,6 +218,8 @@ export default function JarvisDrawer({
   onOpenBuyer,
   onOpenVendor,
   onOpenPerson,
+  onStartInAppCall,
+  onOpenInAppChat,
   onRefreshParent,
 }: Props) {
   const [open, setOpen] = useState(false);
@@ -221,9 +227,10 @@ export default function JarvisDrawer({
 
   const [radar, setRadar] = useState<JarvisRadarData | null>(null);
   const [sessions, setSessions] = useState<JarvisSessionSummary[]>([]);
+  const [retentionDays, setRetentionDays] = useState<number>(30);
   const [activeSessionId, setActiveSessionId] = useState<number | null>(null);
   const [messages, setMessages] = useState<JarvisMessageItem[]>([]);
-  const [showSessionsMenu, setShowSessionsMenu] = useState(false);
+  const [mobileRailOpen, setMobileRailOpen] = useState(false);
 
   const [meetings, setMeetings] = useState<JarvisMeetingItem[]>([]);
   const [memories, setMemories] = useState<JarvisMemoryItem[]>([]);
@@ -296,6 +303,9 @@ export default function JarvisDrawer({
     try {
       const res = await api.listJarvisSessions();
       setSessions(res.sessions || []);
+      if (typeof res.retention_days === "number") {
+        setRetentionDays(res.retention_days);
+      }
     } catch {
       // ignore
     }
@@ -835,7 +845,7 @@ export default function JarvisDrawer({
   };
 
   const openSession = async (sessId: number) => {
-    setShowSessionsMenu(false);
+    setMobileRailOpen(false);
     setChatError(null);
     try {
       const res = await api.getJarvisSession(sessId);
@@ -847,15 +857,33 @@ export default function JarvisDrawer({
     }
   };
 
-  const startNewChat = () => {
+  const startNewChat = async () => {
     stopSpeaking();
     if (liveState !== "idle") endLiveCall();
+    if (activeSessionId && messages.length > 0) {
+      try {
+        await api.closeJarvisSession(activeSessionId);
+      } catch {
+        // ignore if already archived
+      }
+    }
     setActiveSessionId(null);
     setMessages([]);
     setChatError(null);
-    setShowSessionsMenu(false);
+    setMobileRailOpen(false);
     setTab("chat");
+    loadSessions();
     setTimeout(() => inputRef.current?.focus(), 60);
+  };
+
+  const handleChangeRetention = async (days: number) => {
+    setRetentionDays(days);
+    try {
+      await api.updateSettings({ integrations: { jarvis_retention_days: days } });
+      await loadSessions();
+    } catch {
+      // ignore
+    }
   };
 
   const handleDeleteSession = async (sessId: number, e: React.MouseEvent) => {
@@ -976,663 +1004,639 @@ export default function JarvisDrawer({
         ? "listening"
         : "idle";
 
+  const hourGreeting =
+    new Date().getHours() < 12 ? "Good morning" : new Date().getHours() < 17 ? "Good afternoon" : "Good evening";
+  const formatSessionTime = (iso?: string | null) => {
+    if (!iso) return "";
+    try {
+      const dt = new Date(iso);
+      const diffDays = Math.floor((Date.now() - dt.getTime()) / 86_400_000);
+      if (diffDays === 0) return dt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      if (diffDays === 1) return "Yesterday";
+      return dt.toLocaleDateString([], { day: "numeric", month: "short" });
+    } catch {
+      return "";
+    }
+  };
+
   return (
     <>
-      {/* Floating Apple-Glass / 3D Gyroscopic WE Jarvis Orb (CEO ONLY) */}
+      {/* Pure Minimal Circular 3D Gyroscopic WE Orb Launcher (Zero Pill / Zero Text!) */}
       {!open && (
         <button
           type="button"
           onClick={() => setOpen(true)}
-          title="Open Jarvis CEO Chief of Staff (⌘J / Ctrl+J)"
-          className={`wt-jarvis-orb fixed right-4 lg:right-5 z-40 flex items-center gap-2.5 rounded-full py-1.5 pl-2 pr-4 text-white cursor-pointer ${
-            hasBottomFloatingBar ? "bottom-24 lg:bottom-20" : "bottom-[82px] lg:bottom-6"
+          aria-label="Open Jarvis"
+          title="Jarvis (⌘J)"
+          className={`fixed right-5 z-40 flex h-[62px] w-[62px] cursor-pointer items-center justify-center rounded-full transition duration-300 hover:scale-108 active:scale-95 ${
+            hasBottomFloatingBar ? "bottom-24 lg:bottom-20" : "bottom-[84px] lg:bottom-6"
           }`}
+          style={{
+            background: "radial-gradient(circle at 32% 30%, rgba(36,30,22,0.88), rgba(14,13,12,0.94))",
+            boxShadow:
+              liveState === "active"
+                ? "0 0 0 3px rgba(79,212,141,0.55), 0 18px 36px -8px rgba(0,0,0,0.48)"
+                : "0 18px 38px -10px rgba(22,18,12,0.46), 0 0 24px -4px rgba(212,158,42,0.34), inset 0 1px 0 rgba(255,238,194,0.35)",
+          }}
         >
-          <span className="relative flex items-center justify-center">
-            <WeJarvisOrb size={42} mode={orbMode} />
-            {riskCount > 0 && liveState === "idle" && (
-              <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#E11D48] px-1 text-[9.5px] font-bold text-white ring-2 ring-[#1A1816]">
-                {riskCount}
-              </span>
-            )}
-          </span>
-          <div className="text-left leading-tight">
-            <div className="flex items-center gap-1.5 text-[12.5px] font-semibold tracking-[-0.01em] text-white">
-              Jarvis
-              <span className="rounded bg-white/15 px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wider text-[#F7D7A8]">
-                {liveState === "active" ? "LIVE" : "CEO AI"}
-              </span>
-            </div>
-            <div className="text-[10px] text-white/70">
-              {liveState === "active"
-                ? `Voice call · ${fmtCallDuration(liveSeconds)}`
-                : riskCount > 0
-                  ? `${riskCount} priority risk${riskCount > 1 ? "s" : ""} · ⌘J`
-                  : "Chief of Staff · ⌘J"}
-            </div>
-          </div>
+          <WeJarvisOrb size={56} mode={orbMode} />
         </button>
       )}
 
-      {/* Subtle Glass Backdrop */}
+      {/* Futuristic Centered Spatial Liquid-Glass Assistant Overlay */}
       {open && (
         <div
-          className="fixed inset-0 z-50 bg-[#161514]/22 backdrop-blur-[3px] transition-opacity"
-          onClick={() => setOpen(false)}
-        />
-      )}
-
-      {/* Slide-Over Apple Liquid Glass Jarvis Drawer */}
-      <aside
-        aria-label="Jarvis CEO Assistant"
-        className={`wt-jarvis-drawer fixed bottom-0 right-0 top-0 z-50 flex w-full max-w-[530px] flex-col transition-transform duration-300 ease-out ${
-          open ? "translate-x-0" : "translate-x-full pointer-events-none"
-        }`}
-      >
-        {/* Top Executive Header */}
-        <div className="shrink-0 border-b border-[#E5E0D6]/80 px-5 pb-3 pt-4">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="relative flex h-11 w-11 shrink-0 items-center justify-center">
-                <WeJarvisOrb size={44} mode={orbMode} />
-                <span
-                  className={`absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full ring-2 ring-white ${
-                    liveState === "active" ? "bg-[#E11D48] animate-pulse" : "bg-[#34B772]"
-                  }`}
-                />
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0C0B]/42 p-0 backdrop-blur-[10px] transition-opacity sm:p-4 md:p-6"
+          onClick={() => {
+            stopSpeaking();
+            setOpen(false);
+          }}
+        >
+          <section
+            aria-label="Jarvis Executive OS Assistant"
+            onClick={(e) => e.stopPropagation()}
+            className="wt-jarvis-hud relative flex h-full w-full overflow-hidden sm:h-[min(86vh,760px)] sm:max-w-[980px] sm:rounded-[28px]"
+          >
+            {/* LEFT PERSISTENT SESSIONS & CONTEXT RAIL (Always Visible on Desktop, Slide-In on Mobile) */}
+            <aside
+              className={`${
+                mobileRailOpen ? "fixed inset-y-0 left-0 z-30 flex w-[270px] shadow-2xl" : "hidden"
+              } shrink-0 flex-col border-r border-[#E6E2D8]/65 bg-white/40 backdrop-blur-xl md:static md:flex md:w-[258px]`}
+            >
+              {/* Top New Session Button */}
+              <div className="flex items-center justify-between gap-2 border-b border-[#E6E2D8]/55 px-3.5 py-3.5">
+                <button
+                  type="button"
+                  onClick={startNewChat}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#161514] px-3 py-2 text-[12px] font-semibold text-white shadow-xs transition hover:bg-[#DC5F30]"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  New Session
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMobileRailOpen(false)}
+                  className="rounded-lg p-1.5 text-[#7A756D] md:hidden"
+                >
+                  <X className="h-4 w-4" />
+                </button>
               </div>
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <h2 className="text-[15px] font-bold tracking-[-0.02em] text-[#161514]">JARVIS</h2>
-                  <span className="wt-gold-pill rounded-full px-2 py-0.5 text-[9.5px] font-semibold uppercase tracking-[0.04em]">
-                    CEO Private
-                  </span>
+
+              {/* Saved Previous Conversations List */}
+              <div className="flex-1 overflow-y-auto px-2.5 py-3">
+                <div className="mb-2 px-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-[#8C8880]">
+                  Conversations ({sessions.length})
                 </div>
-                <p className="truncate text-[11px] text-[#7A756D]">
-                  {radar
-                    ? `${radar.quick_stats.active_styles} styles · ${radar.quick_stats.total_value_inr_label} · ${
-                        radar.quick_stats.gemini_ready ? radar.quick_stats.gemini_model : "Key not set"
-                      }`
-                    : "Wiintrack Exports Live Intelligence"}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              {/* Real-Time Live Voice Call Toggle (Gemini 3.8 Live) */}
-              {liveState === "idle" ? (
-                <button
-                  type="button"
-                  onClick={startLiveCall}
-                  title="Start a real-time hands-free voice call with Jarvis (Gemini 3.8 Live)"
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-b from-[#2A7F54] to-[#1E6340] px-3 py-1.5 text-[11.5px] font-semibold text-white shadow-sm transition hover:brightness-110"
-                >
-                  <Radio className="h-3.5 w-3.5" />
-                  Live Call
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => endLiveCall()}
-                  title="End Live Voice Call"
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#C23B35] px-3 py-1.5 text-[11.5px] font-semibold text-white shadow-sm transition hover:bg-[#A72F2A]"
-                >
-                  <PhoneOff className="h-3.5 w-3.5" />
-                  End {liveState === "active" ? fmtCallDuration(liveSeconds) : "…"}
-                </button>
-              )}
-
-              {/* New Chat */}
-              <button
-                type="button"
-                onClick={startNewChat}
-                title="New Jarvis conversation"
-                className="rounded-xl border border-[#E5E0D6] bg-white/75 p-1.5 text-[#57534E] hover:bg-white hover:text-[#161514]"
-              >
-                <MessageSquarePlus className="h-4 w-4" />
-              </button>
-
-              {/* Close (keeps Live Call running if active!) */}
-              <button
-                type="button"
-                onClick={() => {
-                  stopSpeaking();
-                  setOpen(false);
-                }}
-                title="Minimize Jarvis (Esc)"
-                className="rounded-xl border border-[#E5E0D6] bg-white/75 p-1.5 text-[#57534E] hover:bg-white hover:text-[#161514]"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-
-          {/* 4-Tab Executive Bar */}
-          <div className="mt-3 grid grid-cols-4 gap-1 rounded-2xl bg-[#ECE8DF]/75 p-1 text-[11.5px] font-semibold">
-            <button
-              type="button"
-              onClick={() => setTab("chat")}
-              className={`flex items-center justify-center gap-1.5 rounded-xl py-1.5 transition ${
-                tab === "chat" ? "bg-white text-[#161514] shadow-xs" : "text-[#6E6A63] hover:text-[#161514]"
-              }`}
-            >
-              <Sparkles className="h-3.5 w-3.5 text-[#DC5F30]" />
-              Chat
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("radar")}
-              className={`flex items-center justify-center gap-1.5 rounded-xl py-1.5 transition ${
-                tab === "radar" ? "bg-white text-[#161514] shadow-xs" : "text-[#6E6A63] hover:text-[#161514]"
-              }`}
-            >
-              <AlertTriangle className="h-3.5 w-3.5 text-[#B84A45]" />
-              Radar
-              {riskCount > 0 && (
-                <span className="rounded-full bg-[#B84A45] px-1.5 text-[10px] font-bold text-white">{riskCount}</span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("meetings")}
-              className={`flex items-center justify-center gap-1.5 rounded-xl py-1.5 transition ${
-                tab === "meetings" ? "bg-white text-[#161514] shadow-xs" : "text-[#6E6A63] hover:text-[#161514]"
-              }`}
-            >
-              <Calendar className="h-3.5 w-3.5 text-[#1E5AA8]" />
-              Meetings
-              {meetingsCount > 0 && (
-                <span className="rounded-full bg-[#1E5AA8] px-1.5 text-[10px] font-bold text-white">{meetingsCount}</span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("memory")}
-              className={`flex items-center justify-center gap-1.5 rounded-xl py-1.5 transition ${
-                tab === "memory" ? "bg-white text-[#161514] shadow-xs" : "text-[#6E6A63] hover:text-[#161514]"
-              }`}
-            >
-              <Brain className="h-3.5 w-3.5 text-[#8E5D0C]" />
-              Memory
-              {memoriesCount > 0 && (
-                <span className="rounded-full bg-[#8E5D0C]/15 px-1.5 text-[10px] font-bold text-[#8E5D0C]">
-                  {memoriesCount}
-                </span>
-              )}
-            </button>
-          </div>
-        </div>
-
-        {/* ================================================================ */}
-        {/* TAB 1: EXECUTIVE CHAT + LIVE VOICE CALL + 1-TAP ACTION CARDS     */}
-        {/* ================================================================ */}
-        {tab === "chat" && (
-          <div className="flex min-h-0 flex-1 flex-col">
-            {/* Compact Voice Persona + Session History Strip */}
-            <div className="relative flex flex-wrap items-center justify-between gap-2 border-b border-[#ECE8DF] bg-white/50 px-5 py-2 text-[11px]">
-              <div className="flex items-center gap-2 min-w-0">
-                <button
-                  type="button"
-                  onClick={() => setShowSessionsMenu((v) => !v)}
-                  className="inline-flex items-center gap-1.5 font-medium text-[#5B5852] hover:text-[#161514]"
-                >
-                  <History className="h-3.5 w-3.5 text-[#8C8880]" />
-                  <span className="max-w-[140px] truncate">
-                    {activeSessionId
-                      ? sessions.find((s) => s.id === activeSessionId)?.title || "Active chat"
-                      : sessions.length > 0
-                        ? `History (${sessions.length})`
-                        : "New chat"}
-                  </span>
-                </button>
+                {sessions.length === 0 ? (
+                  <div className="rounded-xl px-2.5 py-4 text-[11px] leading-relaxed text-[#8C8880]">
+                    Conversations are automatically named and saved here whenever you start a new session.
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    {sessions.map((s) => {
+                      const active = activeSessionId === s.id && tab === "chat";
+                      return (
+                        <div
+                          key={s.id}
+                          onClick={() => openSession(s.id)}
+                          className={`group flex cursor-pointer items-start justify-between gap-2 rounded-xl px-2.5 py-2 transition ${
+                            active
+                              ? "bg-[#FFF3EC] text-[#B5471F] ring-1 ring-[#DC5F30]/25"
+                              : "text-[#3D3A36] hover:bg-white/60"
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[12px] font-semibold leading-snug">{s.title}</div>
+                            <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-[#8C8880]">
+                              <span>{formatSessionTime(s.updated_at)}</span>
+                              {typeof s.message_count === "number" && s.message_count > 0 && (
+                                <>
+                                  <span>·</span>
+                                  <span>{s.message_count} msgs</span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={(e) => handleDeleteSession(s.id, e)}
+                            title="Delete conversation"
+                            className="shrink-0 rounded-lg p-1 text-[#A29D94] opacity-0 transition group-hover:opacity-100 hover:bg-[#FBF1F0] hover:text-[#B84A45]"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
-              <div className="flex items-center gap-1.5">
-                <select
-                  value={selectedVoice}
-                  disabled={liveState !== "idle"}
-                  onChange={(e) => setSelectedVoice(e.target.value)}
-                  title="Choose Jarvis Studio Human Voice (used for both Live Call & Listen)"
-                  className="rounded-lg border border-[#E5E0D6] bg-white/90 px-2 py-1 text-[10.5px] font-medium text-[#2B2926] disabled:opacity-50"
-                >
-                  {voices.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.label}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (autoSpeak) stopSpeaking();
-                    setAutoSpeak((v) => !v);
-                  }}
-                  title={autoSpeak ? "Auto-read text replies with Gemini Studio Voice ON" : "Auto-read text replies OFF"}
-                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10.5px] font-semibold transition ${
-                    autoSpeak
-                      ? "border-[#E9C99E] bg-[#FFF8EB] text-[#8E5D0C]"
-                      : "border-[#E5E0D6] bg-white/80 text-[#7A756D] hover:text-[#161514]"
-                  }`}
-                >
-                  {autoSpeak ? <Volume2 className="h-3 w-3" /> : <VolumeX className="h-3 w-3" />}
-                  {autoSpeak ? "Auto" : "Manual"}
-                </button>
-              </div>
-
-              {showSessionsMenu && sessions.length > 0 && (
-                <div className="absolute left-4 right-4 top-9 z-20 max-h-56 overflow-y-auto rounded-2xl border border-[#E6E2D8] bg-white/96 p-1.5 shadow-xl backdrop-blur-xl">
-                  {sessions.map((s) => (
-                    <div
-                      key={s.id}
-                      onClick={() => openSession(s.id)}
-                      className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs transition ${
-                        activeSessionId === s.id ? "bg-[#FFF3EC] font-semibold text-[#B5471F]" : "hover:bg-[#F6F5F1]"
-                      }`}
-                    >
-                      <span className="truncate">{s.title}</span>
-                      <button
-                        type="button"
-                        onClick={(e) => handleDeleteSession(s.id, e)}
-                        className="shrink-0 rounded p-1 text-[#A29D94] hover:bg-[#FBF1F0] hover:text-[#B84A45]"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                    </div>
-                  ))}
+              {/* Quiet Bottom Utility Switchers + Auto-Retention Control (No Support-Widget Tabs!) */}
+              <div className="space-y-2 border-t border-[#E6E2D8]/55 p-3">
+                <div className="grid grid-cols-3 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab(tab === "radar" ? "chat" : "radar");
+                      setMobileRailOpen(false);
+                    }}
+                    className={`relative flex flex-col items-center gap-1 rounded-xl py-2 text-[10px] font-semibold transition ${
+                      tab === "radar"
+                        ? "bg-[#161514] text-white"
+                        : "text-[#6E6A63] hover:bg-white/65 hover:text-[#161514]"
+                    }`}
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                    Radar
+                    {riskCount > 0 && (
+                      <span className="absolute right-2 top-1.5 h-1.5 w-1.5 rounded-full bg-[#C8423A]" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab(tab === "meetings" ? "chat" : "meetings");
+                      setMobileRailOpen(false);
+                    }}
+                    className={`relative flex flex-col items-center gap-1 rounded-xl py-2 text-[10px] font-semibold transition ${
+                      tab === "meetings"
+                        ? "bg-[#161514] text-white"
+                        : "text-[#6E6A63] hover:bg-white/65 hover:text-[#161514]"
+                    }`}
+                  >
+                    <Calendar className="h-3.5 w-3.5" />
+                    Meetings
+                    {meetingsCount > 0 && (
+                      <span className="absolute right-2 top-1.5 h-1.5 w-1.5 rounded-full bg-[#1E5AA8]" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab(tab === "memory" ? "chat" : "memory");
+                      setMobileRailOpen(false);
+                    }}
+                    className={`relative flex flex-col items-center gap-1 rounded-xl py-2 text-[10px] font-semibold transition ${
+                      tab === "memory"
+                        ? "bg-[#161514] text-white"
+                        : "text-[#6E6A63] hover:bg-white/65 hover:text-[#161514]"
+                    }`}
+                  >
+                    <Brain className="h-3.5 w-3.5" />
+                    Memory
+                    {memoriesCount > 0 && (
+                      <span className="absolute right-2 top-1.5 h-1.5 w-1.5 rounded-full bg-[#B88214]" />
+                    )}
+                  </button>
                 </div>
-              )}
-            </div>
 
-            {/* ============================================================ */}
-            {/* ACTIVE LIVE VOICE CALL STAGE (GEMINI 3.8 LIVE)               */}
-            {/* ============================================================ */}
-            {liveState !== "idle" && (
-              <div className="shrink-0 border-b border-[#E5DEC9] bg-gradient-to-br from-[#1C1A18] via-[#171615] to-[#2B1B12] px-5 py-4 text-white shadow-inner">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-3.5">
-                    {/* Animated 3D WE Stark Voice Core */}
-                    <div
-                      className="relative flex h-14 w-14 shrink-0 items-center justify-center transition-transform duration-150"
-                      style={{
-                        transform: `scale(${jarvisSpeaking ? 1.08 : 1 + Math.min(micLevel, 0.4) * 0.25})`,
-                      }}
-                    >
-                      <WeJarvisOrb
-                        size={54}
-                        mode={jarvisSpeaking ? "speaking" : liveMuted ? "idle" : "listening"}
-                      />
+                {/* Auto-Prune Retention Selector */}
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-[#E6E2D8]/60 bg-white/45 px-2.5 py-1.5 text-[10px]">
+                  <span className="text-[#7A756D]">Auto-clear:</span>
+                  <select
+                    value={retentionDays}
+                    onChange={(e) => handleChangeRetention(Number(e.target.value))}
+                    className="bg-transparent font-semibold text-[#161514] outline-none"
+                  >
+                    <option value={7}>7 days</option>
+                    <option value={30}>30 days</option>
+                    <option value={90}>90 days</option>
+                    <option value={0}>Forever</option>
+                  </select>
+                </div>
+              </div>
+            </aside>
+
+            {/* RIGHT MAIN FUTURISTIC STAGE */}
+            <div className="flex min-w-0 flex-1 flex-col">
+              {/* Ultra-Minimal Ambient Top Strip */}
+              <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[#E6E2D8]/55 px-4 py-3 sm:px-6">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setMobileRailOpen((v) => !v)}
+                    className="rounded-xl border border-[#E6E2D8]/70 bg-white/60 p-1.5 text-[#5B5852] md:hidden"
+                  >
+                    <PanelLeft className="h-4 w-4" />
+                  </button>
+                  <WeJarvisOrb size={30} mode={orbMode} />
+                  <div className="min-w-0">
+                    <div className="truncate text-[13.5px] font-bold tracking-[-0.015em] text-[#161514]">
+                      {tab === "radar"
+                        ? "Executive Radar"
+                        : tab === "meetings"
+                          ? "Scheduled Meetings"
+                          : tab === "memory"
+                            ? "Executive Memory"
+                            : activeSessionId
+                              ? sessions.find((s) => s.id === activeSessionId)?.title || "Active Session"
+                              : "Jarvis"}
                     </div>
+                    <div className="truncate text-[10.5px] text-[#8C8880]">
+                      {radar
+                        ? `${radar.quick_stats.active_styles} styles · ${radar.quick_stats.total_value_inr_label}`
+                        : "Live Wiintrack Intelligence"}
+                    </div>
+                  </div>
+                </div>
 
-                    <div>
-                      <div className="flex items-center gap-2 text-[13px] font-bold tracking-[-0.01em]">
-                        {liveState === "connecting"
-                          ? "Connecting Live Voice…"
-                          : jarvisSpeaking
-                            ? "Jarvis is speaking"
-                            : liveMuted
-                              ? "Microphone muted"
-                              : "Listening — speak naturally"}
-                        <span className="rounded-full bg-white/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#F7D7A8]">
-                          {fmtCallDuration(liveSeconds)}
-                        </span>
-                      </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-white/70">
-                        <span>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={selectedVoice}
+                    disabled={liveState !== "idle"}
+                    onChange={(e) => setSelectedVoice(e.target.value)}
+                    title="Voice Persona"
+                    className="hidden rounded-xl border border-[#E5E0D6]/80 bg-white/65 px-2.5 py-1 text-[11px] font-medium text-[#2B2926] sm:block disabled:opacity-50"
+                  >
+                    {voices.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.label.split("·")[0].trim()}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (autoSpeak) stopSpeaking();
+                      setAutoSpeak((v) => !v);
+                    }}
+                    title={autoSpeak ? "Spoken replies ON" : "Spoken replies OFF"}
+                    className={`rounded-xl border p-1.5 transition ${
+                      autoSpeak
+                        ? "border-[#E9C99E] bg-[#FFF8EB] text-[#8E5D0C]"
+                        : "border-[#E5E0D6]/80 bg-white/65 text-[#7A756D] hover:text-[#161514]"
+                    }`}
+                  >
+                    {autoSpeak ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopSpeaking();
+                      setOpen(false);
+                    }}
+                    title="Minimize (Esc)"
+                    className="rounded-xl border border-[#E5E0D6]/80 bg-white/65 p-1.5 text-[#57534E] hover:bg-white hover:text-[#161514]"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+
+              {/* ================================================================ */}
+              {/* STAGE 1: EXECUTIVE CONVERSATION + HOLOGRAPHIC VOICE MORPH        */}
+              {/* ================================================================ */}
+              {tab === "chat" && (
+                <div className="flex min-h-0 flex-1 flex-col">
+                  {/* HOLOGRAPHIC LIVE VOICE HUD (Morphs cleanly when Voice Wave is tapped!) */}
+                  {liveState !== "idle" && (
+                    <div className="shrink-0 border-b border-[#E5DEC9]/50 bg-gradient-to-br from-[#161412] via-[#1C1814] to-[#261910] px-6 py-5 text-white">
+                      <div className="flex flex-col items-center text-center">
+                        <div
+                          className="transition-transform duration-150"
+                          style={{
+                            transform: `scale(${jarvisSpeaking ? 1.07 : 1 + Math.min(micLevel, 0.4) * 0.28})`,
+                          }}
+                        >
+                          <WeJarvisOrb
+                            size={86}
+                            mode={jarvisSpeaking ? "speaking" : liveMuted ? "idle" : "listening"}
+                          />
+                        </div>
+                        <div className="mt-2.5 flex items-center gap-2 text-sm font-semibold">
+                          <span>
+                            {liveState === "connecting"
+                              ? "Connecting voice link…"
+                              : jarvisSpeaking
+                                ? "Speaking"
+                                : liveMuted
+                                  ? "Muted"
+                                  : "Listening"}
+                          </span>
+                          <span className="rounded-full bg-white/12 px-2 py-0.5 font-mono text-[10.5px] text-[#F7D7A8]">
+                            {fmtCallDuration(liveSeconds)}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-white/65">
                           {liveToolLabel
                             ? liveToolLabel
-                            : jarvisSpeaking
-                              ? "Interrupt anytime · Gemini 3.8 Live"
-                              : micStreamingVoice
-                                ? "Voice active · streaming audio"
-                                : "Silence gated · saving audio tokens"}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Live Call Controls */}
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={toggleLiveMute}
-                      title={liveMuted ? "Unmute microphone" : "Mute microphone"}
-                      className={`flex h-9 w-9 items-center justify-center rounded-xl border transition ${
-                        liveMuted
-                          ? "border-[#E6A34B]/60 bg-[#E6A34B]/20 text-[#F7CA82]"
-                          : "border-white/15 bg-white/10 text-white hover:bg-white/20"
-                      }`}
-                    >
-                      {liveMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => endLiveCall()}
-                      title="End Live Voice Call"
-                      className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#C23B35] text-white hover:bg-[#A62D27]"
-                    >
-                      <PhoneOff className="h-4 w-4" />
-                    </button>
-                  </div>
-                </div>
-
-                {/* 60-Second Idle Auto-End Countdown Warning */}
-                {idleRemaining !== null && (
-                  <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-[#E6A34B]/40 bg-[#E6A34B]/15 px-3 py-1.5 text-[11px] text-[#FADBA2]">
-                    <span>Auto-ending idle call in {idleRemaining}s to save tokens…</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        touchLiveActivity();
-                        if (wsRef.current?.readyState === WebSocket.OPEN) {
-                          wsRef.current.send(JSON.stringify({ type: "keepalive" }));
-                        }
-                      }}
-                      className="rounded-lg bg-white/15 px-2.5 py-0.5 text-[10.5px] font-semibold text-white hover:bg-white/25"
-                    >
-                      Keep Open
-                    </button>
-                  </div>
-                )}
-
-                {/* Live Rolling Transcript Strip */}
-                {(liveUserTranscript || liveAsstTranscript) && (
-                  <div className="mt-3 space-y-1 rounded-xl border border-white/10 bg-white/6 px-3 py-2 text-[11.5px] leading-relaxed">
-                    {liveUserTranscript && (
-                      <div className="text-white/75">
-                        <span className="font-semibold text-[#6FE3A4]">You: </span>
-                        {liveUserTranscript}
-                      </div>
-                    )}
-                    {liveAsstTranscript && (
-                      <div className="text-white">
-                        <span className="font-semibold text-[#F6C27A]">Jarvis: </span>
-                        {liveAsstTranscript}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* Instant 1-Tap Action Cards & Chips Triggered Mid-Call */}
-                {(liveActions.length > 0 || liveRefs.length > 0) && (
-                  <div className="mt-3 space-y-2 text-[#161514]">
-                    {liveRefs.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {liveRefs.slice(0, 5).map((r, idx) => (
-                          <button
-                            key={`live-ref-${idx}`}
-                            type="button"
-                            onClick={() => handleJumpReference(r)}
-                            className="inline-flex items-center gap-1 rounded-full border border-white/20 bg-white/12 px-2.5 py-1 text-[10.5px] font-medium text-white hover:bg-white/22"
-                          >
-                            <span className="max-w-[155px] truncate">{r.label}</span>
-                            <ArrowRight className="h-2.5 w-2.5" />
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                    {liveActions.map((act) => (
-                      <ActionConfirmationCard
-                        key={act.id}
-                        action={act}
-                        busy={executingActionId === act.id}
-                        onConfirm={() => handleExecuteAction(null, act)}
-                        onDismiss={() => handleDismissAction(null, act.id)}
-                      />
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Chat Messages Scroll Region */}
-            <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
-              {messages.length === 0 && liveState === "idle" ? (
-                <div className="space-y-4">
-                  {/* Executive Greeting Hero with Direct Live Voice Call CTA */}
-                  <div className="wt-gold-glass rounded-2xl p-4">
-                    <div className="flex items-start gap-3">
-                      <div className="wt-gold-icon flex h-9 w-9 shrink-0 items-center justify-center rounded-xl">
-                        <Sparkles className="h-4.5 w-4.5" />
-                      </div>
-                      <div className="space-y-2">
-                        <div className="text-[13.5px] font-bold text-[#161514]">
-                          At your service, {firstName}.
+                            : micStreamingVoice
+                              ? "Voice detected"
+                              : "Silence-gated · speaks only when you speak"}
                         </div>
-                        <p className="text-[12px] leading-relaxed text-[#5B5852]">
-                          Start a real-time hands-free voice call with Jarvis (native human voice, instant interruption)
-                          or type any business command below.
-                        </p>
-                        <button
-                          type="button"
-                          onClick={startLiveCall}
-                          className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-b from-[#2A7F54] to-[#1E6340] px-3.5 py-2 text-[12px] font-semibold text-white shadow-sm transition hover:brightness-110"
-                        >
-                          <Radio className="h-3.5 w-3.5" />
-                          Start Live Voice Call ({selectedVoice})
-                        </button>
+
+                        <div className="mt-3 flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={toggleLiveMute}
+                            className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition ${
+                              liveMuted
+                                ? "border-[#E6A34B]/60 bg-[#E6A34B]/20 text-[#F7CA82]"
+                                : "border-white/20 bg-white/10 text-white hover:bg-white/20"
+                            }`}
+                          >
+                            {liveMuted ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                            {liveMuted ? "Unmute" : "Mute"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => endLiveCall()}
+                            className="inline-flex items-center gap-1.5 rounded-full bg-[#C23B35] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#A62D27]"
+                          >
+                            <PhoneOff className="h-3.5 w-3.5" />
+                            End Voice
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  </div>
 
-                  {/* Top Proactive Shipment Threat Banner */}
-                  {radar && radar.alerts.length > 0 && (
-                    <div className="rounded-2xl border border-[#F0D4CF] bg-[#FFF8F7]/90 p-3.5 shadow-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1.5 text-[10.5px] font-bold uppercase tracking-wider text-[#B84A45]">
-                          <AlertTriangle className="h-3.5 w-3.5" />
-                          Proactive Radar · {radar.alerts[0].category}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setTab("radar")}
-                          className="text-[11px] font-semibold text-[#C96442] hover:underline"
-                        >
-                          All {radar.alerts.length} →
-                        </button>
-                      </div>
-                      <p className="mt-1 text-[12.5px] font-semibold text-[#161514]">{radar.alerts[0].title}</p>
-                      <p className="mt-0.5 text-[11.5px] text-[#5B5852]">{radar.alerts[0].detail}</p>
-                      <button
-                        type="button"
-                        onClick={() => sendMessage(radar.alerts[0].suggested_prompt)}
-                        className="mt-2.5 inline-flex items-center gap-1.5 rounded-xl bg-[#161514] px-3 py-1.5 text-[11.5px] font-semibold text-white hover:bg-[#2C2A27]"
-                      >
-                        Handle this with Jarvis
-                        <ArrowRight className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  )}
+                      {idleRemaining !== null && (
+                        <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-[#E6A34B]/40 bg-[#E6A34B]/15 px-3 py-1.5 text-[11px] text-[#FADBA2]">
+                          <span>Closing idle voice session in {idleRemaining}s to conserve tokens…</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              touchLiveActivity();
+                              if (wsRef.current?.readyState === WebSocket.OPEN) {
+                                wsRef.current.send(JSON.stringify({ type: "keepalive" }));
+                              }
+                            }}
+                            className="rounded-lg bg-white/15 px-2.5 py-0.5 text-[10.5px] font-semibold text-white hover:bg-white/25"
+                          >
+                            Keep Open
+                          </button>
+                        </div>
+                      )}
 
-                  {/* Quick Executive Commands */}
-                  <div>
-                    <div className="mb-2 text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[#8C8880]">
-                      Executive Commands
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      {QUICK_PROMPTS.map((q) => (
-                        <button
-                          key={q.label}
-                          type="button"
-                          onClick={() => sendMessage(q.prompt)}
-                          className="rounded-xl border border-[#E5E0D6] bg-white/80 px-3 py-2 text-left text-[11.5px] font-medium text-[#2B2926] shadow-2xs transition hover:border-[#DC5F30]/50 hover:bg-white hover:text-[#B5471F]"
-                        >
-                          {q.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                messages.map((msg) => (
-                  <div key={msg.id} className={`flex flex-col ${msg.role === "user" ? "items-end" : "items-start"}`}>
-                    {msg.role === "user" ? (
-                      <div className="max-w-[86%] rounded-2xl rounded-br-md bg-[#161514] px-3.5 py-2.5 text-[13px] leading-relaxed text-white shadow-sm">
-                        {msg.content}
-                      </div>
-                    ) : (
-                      <div className="w-full space-y-2.5">
-                        <div className="rounded-2xl rounded-bl-md border border-white/90 bg-white/85 p-3.5 shadow-[0_6px_22px_-10px_rgba(22,21,20,0.12)] backdrop-blur-md">
-                          <div className="mb-1.5 flex items-center justify-between gap-2">
-                            <span className="inline-flex items-center gap-1.5 text-[10.5px] font-bold uppercase tracking-[0.05em] text-[#B5542C]">
-                              <Sparkles className="h-3 w-3" />
-                              Jarvis
-                              {msg.tools_used && msg.tools_used.length > 0 && msg.tools_used[0] !== "radar_fallback" && (
-                                <span className="rounded-full bg-[#F5F2EB] px-1.5 py-0.5 text-[9.5px] font-medium normal-case tracking-normal text-[#7A756D]">
-                                  Live DB ({msg.tools_used.length})
-                                </span>
-                              )}
-                            </span>
+                      {(liveUserTranscript || liveAsstTranscript) && (
+                        <div className="mt-3 space-y-1 rounded-xl border border-white/10 bg-white/6 px-3.5 py-2 text-[12px] leading-relaxed">
+                          {liveUserTranscript && (
+                            <div className="text-white/75">
+                              <span className="font-semibold text-[#6FE3A4]">You: </span>
+                              {liveUserTranscript}
+                            </div>
+                          )}
+                          {liveAsstTranscript && (
+                            <div className="text-white">
+                              <span className="font-semibold text-[#F6C27A]">Jarvis: </span>
+                              {liveAsstTranscript}
+                            </div>
+                          )}
+                        </div>
+                      )}
 
-                            {/* Studio Human Voice Listen / Stop Button */}
-                            <button
-                              type="button"
-                              onClick={() => speakMessage(msg.id, msg.content)}
-                              className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10.5px] font-semibold transition ${
-                                speakingMsgId === msg.id
-                                  ? "bg-[#DC5F30] text-white"
-                                  : loadingTtsId === msg.id
-                                    ? "bg-[#FFF3EC] text-[#B5471F]"
-                                    : "bg-[#F5F2EB] text-[#5B5852] hover:bg-[#ECE7DD] hover:text-[#161514]"
-                              }`}
-                            >
-                              {loadingTtsId === msg.id ? (
-                                <>
-                                  <RefreshCw className="h-3 w-3 animate-spin" />
-                                  Voice…
-                                </>
-                              ) : speakingMsgId === msg.id ? (
-                                <>
-                                  <Square className="h-2.5 w-2.5 fill-current" />
-                                  Stop
-                                </>
-                              ) : (
-                                <>
-                                  <Volume2 className="h-3 w-3" />
-                                  Listen
-                                </>
-                              )}
-                            </button>
-                          </div>
-
-                          <FormattedJarvisText content={msg.content} />
-
-                          {/* Clickable Deep-Link Chips */}
-                          {msg.references && msg.references.length > 0 && (
-                            <div className="mt-3 flex flex-wrap gap-1.5 border-t border-[#F0ECE4] pt-2.5">
-                              {msg.references.slice(0, 6).map((r, idx) => (
+                      {(liveActions.length > 0 || liveRefs.length > 0) && (
+                        <div className="mt-3 space-y-2 text-[#161514]">
+                          {liveRefs.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {liveRefs.slice(0, 5).map((r, idx) => (
                                 <button
-                                  key={`${r.kind}-${r.id}-${idx}`}
+                                  key={`live-ref-${idx}`}
                                   type="button"
                                   onClick={() => handleJumpReference(r)}
-                                  className="inline-flex items-center gap-1 rounded-full border border-[#E6E0D5] bg-[#FAF8F4] px-2.5 py-1 text-[11px] font-medium text-[#2B2926] transition hover:border-[#DC5F30]/60 hover:bg-[#FFF5EF] hover:text-[#B5471F]"
+                                  className="inline-flex items-center gap-1 rounded-full border border-white/20 bg-white/12 px-2.5 py-1 text-[10.5px] font-medium text-white hover:bg-white/22"
                                 >
-                                  {r.kind === "style" && <Layers className="h-3 w-3 text-[#DC5F30]" />}
-                                  {r.kind === "vendor" && <Building2 className="h-3 w-3 text-[#8E5D0C]" />}
-                                  {(r.kind === "user" || r.kind === "person") && <Users className="h-3 w-3 text-[#1E5AA8]" />}
-                                  {r.kind === "buyer" && <Bookmark className="h-3 w-3 text-[#3F6951]" />}
-                                  <span className="max-w-[165px] truncate">{r.label}</span>
-                                  <ArrowRight className="h-2.5 w-2.5 opacity-60" />
+                                  <span className="max-w-[155px] truncate">{r.label}</span>
+                                  <ArrowRight className="h-2.5 w-2.5" />
                                 </button>
                               ))}
                             </div>
                           )}
+                          {liveActions.map((act) => (
+                            <ActionConfirmationCard
+                              key={act.id}
+                              action={act}
+                              busy={executingActionId === act.id}
+                              onConfirm={() => handleExecuteAction(null, act)}
+                              onDismiss={() => handleDismissAction(null, act.id)}
+                              onStartInAppCall={onStartInAppCall}
+                              onOpenInAppChat={onOpenInAppChat}
+                              onMinimize={() => setOpen(false)}
+                            />
+                          ))}
                         </div>
+                      )}
+                    </div>
+                  )}
 
-                        {/* 1-Tap Executive Action Confirmation Cards */}
-                        {msg.proposed_actions && msg.proposed_actions.length > 0 && (
-                          <div className="space-y-2">
-                            {msg.proposed_actions.map((act) => (
-                              <ActionConfirmationCard
-                                key={act.id}
-                                action={act}
-                                busy={executingActionId === act.id}
-                                onConfirm={() => handleExecuteAction(msg.id, act)}
-                                onDismiss={() => handleDismissAction(msg.id, act.id)}
-                              />
-                            ))}
-                          </div>
-                        )}
+                  {/* Chat Scroll Stage */}
+                  <div className="flex-1 space-y-4 overflow-y-auto px-5 py-6 sm:px-8">
+                    {messages.length === 0 && liveState === "idle" ? (
+                      <div className="mx-auto flex max-w-xl flex-col items-center justify-center py-6 text-center">
+                        <WeJarvisOrb size={96} mode={orbMode} />
+                        <h3 className="mt-4 text-xl font-semibold tracking-[-0.02em] text-[#161514]">
+                          {hourGreeting}, {firstName}.
+                        </h3>
+                        <p className="mt-1 text-xs text-[#7A756D]">
+                          {radar
+                            ? riskCount > 0
+                              ? `${radar.quick_stats.active_styles} active styles live · ${riskCount} item${riskCount === 1 ? "" : "s"} awaiting your attention.`
+                              : `${radar.quick_stats.active_styles} active styles running cleanly across ${radar.quick_stats.total_value_inr_label}.`
+                            : "Connected to live Wiintrack orders, styles, team workload, and vendors."}
+                        </p>
+
+                        {/* Subtle inline suggestions (zero promo boxes!) */}
+                        <div className="mt-6 flex flex-wrap justify-center gap-2">
+                          {QUICK_PROMPTS.map((q) => (
+                            <button
+                              key={q.label}
+                              type="button"
+                              onClick={() => sendMessage(q.prompt)}
+                              className="rounded-full border border-[#E5E0D6]/90 bg-white/70 px-3.5 py-1.5 text-[11.5px] font-medium text-[#3D3A36] backdrop-blur-md transition hover:border-[#DC5F30]/55 hover:bg-white hover:text-[#B5471F]"
+                            >
+                              {q.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      messages.map((msg) => (
+                        <div key={msg.id} className={`flex flex-col ${msg.role === "user" ? "items-end" : "items-start"}`}>
+                          {msg.role === "user" ? (
+                            <div className="max-w-[82%] rounded-2xl rounded-br-md bg-[#161514] px-4 py-2.5 text-[13px] leading-relaxed text-white shadow-sm">
+                              {msg.content}
+                            </div>
+                          ) : (
+                            <div className="w-full max-w-[92%] space-y-2.5">
+                              <div className="rounded-2xl rounded-bl-md border border-white/85 bg-white/75 p-4 shadow-[0_6px_22px_-10px_rgba(22,21,20,0.10)] backdrop-blur-md">
+                                <div className="mb-1.5 flex items-center justify-between gap-2">
+                                  <span className="inline-flex items-center gap-1.5 text-[10.5px] font-bold uppercase tracking-[0.06em] text-[#94640A]">
+                                    Jarvis
+                                    {msg.tools_used && msg.tools_used.length > 0 && msg.tools_used[0] !== "radar_fallback" && (
+                                      <span className="rounded-full bg-[#F5F2EB] px-1.5 py-0.5 text-[9.5px] font-medium normal-case tracking-normal text-[#7A756D]">
+                                        Live DB ({msg.tools_used.length})
+                                      </span>
+                                    )}
+                                  </span>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => speakMessage(msg.id, msg.content)}
+                                    className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10.5px] font-semibold transition ${
+                                      speakingMsgId === msg.id
+                                        ? "bg-[#DC5F30] text-white"
+                                        : loadingTtsId === msg.id
+                                          ? "bg-[#FFF3EC] text-[#B5471F]"
+                                          : "bg-[#F5F2EB] text-[#5B5852] hover:bg-[#ECE7DD] hover:text-[#161514]"
+                                    }`}
+                                  >
+                                    {loadingTtsId === msg.id ? (
+                                      <>
+                                        <RefreshCw className="h-3 w-3 animate-spin" />
+                                        Voice…
+                                      </>
+                                    ) : speakingMsgId === msg.id ? (
+                                      <>
+                                        <Square className="h-2.5 w-2.5 fill-current" />
+                                        Stop
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Volume2 className="h-3 w-3" />
+                                        Listen
+                                      </>
+                                    )}
+                                  </button>
+                                </div>
+
+                                <FormattedJarvisText content={msg.content} />
+
+                                {msg.references && msg.references.length > 0 && (
+                                  <div className="mt-3 flex flex-wrap gap-1.5 border-t border-[#F0ECE4] pt-2.5">
+                                    {msg.references.slice(0, 6).map((r, idx) => (
+                                      <button
+                                        key={`${r.kind}-${r.id}-${idx}`}
+                                        type="button"
+                                        onClick={() => handleJumpReference(r)}
+                                        className="inline-flex items-center gap-1 rounded-full border border-[#E6E0D5] bg-[#FAF8F4] px-2.5 py-1 text-[11px] font-medium text-[#2B2926] transition hover:border-[#DC5F30]/60 hover:bg-[#FFF5EF] hover:text-[#B5471F]"
+                                      >
+                                        {r.kind === "style" && <Layers className="h-3 w-3 text-[#DC5F30]" />}
+                                        {r.kind === "vendor" && <Building2 className="h-3 w-3 text-[#8E5D0C]" />}
+                                        {(r.kind === "user" || r.kind === "person") && <Users className="h-3 w-3 text-[#1E5AA8]" />}
+                                        {r.kind === "buyer" && <Bookmark className="h-3 w-3 text-[#3F6951]" />}
+                                        <span className="max-w-[165px] truncate">{r.label}</span>
+                                        <ArrowRight className="h-2.5 w-2.5 opacity-60" />
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+
+                              {msg.proposed_actions && msg.proposed_actions.length > 0 && (
+                                <div className="space-y-2">
+                                  {msg.proposed_actions.map((act) => (
+                                    <ActionConfirmationCard
+                                      key={act.id}
+                                      action={act}
+                                      busy={executingActionId === act.id}
+                                      onConfirm={() => handleExecuteAction(msg.id, act)}
+                                      onDismiss={() => handleDismissAction(msg.id, act.id)}
+                                      onStartInAppCall={onStartInAppCall}
+                                      onOpenInAppChat={onOpenInAppChat}
+                                      onMinimize={() => setOpen(false)}
+                                    />
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      ))
+                    )}
+
+                    {sending && (
+                      <div className="flex items-center gap-2.5 rounded-2xl border border-white/80 bg-white/70 px-4 py-3 text-xs text-[#6E6A63]">
+                        <RefreshCw className="h-3.5 w-3.5 animate-spin text-[#DC5F30]" />
+                        <span>Querying live Wiintrack data…</span>
                       </div>
                     )}
+
+                    {chatError && (
+                      <div className="rounded-xl border border-[#EABAB6] bg-[#FBF1F0] px-3.5 py-2.5 text-xs text-[#9E4742]">
+                        {chatError}
+                      </div>
+                    )}
+                    <div ref={chatEndRef} />
                   </div>
-                ))
-              )}
 
-              {sending && (
-                <div className="flex items-center gap-2.5 rounded-2xl border border-white/80 bg-white/75 px-4 py-3 text-xs text-[#6E6A63] shadow-xs">
-                  <RefreshCw className="h-3.5 w-3.5 animate-spin text-[#DC5F30]" />
-                  <span>Jarvis is inspecting live Wiintrack orders & metrics…</span>
+                  {/* Unified Futuristic Command Bar (Type · Dictate · Morph to Live Voice HUD) */}
+                  <div className="shrink-0 border-t border-[#E5E0D6]/60 bg-white/45 px-4 py-3.5 backdrop-blur-md sm:px-6">
+                    {voiceStatus && (
+                      <div className="mb-2 flex items-center gap-2 rounded-xl bg-[#FFF3EC] px-3 py-1.5 text-[11px] font-medium text-[#B5471F]">
+                        <span className={`h-2 w-2 rounded-full bg-[#DC5F30] ${listening ? "animate-ping" : ""}`} />
+                        {voiceStatus}
+                      </div>
+                    )}
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        sendMessage();
+                      }}
+                      className="flex items-center gap-2 rounded-2xl border border-[#E4DFD5]/90 bg-white/85 p-1.5 shadow-sm focus-within:border-[#DC5F30]/65"
+                    >
+                      <button
+                        type="button"
+                        onClick={liveState === "idle" ? toggleVoiceDictation : toggleLiveMute}
+                        title={
+                          liveState !== "idle"
+                            ? liveMuted
+                              ? "Unmute mic"
+                              : "Mute mic"
+                            : listening
+                              ? "Stop dictation"
+                              : "Dictate message"
+                        }
+                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition ${
+                          listening
+                            ? "bg-[#DC5F30] text-white"
+                            : "text-[#64615B] hover:bg-[#F5F2EB] hover:text-[#161514]"
+                        }`}
+                      >
+                        {listening || liveMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                      </button>
+
+                      <input
+                        ref={inputRef}
+                        type="text"
+                        value={input}
+                        onChange={(e) => setInput(e.target.value)}
+                        placeholder={
+                          liveState === "active"
+                            ? "Speak naturally or type into the active voice link…"
+                            : "Ask anything about orders, styles, staff, or say 'call Ravi'…"
+                        }
+                        className="h-9 flex-1 bg-transparent px-1.5 text-[13px] text-[#161514] placeholder:text-[#9A958C] focus:outline-none"
+                      />
+
+                      {/* Seamless Holographic Voice Toggle inside Command Bar */}
+                      <button
+                        type="button"
+                        onClick={() => (liveState === "idle" ? startLiveCall() : endLiveCall())}
+                        title={liveState === "idle" ? "Switch to Live Hands-Free Voice" : "End Live Voice"}
+                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition ${
+                          liveState !== "idle"
+                            ? "bg-[#C23B35] text-white"
+                            : "bg-[#F5F2EB] text-[#8E5D0C] hover:bg-[#FAF0D6]"
+                        }`}
+                      >
+                        {liveState !== "idle" ? (
+                          <PhoneOff className="h-4 w-4" />
+                        ) : (
+                          <AudioWaveform className="h-4 w-4" />
+                        )}
+                      </button>
+
+                      <button
+                        type="submit"
+                        disabled={sending || !input.trim()}
+                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#161514] text-white transition hover:bg-[#DC5F30] disabled:opacity-35"
+                      >
+                        <Send className="h-4 w-4" />
+                      </button>
+                    </form>
+                  </div>
                 </div>
               )}
-
-              {chatError && (
-                <div className="rounded-xl border border-[#EABAB6] bg-[#FBF1F0] px-3.5 py-2.5 text-xs text-[#9E4742]">
-                  {chatError}
-                </div>
-              )}
-              <div ref={chatEndRef} />
-            </div>
-
-            {/* Bottom Voice + Text Command Composer */}
-            <div className="shrink-0 border-t border-[#E5E0D6]/85 bg-white/75 px-4 py-3 backdrop-blur-md">
-              {voiceStatus && (
-                <div className="mb-2 flex items-center gap-2 rounded-xl bg-[#FFF3EC] px-3 py-1.5 text-[11px] font-medium text-[#B5471F]">
-                  <span className={`h-2 w-2 rounded-full bg-[#DC5F30] ${listening ? "animate-ping" : ""}`} />
-                  {voiceStatus}
-                </div>
-              )}
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  sendMessage();
-                }}
-                className="flex items-center gap-2"
-              >
-                <button
-                  type="button"
-                  onClick={liveState === "idle" ? toggleVoiceDictation : toggleLiveMute}
-                  title={
-                    liveState !== "idle"
-                      ? liveMuted
-                        ? "Unmute Live Call"
-                        : "Mute Live Call"
-                      : listening
-                        ? "Stop dictation"
-                        : "Quick voice dictate (or use Live Call button above for full voice chat)"
-                  }
-                  className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border transition ${
-                    listening || (liveState === "active" && !liveMuted)
-                      ? "border-[#2A7F54] bg-[#2A7F54] text-white shadow-md"
-                      : liveMuted
-                        ? "border-[#E6A34B] bg-[#FFF8EB] text-[#9B630B]"
-                        : "border-[#E4DFD5] bg-[#FAF8F4] text-[#5B5852] hover:border-[#DC5F30]/60 hover:text-[#DC5F30]"
-                  }`}
-                >
-                  {listening || liveMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-                </button>
-                <input
-                  ref={inputRef}
-                  type="text"
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                  placeholder={
-                    liveState === "active"
-                      ? "Speak aloud or type a message into the live call…"
-                      : "Ask Jarvis, call staff, or schedule a meeting…"
-                  }
-                  className="h-10 flex-1 rounded-xl border border-[#E4DFD5] bg-white px-3.5 text-[13px] text-[#161514] placeholder:text-[#9A958C] focus:border-[#DC5F30] focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  disabled={sending || !input.trim()}
-                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-b from-[#EC7340] to-[#CE5224] text-white shadow-sm transition hover:brightness-105 disabled:opacity-40"
-                >
-                  <Send className="h-4 w-4" />
-                </button>
-              </form>
-            </div>
-          </div>
-        )}
 
         {/* ================================================================ */}
         {/* TAB 2: PROACTIVE SHIPMENT-RISK & OPTIMIZATION RADAR              */}
@@ -1951,7 +1955,10 @@ export default function JarvisDrawer({
             )}
           </div>
         )}
-      </aside>
+            </div>
+          </section>
+        </div>
+      )}
     </>
   );
 }
@@ -1965,11 +1972,17 @@ function ActionConfirmationCard({
   busy,
   onConfirm,
   onDismiss,
+  onStartInAppCall,
+  onOpenInAppChat,
+  onMinimize,
 }: {
   action: JarvisActionCard;
   busy: boolean;
   onConfirm: () => void;
   onDismiss: () => void;
+  onStartInAppCall?: (userId: number, styleId?: number | null) => void;
+  onOpenInAppChat?: (userId: number, styleId?: number | null) => void;
+  onMinimize?: () => void;
 }) {
   const icon =
     action.type === "initiate_call" ? (
@@ -2048,6 +2061,32 @@ function ActionConfirmationCard({
 
           {action.status === "pending" && (
             <div className="mt-3 flex flex-wrap items-center gap-2">
+              {action.type === "initiate_call" && Boolean(payload.user_id) && onStartInAppCall && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onStartInAppCall(Number(payload.user_id), payload.style_id ? Number(payload.style_id) : null);
+                    onMinimize?.();
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#2A7F54] px-3.5 py-1.5 text-[11.5px] font-semibold text-white shadow-xs hover:brightness-110"
+                >
+                  <PhoneCall className="h-3.5 w-3.5" />
+                  In-App Voice Call
+                </button>
+              )}
+              {action.type === "initiate_call" && Boolean(payload.user_id) && onOpenInAppChat && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenInAppChat(Number(payload.user_id), payload.style_id ? Number(payload.style_id) : null);
+                    onMinimize?.();
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E0D6] bg-white px-3 py-1.5 text-[11.5px] font-semibold text-[#161514] hover:border-[#DC5F30]"
+                >
+                  <MessageCircle className="h-3.5 w-3.5 text-[#DC5F30]" />
+                  Message In-App
+                </button>
+              )}
               <button
                 type="button"
                 disabled={busy}

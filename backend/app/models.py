@@ -617,3 +617,70 @@ class MerchandiserHandover(Base):
     from_user = relationship("User", foreign_keys=[from_user_id])
     to_user = relationship("User", foreign_keys=[to_user_id])
     initiated_by = relationship("User", foreign_keys=[initiated_by_id])
+
+
+class ChatChannel(Base):
+    """
+    In-app team communication channel: Direct Messages (dm), Team Groups (group),
+    or Style/PO context threads (style/po) so CEO, managers & merchandisers never switch apps.
+    """
+    __tablename__ = "chat_channels"
+
+    id = Column(Integer, primary_key=True, index=True)
+    kind = Column(String(24), default="dm", nullable=False, index=True)  # dm | group | style
+    name = Column(String(160), default="")
+    dm_key = Column(String(64), default="", index=True)  # deterministic "minId:maxId" for DMs
+    member_ids_json = Column(Text, default="[]")
+    linked_style_id = Column(Integer, ForeignKey("styles.id"), nullable=True)
+    linked_po_id = Column(Integer, ForeignKey("purchase_orders.id"), nullable=True)
+    created_by_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    last_message_at = Column(DateTime(timezone=True), default=utcnow, index=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+    messages = relationship(
+        "ChatMessage",
+        back_populates="channel",
+        cascade="all, delete-orphan",
+        order_by="ChatMessage.created_at.asc()",
+    )
+
+
+class ChatMessage(Base):
+    """Individual in-app message, proof/attachment share, call log event, or inline status action."""
+    __tablename__ = "chat_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    channel_id = Column(Integer, ForeignKey("chat_channels.id"), nullable=False, index=True)
+    sender_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    body = Column(Text, default="")
+    message_type = Column(String(24), default="text")  # text | attachment | call_event | status_action
+    attachment_url = Column(Text, default="")
+    attachment_name = Column(String(220), default="")
+    linked_style_id = Column(Integer, ForeignKey("styles.id"), nullable=True)
+    linked_checkpoint_id = Column(Integer, ForeignKey("checkpoints.id"), nullable=True)
+    meta_json = Column(Text, default="{}")
+    read_by_json = Column(Text, default="[]")
+    created_at = Column(DateTime(timezone=True), default=utcnow, index=True)
+
+    channel = relationship("ChatChannel", back_populates="messages")
+    sender = relationship("User", foreign_keys=[sender_id])
+
+
+class CallSession(Base):
+    """Persisted in-app WebRTC voice call log between Wiintrack staff (with linked style & call notes)."""
+    __tablename__ = "call_sessions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    channel_id = Column(Integer, ForeignKey("chat_channels.id"), nullable=True, index=True)
+    caller_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    callee_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    linked_style_id = Column(Integer, ForeignKey("styles.id"), nullable=True)
+    status = Column(String(24), default="ringing", index=True)  # ringing | active | ended | missed | declined
+    started_at = Column(DateTime(timezone=True), default=utcnow)
+    answered_at = Column(DateTime(timezone=True), nullable=True)
+    ended_at = Column(DateTime(timezone=True), nullable=True)
+    duration_sec = Column(Integer, default=0)
+    notes = Column(Text, default="")
+
+    caller = relationship("User", foreign_keys=[caller_id])
+    callee = relationship("User", foreign_keys=[callee_id])

@@ -5,14 +5,24 @@ import { Activity, AlertTriangle, Bell, CheckCircle2, ExternalLink, KeyRound, Lo
 import type { AppSettingsData } from "@/lib/types";
 import { api } from "@/lib/api";
 import { registerWebPushServiceWorker } from "@/lib/native";
+import WallpaperThemePopover from "@/components/WallpaperThemePopover";
+import { normalizeWallpaperConfig, type WallpaperThemeConfig } from "@/lib/wallpaperTheme";
 
 interface Props {
   settings: AppSettingsData;
+  wallpaperTheme?: WallpaperThemeConfig;
+  onChangeWallpaperTheme?: (next: WallpaperThemeConfig) => void;
   onUpdated: (next: AppSettingsData) => void;
   onRefreshParent?: () => void;
 }
 
-export default function SettingsCleanView({ settings, onUpdated, onRefreshParent }: Props) {
+export default function SettingsCleanView({
+  settings,
+  wallpaperTheme,
+  onChangeWallpaperTheme,
+  onUpdated,
+  onRefreshParent,
+}: Props) {
   const [form, setForm] = useState<AppSettingsData>(settings);
   const [section, setSection] = useState<"alerts" | "display" | "photos" | "vendors" | "integrations" | "security">("alerts");
   const [saving, setSaving] = useState(false);
@@ -323,6 +333,58 @@ export default function SettingsCleanView({ settings, onUpdated, onRefreshParent
                 <div className="font-semibold text-[#9E3530]">Critical Delay</div>
                 <div className="mt-0.5 text-[11px] text-[#5B5852]">&gt;3 oranges or &gt;1 red → Soft red</div>
               </div>
+            </div>
+          </div>
+
+          {/* Global Adaptive Wallpaper & Glass Theme Engine */}
+          <WallpaperThemePopover
+            variant="inline"
+            theme={wallpaperTheme || normalizeWallpaperConfig(integrations.theme_wallpaper)}
+            canPersistGlobal={true}
+            onChangeTheme={(next) => {
+              onChangeWallpaperTheme?.(next);
+            }}
+          />
+
+          {/* Jarvis Session Auto-Cleanup Retention */}
+          <div className="rounded-2xl border border-[#E6E2D8] bg-white/80 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="max-w-xl">
+                <div className="text-sm font-semibold text-[#161514]">
+                  Jarvis Conversation History Retention
+                </div>
+                <p className="mt-1 leading-relaxed text-[#5B5852]">
+                  Automatically clears old closed Jarvis transcripts after your chosen window to stay tidy. Standing rules in <strong>Executive Memory</strong> are always kept permanently.
+                </p>
+              </div>
+              <select
+                value={Number(integrations.jarvis_retention_days ?? 30)}
+                onChange={async (e) => {
+                  const days = Number(e.target.value);
+                  setInteg("jarvis_retention_days", days);
+                  try {
+                    const next = await api.updateSettings({
+                      integrations: { jarvis_retention_days: days },
+                    });
+                    setForm(next);
+                    onUpdated(next);
+                    setMsg(
+                      days === 0
+                        ? "Jarvis session history set to Keep Forever."
+                        : `Jarvis old sessions will auto-clear after ${days} days.`
+                    );
+                    setTimeout(() => setMsg(""), 4000);
+                  } catch {
+                    // ignore
+                  }
+                }}
+                className="rounded-xl border border-[#E6E2D8] bg-white px-3.5 py-2 font-semibold text-[#161514] outline-none focus:border-[#DC5F30]"
+              >
+                <option value={7}>Auto-delete after 7 days</option>
+                <option value={30}>Auto-delete after 30 days (Recommended)</option>
+                <option value={90}>Auto-delete after 90 days</option>
+                <option value={0}>Keep forever</option>
+              </select>
             </div>
           </div>
         </section>

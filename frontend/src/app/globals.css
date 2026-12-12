@@ -19,11 +19,16 @@
     --wt-accent-hover: #C44E22;
     --wt-accent-soft: #FFF3EC;
     --wt-accent-border: #F5D5C5;
+    --wt-tint-rgb: 255, 254, 251;
+    --wt-accent-rgb: 220, 95, 48;
+    --wt-frost-alpha: 0.22;
+    --wt-wallpaper-image: none;
+    --wt-wallpaper-gradient: none;
   }
 
   body {
     background-color: #ECEAE4;
-    color: #161514;
+    color: var(--wt-ink);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     overflow-x: hidden;
@@ -90,6 +95,46 @@
     transparent 44px,
     transparent 138px
   );
+}
+
+/* Full-bleed adaptive wallpaper layer (Studio Preset OR Custom CEO Upload) */
+.wt-wallpaper-layer {
+  position: absolute;
+  inset: 0;
+  background-image: var(--wt-wallpaper-image);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  opacity: 0;
+  transition: opacity 420ms ease, background 420ms ease;
+}
+html[data-wt-wallpaper="preset"] .wt-wallpaper-layer {
+  opacity: 1;
+  background-image: var(--wt-wallpaper-gradient);
+}
+html[data-wt-wallpaper="custom"] .wt-wallpaper-layer {
+  opacity: 1;
+}
+.wt-wallpaper-scrim {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 320ms ease, background-color 320ms ease;
+}
+html[data-wt-wallpaper="custom"] .wt-wallpaper-scrim {
+  opacity: 1;
+  background-color: rgba(var(--wt-tint-rgb), var(--wt-frost-alpha));
+  backdrop-filter: blur(calc(var(--wt-frost-alpha) * 14px));
+  -webkit-backdrop-filter: blur(calc(var(--wt-frost-alpha) * 14px));
+}
+html[data-wt-wallpaper="preset"] .wt-arch-dome,
+html[data-wt-wallpaper="preset"] .wt-arch-sphere-l,
+html[data-wt-wallpaper="preset"] .wt-arch-sphere-r,
+html[data-wt-wallpaper="custom"] .wt-arch-dome,
+html[data-wt-wallpaper="custom"] .wt-arch-sphere-l,
+html[data-wt-wallpaper="custom"] .wt-arch-sphere-r {
+  opacity: 0.14;
 }
 
 /* Complete Optical Liquid Glass card */
@@ -495,4 +540,275 @@
 }
 ::-webkit-scrollbar-thumb:hover {
   background: #C9C5BC;
+}
+
+/* ========================================================================= */
+/* GLOBAL ADAPTIVE WALLPAPER GLASSMORPHISM (ALL MENUS, TABS, PAGES & MODALS) */
+/* ========================================================================= */
+
+/* Light Tinted Wallpaper Mode — harmonizes glass surfaces across the whole app */
+html[data-wt-wallpaper="preset"][data-wt-theme-mode="light"] .wt-card,
+html[data-wt-wallpaper="custom"][data-wt-theme-mode="light"] .wt-card,
+html[data-wt-wallpaper="preset"][data-wt-theme-mode="light"] .wt-hero-glass,
+html[data-wt-wallpaper="custom"][data-wt-theme-mode="light"] .wt-hero-glass,
+html[data-wt-wallpaper="preset"][data-wt-theme-mode="light"] .wt-calm-card,
+html[data-wt-wallpaper="custom"][data-wt-theme-mode="light"] .wt-calm-card {
+  background: linear-gradient(
+    142deg,
+    rgba(var(--wt-tint-rgb), 0.72) 0%,
+    rgba(255, 255, 255, 0.56) 54%,
+    rgba(var(--wt-tint-rgb), 0.66) 100%
+  );
+  border-color: rgba(255, 255, 255, 0.78);
+  box-shadow:
+    0 20px 46px -18px rgba(18, 16, 14, 0.14),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.92),
+    0 0 0 1px rgba(var(--wt-accent-rgb), 0.14);
+}
+
+html[data-wt-wallpaper="preset"][data-wt-theme-mode="light"] .wt-glass-sidebar,
+html[data-wt-wallpaper="custom"][data-wt-theme-mode="light"] .wt-glass-sidebar,
+html[data-wt-wallpaper="preset"][data-wt-theme-mode="light"] .wt-glass-topbar,
+html[data-wt-wallpaper="custom"][data-wt-theme-mode="light"] .wt-glass-topbar,
+html[data-wt-wallpaper="preset"][data-wt-theme-mode="light"] .wt-mobile-bottom-nav,
+html[data-wt-wallpaper="custom"][data-wt-theme-mode="light"] .wt-mobile-bottom-nav {
+  background: linear-gradient(
+    180deg,
+    rgba(var(--wt-tint-rgb), 0.74) 0%,
+    rgba(255, 255, 255, 0.64) 100%
+  );
+  border-color: rgba(255, 255, 255, 0.72);
+}
+
+/* Dark Smoked Liquid Glass Mode — globally adapts EVERY page, menu, tab, table & modal */
+html[data-wt-theme-mode="dark"] {
+  --wt-canvas: #0E0D0C;
+  --wt-surface: rgba(24, 22, 20, 0.70);
+  --wt-surface-muted: rgba(34, 31, 29, 0.66);
+  --wt-border: rgba(255, 255, 255, 0.12);
+  --wt-border-subtle: rgba(255, 255, 255, 0.08);
+  --wt-ink: #F5F2EC;
+  --wt-ink-secondary: #C8C3B9;
+  --wt-ink-muted: #989288;
+  color-scheme: dark;
+}
+
+html[data-wt-theme-mode="dark"] body {
+  background-color: #0E0D0C;
+  color: #F5F2EC;
+}
+
+html[data-wt-theme-mode="dark"] .wt-card,
+html[data-wt-theme-mode="dark"] .wt-hero-glass,
+html[data-wt-theme-mode="dark"] .wt-calm-card {
+  background: linear-gradient(
+    145deg,
+    rgba(var(--wt-tint-rgb), 0.68) 0%,
+    rgba(20, 19, 18, 0.58) 54%,
+    rgba(var(--wt-tint-rgb), 0.62) 100%
+  ) !important;
+  backdrop-filter: blur(34px) saturate(185%);
+  -webkit-backdrop-filter: blur(34px) saturate(185%);
+  border: 1px solid rgba(255, 255, 255, 0.14) !important;
+  box-shadow:
+    0 24px 56px -18px rgba(0, 0, 0, 0.56),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 0 0 1px rgba(var(--wt-accent-rgb), 0.14) !important;
+  color: #F5F2EC;
+}
+
+html[data-wt-theme-mode="dark"] .wt-gold-glass {
+  background: linear-gradient(
+    142deg,
+    rgba(72, 52, 16, 0.66) 0%,
+    rgba(32, 24, 14, 0.68) 54%,
+    rgba(56, 40, 14, 0.64) 100%
+  ) !important;
+  border: 1px solid rgba(236, 194, 96, 0.34) !important;
+  box-shadow:
+    0 24px 56px -18px rgba(0, 0, 0, 0.54),
+    inset 0 1px 0 rgba(255, 232, 168, 0.22) !important;
+  color: #FBF4E2;
+}
+
+html[data-wt-theme-mode="dark"] .wt-gold-text {
+  background: linear-gradient(135deg, #FCE4A0 0%, #E7B84A 52%, #F9DE96 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+html[data-wt-theme-mode="dark"] .wt-gold-pill {
+  background: rgba(214, 164, 54, 0.22);
+  border-color: rgba(238, 196, 98, 0.36);
+  color: #F7D88A;
+}
+
+html[data-wt-theme-mode="dark"] .wt-glass-sidebar,
+html[data-wt-theme-mode="dark"] .wt-glass-topbar,
+html[data-wt-theme-mode="dark"] .wt-mobile-bottom-nav {
+  background: linear-gradient(
+    180deg,
+    rgba(var(--wt-tint-rgb), 0.78) 0%,
+    rgba(14, 13, 12, 0.74) 100%
+  ) !important;
+  border-color: rgba(255, 255, 255, 0.11) !important;
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
+}
+
+html[data-wt-theme-mode="dark"] .wt-glass-subcard,
+html[data-wt-theme-mode="dark"] .wt-glass-pill {
+  background: rgba(26, 24, 22, 0.78) !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
+  color: #F5F2EC;
+}
+
+/* Global Dark Glass Adaptation for Utility Classes Across ALL Pages, Tabs & Modals */
+html[data-wt-theme-mode="dark"] .bg-white,
+html[data-wt-theme-mode="dark"] .bg-white\/95,
+html[data-wt-theme-mode="dark"] .bg-white\/90,
+html[data-wt-theme-mode="dark"] .bg-white\/85,
+html[data-wt-theme-mode="dark"] .bg-white\/80,
+html[data-wt-theme-mode="dark"] .bg-white\/75,
+html[data-wt-theme-mode="dark"] .bg-white\/70,
+html[data-wt-theme-mode="dark"] .bg-white\/65,
+html[data-wt-theme-mode="dark"] .bg-white\/60,
+html[data-wt-theme-mode="dark"] .bg-white\/50 {
+  background-color: rgba(28, 26, 24, 0.66) !important;
+}
+
+html[data-wt-theme-mode="dark"] .bg-\[\#FAF9F6\],
+html[data-wt-theme-mode="dark"] .bg-\[\#FAF9F5\],
+html[data-wt-theme-mode="dark"] .bg-\[\#FAF8F4\],
+html[data-wt-theme-mode="dark"] .bg-\[\#F6F5F2\],
+html[data-wt-theme-mode="dark"] .bg-\[\#F6F5F2\]\/80,
+html[data-wt-theme-mode="dark"] .bg-\[\#FCFBF8\],
+html[data-wt-theme-mode="dark"] .bg-\[\#F4F3EF\],
+html[data-wt-theme-mode="dark"] .bg-\[\#F4F2EC\],
+html[data-wt-theme-mode="dark"] .bg-\[\#F5F3EE\],
+html[data-wt-theme-mode="dark"] .bg-\[\#F7F6F3\] {
+  background-color: rgba(38, 35, 32, 0.62) !important;
+}
+
+html[data-wt-theme-mode="dark"] .bg-\[\#FFF3EC\],
+html[data-wt-theme-mode="dark"] .bg-\[\#FFF4EE\],
+html[data-wt-theme-mode="dark"] .bg-\[\#FFF5EF\],
+html[data-wt-theme-mode="dark"] .bg-\[\#FFF6F1\]\/90,
+html[data-wt-theme-mode="dark"] .bg-\[\#FFF8F4\],
+html[data-wt-theme-mode="dark"] .bg-\[\#FBF1EC\] {
+  background-color: rgba(var(--wt-accent-rgb), 0.20) !important;
+}
+
+html[data-wt-theme-mode="dark"] .bg-\[\#EDF3EE\],
+html[data-wt-theme-mode="dark"] .bg-\[\#EDF5F0\],
+html[data-wt-theme-mode="dark"] .bg-\[\#EDF5F0\]\/90 {
+  background-color: rgba(63, 130, 92, 0.22) !important;
+}
+
+html[data-wt-theme-mode="dark"] .bg-\[\#FBF1F0\],
+html[data-wt-theme-mode="dark"] .bg-\[\#FBF2F1\] {
+  background-color: rgba(184, 58, 52, 0.24) !important;
+}
+
+html[data-wt-theme-mode="dark"] .text-\[\#161514\],
+html[data-wt-theme-mode="dark"] .text-\[\#141413\],
+html[data-wt-theme-mode="dark"] .text-\[\#2B2926\],
+html[data-wt-theme-mode="dark"] .text-\[\#2A2825\],
+html[data-wt-theme-mode="dark"] .text-\[\#35322E\],
+html[data-wt-theme-mode="dark"] .text-\[\#3D3A36\] {
+  color: #F4F1EA !important;
+}
+
+html[data-wt-theme-mode="dark"] .text-\[\#5B5852\],
+html[data-wt-theme-mode="dark"] .text-\[\#64615B\],
+html[data-wt-theme-mode="dark"] .text-\[\#57534E\],
+html[data-wt-theme-mode="dark"] .text-\[\#4A4742\],
+html[data-wt-theme-mode="dark"] .text-\[\#6E6A63\],
+html[data-wt-theme-mode="dark"] .text-\[\#6B6860\],
+html[data-wt-theme-mode="dark"] .text-\[\#7A766E\],
+html[data-wt-theme-mode="dark"] .text-\[\#7D6C4A\] {
+  color: #C7C2B8 !important;
+}
+
+html[data-wt-theme-mode="dark"] .text-\[\#8C8880\],
+html[data-wt-theme-mode="dark"] .text-\[\#7E7A72\],
+html[data-wt-theme-mode="dark"] .text-\[\#9A968E\],
+html[data-wt-theme-mode="dark"] .text-\[\#8A857C\] {
+  color: #A09A90 !important;
+}
+
+html[data-wt-theme-mode="dark"] .text-\[\#7A5410\],
+html[data-wt-theme-mode="dark"] .text-\[\#8A5A0A\],
+html[data-wt-theme-mode="dark"] .text-\[\#8D5F08\] {
+  color: #F4D27C !important;
+}
+
+html[data-wt-theme-mode="dark"] .text-\[\#3F6951\],
+html[data-wt-theme-mode="dark"] .text-\[\#2E5E42\],
+html[data-wt-theme-mode="dark"] .text-\[\#2F6B4B\] {
+  color: #82D4A5 !important;
+}
+
+html[data-wt-theme-mode="dark"] .text-\[\#9E4742\],
+html[data-wt-theme-mode="dark"] .text-\[\#B83A34\] {
+  color: #F4938E !important;
+}
+
+html[data-wt-theme-mode="dark"] .border-\[\#ECEAE4\],
+html[data-wt-theme-mode="dark"] .border-\[\#E6E2D8\],
+html[data-wt-theme-mode="dark"] .border-\[\#F3F1EC\],
+html[data-wt-theme-mode="dark"] .border-\[\#F2F0EB\],
+html[data-wt-theme-mode="dark"] .border-\[\#F1EFEA\],
+html[data-wt-theme-mode="dark"] .border-\[\#EFECE4\],
+html[data-wt-theme-mode="dark"] .border-white\/85,
+html[data-wt-theme-mode="dark"] .border-white\/80,
+html[data-wt-theme-mode="dark"] .border-white\/90 {
+  border-color: rgba(255, 255, 255, 0.12) !important;
+}
+
+html[data-wt-theme-mode="dark"] .divide-\[\#F4F2ED\] > :not(:last-child),
+html[data-wt-theme-mode="dark"] .divide-\[\#ECE8DF\]\/75 > :not(:last-child),
+html[data-wt-theme-mode="dark"] .divide-\[\#E7E3DA\]\/70 > :not(:last-child) {
+  border-color: rgba(255, 255, 255, 0.08) !important;
+}
+
+html[data-wt-theme-mode="dark"] input,
+html[data-wt-theme-mode="dark"] select,
+html[data-wt-theme-mode="dark"] textarea {
+  color: #F5F2EC;
+}
+
+html[data-wt-theme-mode="dark"] ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+/* Futuristic Floating Jarvis Executive Command HUD */
+.wt-jarvis-hud {
+  background: linear-gradient(
+    150deg,
+    rgba(255, 254, 251, 0.84) 0%,
+    rgba(248, 245, 238, 0.78) 54%,
+    rgba(255, 253, 249, 0.86) 100%
+  );
+  backdrop-filter: blur(44px) saturate(215%);
+  -webkit-backdrop-filter: blur(44px) saturate(215%);
+  border: 1px solid rgba(255, 255, 255, 0.90);
+  box-shadow:
+    0 36px 96px -22px rgba(14, 13, 12, 0.36),
+    0 0 0 1px rgba(212, 174, 96, 0.22),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.96);
+}
+html[data-wt-theme-mode="dark"] .wt-jarvis-hud {
+  background: linear-gradient(
+    150deg,
+    rgba(24, 22, 20, 0.86) 0%,
+    rgba(16, 15, 14, 0.82) 56%,
+    rgba(28, 24, 20, 0.88) 100%
+  );
+  border: 1px solid rgba(246, 214, 142, 0.22);
+  box-shadow:
+    0 40px 104px -20px rgba(0, 0, 0, 0.72),
+    0 0 0 1px rgba(232, 184, 82, 0.16),
+    inset 0 1px 0 rgba(255, 244, 218, 0.14);
 }

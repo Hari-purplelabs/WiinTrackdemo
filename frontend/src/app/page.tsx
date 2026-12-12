@@ -16,6 +16,7 @@ import {
   LayoutGrid,
   LogOut,
   Menu,
+  MessageSquare,
   MoreHorizontal,
   Search,
   Settings,
@@ -54,11 +55,22 @@ import WaitingExternalView from "@/components/WaitingExternalView";
 import NotificationBellPopover from "@/components/NotificationBellPopover";
 import ExecutiveCalendarView from "@/components/ExecutiveCalendarView";
 import ExportGlobe3D from "@/components/ExportGlobe3D";
+import CommsProvider, { useComms } from "@/components/CommsProvider";
+import TeamCommsView from "@/components/TeamCommsView";
+import WallpaperThemePopover from "@/components/WallpaperThemePopover";
+import {
+  applyWallpaperTheme,
+  DEFAULT_WALLPAPER_THEME,
+  loadCachedWallpaperTheme,
+  normalizeWallpaperConfig,
+  type WallpaperThemeConfig,
+} from "@/lib/wallpaperTheme";
 
 type TabKey =
   | "dashboard"
   | "styles"
   | "calendar"
+  | "comms"
   | "order_book"
   | "new_pos"
   | "waiting_external"
@@ -84,6 +96,7 @@ const TAB_LABELS: Record<TabKey, string> = {
   dashboard: "Overview",
   styles: "Styles",
   calendar: "Calendar",
+  comms: "Messages & Calls",
   order_book: "Order Book",
   new_pos: "PO & Tech Pack Intake",
   waiting_external: "Waiting on Buyer/Lab",
@@ -93,6 +106,21 @@ const TAB_LABELS: Record<TabKey, string> = {
   alert_history: "Alert History",
   settings: "Settings",
 };
+
+function CommsStateBridge({
+  onSync,
+}: {
+  onSync: (
+    unread: number,
+    startCall: (peerId: number, peerName?: string, peerPhone?: string, linkedStyleId?: number | null) => Promise<void>
+  ) => void;
+}) {
+  const { totalUnread, startCall } = useComms();
+  useEffect(() => {
+    onSync(totalUnread, startCall);
+  }, [totalUnread, startCall, onSync]);
+  return null;
+}
 
 function initials(name: string): string {
   return name
@@ -116,7 +144,31 @@ export default function HomePage() {
   const [stageFilter, setStageFilter] = useState<{ key: string; label: string } | null>(null);
   const [stylesFilter, setStylesFilter] = useState<"all" | "late" | "on_time">("all");
   const [expandedGlobe, setExpandedGlobe] = useState<{ poId?: number | null; buyerName?: string | null } | null>(null);
+  const [commsTarget, setCommsTarget] = useState<{ userId: number; styleId?: number | null } | null>(null);
+  const [commsUnread, setCommsUnread] = useState(0);
+  const commsStartCallRef = useRef<
+    (peerId: number, peerName?: string, peerPhone?: string, linkedStyleId?: number | null) => Promise<void>
+  >(async () => {});
+  const [wallpaperTheme, setWallpaperTheme] = useState<WallpaperThemeConfig>(DEFAULT_WALLPAPER_THEME);
   const [navHistory, setNavHistory] = useState<NavLocation[]>([]);
+
+  // Apply cached global adaptive wallpaper theme immediately on mount (zero flash across all screens!)
+  useEffect(() => {
+    const cached = loadCachedWallpaperTheme();
+    setWallpaperTheme(cached);
+    applyWallpaperTheme(cached, mediaUrl);
+  }, []);
+
+  const handleSyncComms = useCallback(
+    (
+      unread: number,
+      startFn: (peerId: number, peerName?: string, peerPhone?: string, linkedStyleId?: number | null) => Promise<void>
+    ) => {
+      setCommsUnread(unread);
+      commsStartCallRef.current = startFn;
+    },
+    []
+  );
 
   const [selectedStaffId, setSelectedStaffId] = useState<number>(7);
   const [sortBy, setSortBy] = useState("priority");
@@ -201,6 +253,11 @@ export default function HomePage() {
       setUsers(tmRes.users);
       setVendors(vnRes.vendors);
       setSettings(cfgRes);
+      if (cfgRes?.integrations?.theme_wallpaper) {
+        const syncedTheme = normalizeWallpaperConfig(cfgRes.integrations.theme_wallpaper);
+        setWallpaperTheme(syncedTheme);
+        applyWallpaperTheme(syncedTheme, mediaUrl);
+      }
       setError("");
       if (authUser.role === "merchandiser") {
         setSelectedStaffId(authUser.id);
@@ -381,6 +438,26 @@ export default function HomePage() {
     if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
+  const openInAppChat = (userId: number, styleId?: number | null) => {
+    setSearchQuery("");
+    setExpandedGlobe(null);
+    setCommsTarget({ userId, styleId: styleId ?? null });
+    pushAndNavigate({
+      workspaceMode: "owner",
+      activeTab: "comms",
+      selectedStyleId: null,
+      selectedPersonId: null,
+      selectedBuyerPo: null,
+      selectedVendorId: null,
+      stageFilter: null,
+    });
+  };
+
+  const startInAppCall = (userId: number, styleId?: number | null) => {
+    const u = users.find((x) => x.id === userId);
+    commsStartCallRef.current(userId, u?.name, u?.phone, styleId ?? null);
+  };
+
   const openBuyerPo = (buyerName: string, poId: number | null = null) => {
     setSearchQuery("");
     pushAndNavigate({
@@ -484,6 +561,13 @@ export default function HomePage() {
       countTone: "red",
     },
     { key: "calendar", label: "Calendar", icon: <Calendar className="h-[17px] w-[17px]" /> },
+    {
+      key: "comms",
+      label: "Messages & Calls",
+      icon: <MessageSquare className="h-[17px] w-[17px]" />,
+      count: commsUnread,
+      countTone: "orange",
+    },
     { key: "order_book", label: "Order Book", icon: <BookOpen className="h-[17px] w-[17px]" /> },
     {
       key: "new_pos",
@@ -515,6 +599,8 @@ export default function HomePage() {
     !(activeTab === "team" && selectedPersonId);
 
   return (
+    <CommsProvider currentUserId={authUser.id} onOpenStyle={openStyle}>
+      <CommsStateBridge onSync={handleSyncComms} />
     <div className="flex min-h-screen bg-transparent text-[#161514]">
       {/* Pure White Novaire-Style Sticky Left Sidebar */}
       <aside className="wt-glass-sidebar sticky top-0 hidden h-screen w-[238px] shrink-0 flex-col lg:flex">
@@ -791,6 +877,12 @@ export default function HomePage() {
               </a>
             )}
 
+            <WallpaperThemePopover
+              theme={wallpaperTheme}
+              canPersistGlobal={isOwner}
+              onChangeTheme={setWallpaperTheme}
+            />
+
             {isManagerOrOwner && (
               <NotificationBellPopover
                 isOwner={isOwner}
@@ -917,6 +1009,8 @@ export default function HomePage() {
                   : "Back to Styles"
               }
               onBack={goBack}
+              onStartInAppCall={startInAppCall}
+              onOpenInAppChat={openInAppChat}
               onRefreshParent={loadAll}
             />
           ) : selectedVendorId ? (
@@ -943,6 +1037,7 @@ export default function HomePage() {
           ) : workspaceMode === "staff" || !isManagerOrOwner ? (
             <StaffWorkspaceView
               users={users}
+              styles={styles}
               selectedStaffId={selectedStaffId}
               canSwitchStaff={isManagerOrOwner}
               onSelectStaff={setSelectedStaffId}
@@ -972,6 +1067,16 @@ export default function HomePage() {
                   onOpenStyle={openStyle}
                   onOpenBuyer={openBuyerPo}
                   onOpenGlobe={openGlobe}
+                />
+              )}
+              {activeTab === "comms" && (
+                <TeamCommsView
+                  currentUserId={authUser.id}
+                  styles={styles}
+                  initialTargetUserId={commsTarget?.userId ?? null}
+                  initialStyleId={commsTarget?.styleId ?? null}
+                  onOpenStyle={openStyle}
+                  onRefreshParent={loadAll}
                 />
               )}
               {activeTab === "styles" && (
@@ -1064,6 +1169,8 @@ export default function HomePage() {
               {activeTab === "settings" && settings && isOwner && (
                 <SettingsCleanView
                   settings={settings}
+                  wallpaperTheme={wallpaperTheme}
+                  onChangeWallpaperTheme={setWallpaperTheme}
                   onUpdated={(next) => setSettings(next)}
                   onRefreshParent={loadAll}
                 />
@@ -1136,9 +1243,12 @@ export default function HomePage() {
           onOpenBuyer={openBuyerPo}
           onOpenVendor={openVendor}
           onOpenPerson={(uid) => openPerson(uid)}
+          onStartInAppCall={startInAppCall}
+          onOpenInAppChat={openInAppChat}
           onRefreshParent={loadAll}
         />
       )}
     </div>
+    </CommsProvider>
   );
 }
